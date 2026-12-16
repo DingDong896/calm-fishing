@@ -1,6 +1,8 @@
 /**
- * The ground material: photo-scanned sand, grass, forest floor, packed earth and stones, blended
+ * The ground material: photo-scanned sand, grass, forest floor, packed earth, stones and moss, blended
  * per pixel from height, slope and a small mask (tree cover, rocks, sea grass, paths).
+ * The home island uses splat(); Pine Isle (style 'pine') uses splatPine(): pebbles and gravel at the
+ * water, needles and moss under the pines, bare rock where the hill is steep, dark silt under water.
  *
  * Textures live in public/textures/terrain, two per layer:
  *   <name>_c.webp  colour (sRGB, tuned so its average is a plausible real-world albedo)
@@ -31,6 +33,7 @@ export const LAYERS = [
   { name: 'path',   tile: 2.4, color: [0.25, 0.185, 0.118],  rough: 0.95 },
   { name: 'rock',   tile: 2.8, color: [0.21, 0.185, 0.15],   rough: 0.85 },
   { name: 'turf',   tile: 2.7, color: [0.115, 0.118, 0.042], rough: 0.93 },
+  { name: 'moss',   tile: 2.0, color: [0.060, 0.078, 0.032], rough: 0.96 },
 ];
 const N = LAYERS.length;
 
@@ -444,11 +447,120 @@ const splat = (places) => /* glsl */`
 `;
 
 /**
+ * Pine Isle's ground. The mask covers uMaskArea (centre x, z; 1 / size): R tree cover, G rocks, A path.
+ * Layers: 1 silt, 3 needles and litter, 4 path, 5 gravel and stone, 6 turf, 7 moss.
+ */
+const splatPine = /* glsl */`
+{
+  vec2 gp = vWPos.xz;
+  float y = vWPos.y;
+  vec4 nBig = texture2D(uNoise, gp * 0.0061);
+  vec4 nMid = texture2D(uNoise, gp * 0.043 + 0.37);
+  vec4 nFine = texture2D(uNoise, gp * 0.23 + 0.71);
+  vec2 mUv = (gp - uMaskArea.xy) * uMaskArea.z + 0.5;
+  vec4 mask = texture2D(uMask, mUv) * step(abs(mUv.x - 0.5), 0.5) * step(abs(mUv.y - 0.5), 0.5);
+  float slope = 1.0 - normalize(vWNrm).y;
+  float edge = (nMid.r - 0.5) * 0.9 + (nFine.g - 0.5) * 0.5;
+  #ifdef GROUND_DETAIL
+    float crumb = texture2D(uNoise, gp * 1.3 + 0.19).b - 0.5;
+  #else
+    float crumb = 0.0;
+  #endif
+
+  // ---- how much of each layer; later ones cover earlier ones
+  float bed = smoothstep(-0.7, -2.0, y + edge * 0.6);                                   // silt in deeper water
+  float shore = 1.0 - smoothstep(0.7, 1.9, y + edge * 0.9 + crumb * 0.8);               // pebbles along the water
+  float canopy = gSat(mask.r * 1.4 + (nMid.b - 0.5) * 0.7 + (nFine.r - 0.5) * 0.4) * step(0.04, mask.r);
+  float moss = smoothstep(0.38, 0.68, nBig.g * 0.55 + nMid.g * 0.45 + (nFine.r - 0.5) * 0.3 + crumb * 0.2);
+  moss = max(moss * (1.0 - 0.55 * canopy), smoothstep(0.55, 0.9, nMid.a + crumb * 0.3) * 0.8);
+  float turf = smoothstep(0.55, 0.8, nBig.b * 0.6 + nMid.b * 0.4) * (1.0 - canopy) * smoothstep(1.6, 2.6, y + edge);
+  float path = smoothstep(0.32, 0.86, mask.a + (edge * 0.75 + crumb * 0.8) * smoothstep(0.0, 0.4, mask.a));
+  float rock = smoothstep(0.35, 0.8, mask.g + edge * 0.5);
+  rock = max(rock, smoothstep(0.40, 0.58, slope + edge * 0.12) * smoothstep(-0.5, 0.8, y));  // bare rock on steep ground
+  float stone = max(shore, rock);
+  float keep = 1.0 - bed;
+  float w1 = bed;
+  float w5 = stone * keep;
+  keep *= 1.0 - stone;
+  float w4 = path * keep;
+  keep *= 1.0 - path;
+  float w6 = turf * keep;
+  keep *= 1.0 - turf;
+  float w7 = moss * keep;
+  keep *= 1.0 - moss;
+  float w3 = keep;
+
+  vec2 A = vec2(w3, 3.0), B = vec2(0.0);
+  float third = 0.0;
+  #define PICK(v, id) if (v > A.x) { third = B.x; B = A; A = vec2(v, id); } else if (v > B.x) { third = B.x; B = vec2(v, id); } else { third = max(third, v); }
+  PICK(w1, 1.0) PICK(w4, 4.0) PICK(w5, 5.0) PICK(w6, 6.0) PICK(w7, 7.0)
+  float wb = (B.x - third) / (A.x + B.x - 2.0 * third + 1e-4), wa = 1.0 - wb;
+  bool two = wb > 0.015;
+  vec2 la = uLayer[int(A.y)], lb = uLayer[int(B.y)];
+
+  vec3 col;
+  gNormalTs = vec3(0.0, 0.0, 1.0); gAo = 1.0;
+  vec2 pdx = dFdx(gp), pdy = dFdy(gp);
+  #ifdef GROUND_DETAIL
+    float band = nMid.a * 5.0 + nBig.b * 3.0;
+    float bi = floor(band), bf = smoothstep(0.40, 0.60, fract(band));
+    vec4 offs = vec4(sin(vec2(3.1, 7.7) * bi), sin(vec2(3.1, 7.7) * (bi + 1.0))) * 3.0;
+    vec3 na = tap(uGroundNormal, gp * la.x, A.y, pdx * la.x, pdy * la.x, offs, bf).rgb, nb = vec3(0.5, 0.5, 0.0);
+    if (two) {
+      nb = tap(uGroundNormal, gp * lb.x, B.y, pdx * lb.x, pdy * lb.x, offs, bf).rgb;
+      float ha = wa + na.b * 0.45 * min(1.0, wa * 6.0), hb = wb + nb.b * 0.45 * min(1.0, wb * 6.0), top = max(ha, hb) - 0.32;
+      ha = max(ha - top, 0.0); hb = max(hb - top, 0.0);
+      wb = hb / (ha + hb); wa = 1.0 - wb;
+    }
+    col = tap(uGroundColor, gp * la.x, A.y, pdx * la.x, pdy * la.x, offs, bf).rgb * wa;
+    if (two) col += tap(uGroundColor, gp * lb.x, B.y, pdx * lb.x, pdy * lb.x, offs, bf).rgb * wb;
+    vec3 nh = na * wa + nb * wb;
+    gNormalTs = vec3(nh.xy * 2.0 - 1.0, 1.0);
+    gAo = mix(0.62, 1.0, smoothstep(0.0, 0.55, nh.b));
+  #elif defined(GROUND_TEX)
+    col = textureGrad(uGroundColor, vec3(gp * la.x, A.y), pdx * la.x, pdy * la.x).rgb * wa;
+    if (two) col += textureGrad(uGroundColor, vec3(gp * lb.x, B.y), pdx * lb.x, pdy * lb.x).rgb * wb;
+  #else
+    col = uLayerColor[int(A.y)] * wa + uLayerColor[int(B.y)] * wb;
+  #endif
+  gRough = mix(la.y, lb.y, wb);
+
+  float macro = (nBig.r - 0.5) * 0.5 + (nMid.r - 0.5) * 0.35 + (nBig.a - 0.5) * 0.2;
+  col *= 1.0 + macro * 0.7;
+  col *= mix(vec3(1.0), vec3(0.62, 0.62, 0.56), w5);                                  // dark, lichen-stained stones
+  col = mix(col, col * vec3(0.92, 0.86, 0.78), w5 * smoothstep(0.4, 0.8, nMid.g));     // some browner than others
+  col *= 1.0 - 0.22 * mask.r * (1.0 - bed);                                            // darker under the pines
+  col *= 1.0 - 0.35 * smoothstep(0.15, 0.7, mask.g);                                   // damp ring around rocks
+  col = mix(col, col * vec3(0.55, 0.62, 0.42), bed * 0.8);                             // green-brown film on the silt
+  col = mix(col, col * vec3(0.78, 0.84, 0.66), smoothstep(0.1, -0.6, y) * (1.0 - bed) * 0.7); // algae on the pebbles
+  col *= 1.0 - 0.35 * smoothstep(-0.2, -1.5, y);                                       // the lake floor is dark
+
+  // the waterline: no surf on the lake, just a dark wet band and a little gloss
+  float wetTop = 0.12 + (nMid.g - 0.5) * 0.1 + (nFine.b - 0.5) * 0.04;
+  gWet = smoothstep(wetTop + 0.08, wetTop - 0.06, y);
+  float damp = smoothstep(0.55, 0.15, y + (nMid.r - 0.5) * 0.3);
+  gUnder = smoothstep(0.02, -0.12, y);
+  col *= mix(vec3(1.0), vec3(0.66, 0.62, 0.56), damp);
+  col *= mix(vec3(1.0), vec3(0.66, 0.66, 0.64), gWet * (1.0 - gUnder * 0.55));
+  gRough = mix(gRough, 0.72, damp * 0.6);
+  gRough = mix(gRough, 0.15 + 0.14 * nFine.r, gWet);
+  gRough = mix(gRough, 0.95, gUnder);
+  gNormalTs.xy *= 1.0 - 0.6 * gWet * (1.0 - gUnder);
+  gAo = mix(gAo, 1.0, gWet * 0.6);
+
+  diffuseColor.rgb = col;
+}
+`;
+
+/**
  * @param {THREE.Texture} mask RGBA over [-MASK_HALF, MASK_HALF]: tree cover, rocks, sea grass, path
- * @param {object} [places]  lawns and reefs, each a list of circles { x, z, r }
+ *                        (style 'pine': over the square of maskArea instead, see splatPine)
+ * @param {object} [places]  lawns and reefs, each a list of circles { x, z, r };
+ *                           style: 'home' (default) or 'pine'; maskArea: { x, z, half } for 'pine'
  */
 export function createTerrainMaterial(mask, places = {}) {
-  places = { lawns: [], reefs: [], ...places };
+  places = { lawns: [], reefs: [], style: 'home', ...places };
+  const pine = places.style === 'pine', area = places.maskArea ?? { x: 0, z: 0, half: MASK_HALF };
   const mat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 1, metalness: 0 });
   mat.name = 'ground';
   noiseTexture();
@@ -467,6 +579,7 @@ export function createTerrainMaterial(mask, places = {}) {
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, {
       uTime: causticUniforms.uTime, uCaustic: tex.caustic, uNoise: tex.noise, uMask,
+      uMaskArea: { value: new THREE.Vector3(area.x, area.z, 1 / (2 * area.half)) },
       uGroundColor: tex.color, uGroundNormal: tex.normal,
       uLayer: { value: LAYERS.map((l) => new THREE.Vector2(1 / l.tile, l.rough)) },
       uLayerColor: { value: LAYERS.map((l) => new THREE.Color(...l.color)) },
@@ -477,9 +590,9 @@ export function createTerrainMaterial(mask, places = {}) {
         vWPos = (modelMatrix * vec4(position, 1.0)).xyz;
         vWNrm = normal;`);
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${PARS}`)
+      .replace('#include <common>', `#include <common>\n${PARS}\nuniform vec3 uMaskArea;`)
       .replace(AFTER_LIGHTS, `${AFTER_LIGHTS}\n${CAUSTIC_GLSL}`)
-      .replace('#include <color_fragment>', `#include <color_fragment>\n${splat(places)}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>\n${pine ? splatPine : splat(places)}`)
       .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = gRough;')
       .replace('#include <normal_fragment_maps>', `
         vec3 gN = normalize(vWNrm);
@@ -491,7 +604,7 @@ export function createTerrainMaterial(mask, places = {}) {
         reflectedLight.directSpecular *= 1.0 - gUnder;
         reflectedLight.directDiffuse *= causticLight(vWPos, causticSun());`);
   };
-  mat.customProgramCacheKey = () => `ground${mat.defines.GROUND_TEX ? 1 : 0}${mat.defines.GROUND_DETAIL ? 1 : 0}`;
+  mat.customProgramCacheKey = () => `ground${pine ? '-pine' : ''}${mat.defines.GROUND_TEX ? 1 : 0}${mat.defines.GROUND_DETAIL ? 1 : 0}`;
 
   materials.add(mat);
   mat.userData.sync();

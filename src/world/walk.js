@@ -2,10 +2,11 @@ import { heightAt } from './terrain.js';
 import { onDock, DOCK } from './Dock.js';
 import { HOUSE } from './houseSpot.js';
 import { OBSTACLES } from './Scenery.js';
+import { onJetty, pineObstacleAt, JETTY } from './pineIsle.js';
 
 /**
  * Where people can stand: the island terrain (including the shallows you can
- * wade in), the dock deck, and the cottage (its floor and porch; walls block,
+ * wade in), the dock deck, the jetty on Pine Isle, and the cottage (its floor and porch; walls block,
  * except the doorway; placed furniture blocks too). Anything that walks uses these.
  */
 const HW = HOUSE.w / 2, HD = HOUSE.d / 2, T = HOUSE.wall, DOOR_HALF = 0.45;
@@ -32,6 +33,7 @@ function wallBlocks(x, z) {
 
 export function groundAt(x, z) {
   if (onDock(x, z)) return DOCK.deckY;
+  if (onJetty(x, z)) return Math.max(JETTY.deckY, heightAt(x, z));
   if (inHouse(x, z) || onPorch(x, z)) return HOUSE.floorY;
   const b = built.ground(x, z);
   if (b != null) return Math.max(b, heightAt(x, z));
@@ -41,7 +43,7 @@ export function groundAt(x, z) {
 /** Tree trunks, boulders, cove cliffs and the lighthouse are solid (circles from Scenery.js). */
 export function hitsScenery(x, z) {
   for (const o of OBSTACLES) { const dx = x - o.x, dz = z - o.z; if (dx * dx + dz * dz < o.r * o.r) return true; }
-  return false;
+  return pineObstacleAt(x, z);
 }
 
 export function isWalkable(x, z) {
@@ -49,5 +51,5 @@ export function isWalkable(x, z) {
   if (hitsScenery(x, z)) return false;
   if (built.blocks(x, z)) return false;
   if (inHouse(x, z)) return !furnitureBlocks(x, z);
-  return onDock(x, z) || heightAt(x, z) > -0.45;
+  return onDock(x, z) || onJetty(x, z) || heightAt(x, z) > -0.45;
 }

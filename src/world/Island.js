@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
-import { heightAt, WORLD_HALF, REEF, COVE, VILLAGE } from './terrain.js';
+import { heightAt, HOME_HALF, REEF, COVE, VILLAGE } from './terrain.js';
 import { HOUSE } from './houseSpot.js';
 import { waveSample } from './waves.js';
 import { Quality } from '../render/Quality.js';
@@ -77,10 +77,10 @@ export function createIsland() {
 /** Grid lines along one axis: under a metre apart from `a` to `b`, wide out on the flat sea bed. */
 function gridLines(a, b) {
   const out = [], fine = 280 / 300, wide = 4;
-  const n0 = Math.ceil((a + WORLD_HALF) / wide), n1 = Math.ceil((b - a) / fine), n2 = Math.ceil((WORLD_HALF - b) / wide);
-  for (let i = 0; i < n0; i++) out.push(lerp(-WORLD_HALF, a, i / n0));
+  const n0 = Math.ceil((a + HOME_HALF) / wide), n1 = Math.ceil((b - a) / fine), n2 = Math.ceil((HOME_HALF - b) / wide);
+  for (let i = 0; i < n0; i++) out.push(lerp(-HOME_HALF, a, i / n0));
   for (let i = 0; i < n1; i++) out.push(lerp(a, b, i / n1));
-  for (let i = 0; i <= n2; i++) out.push(lerp(b, WORLD_HALF, i / n2));
+  for (let i = 0; i <= n2; i++) out.push(lerp(b, HOME_HALF, i / n2));
   return out;
 }
 

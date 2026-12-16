@@ -8,6 +8,7 @@ import { createNature } from './Nature.js';
 import { createHouse } from './House.js';
 import { createScenery } from './Scenery.js';
 import { createWildlife } from './Wildlife.js';
+import { createPineIsle } from './PineIsleScene.js';
 
 /** Builds the shared world once. Modes (shore, boat) just walk/sail around in it. */
 export function createWorld(scene, renderer) {
@@ -23,6 +24,7 @@ export function createWorld(scene, renderer) {
   const nature = createNature(scene);
   const scenery = createScenery(scene);    // trees, rocks, cliffs, beach details, lighthouse
   const wildlife = createWildlife(scene);  // fish schools, turtle, dolphins, crabs, ducks
+  const pineIsle = createPineIsle(scene, scenery, skyBits.fog); // the second island, out to the south-west
 
   // extra per-frame world callbacks (dt, t), run after the built-in parts in the order added;
   // new render/world modules register here instead of editing update() below
@@ -38,6 +40,7 @@ export function createWorld(scene, renderer) {
     nature,
     scenery,
     wildlife,
+    pineIsle,
     cameraPos: null, // set by main.js so wildlife can skip far-away creatures
     playerPos: null, // set by main.js so grass bends around the player
     house,
@@ -48,6 +51,7 @@ export function createWorld(scene, renderer) {
     },
     update(dt, t) {
       water.userData.update(dt, t); causticUniforms.uTime.value = t; nature.update(dt, t, this.cameraPos || undefined, this.playerPos || undefined); house.update(dt); scenery.update(dt, t); wildlife.update(dt, t, this.cameraPos || undefined);
+      pineIsle.update(dt, t, this.cameraPos || undefined);
       for (let i = 0; i < updaters.length; i++) updaters[i](dt, t);
     },
   };

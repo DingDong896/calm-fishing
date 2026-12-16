@@ -61,9 +61,11 @@ export const DEFAULT_LOOK = 'tropical';
 /**
  * Where each look applies. Anywhere not listed is DEFAULT_LOOK. A region is a circle:
  * full look inside `r` metres, blending out to the default over the next `fade` metres.
- *   { x: 900, z: 0, r: 220, fade: 120, look: 'lake' }
+ * The sea shader (Water.js) blends per pixel toward the first region only.
+ * The green lake water around Pine Isle (world/pineIsle.js, centre -150, 300): it starts to show about
+ * 110 m out from home and is full 110 m from the island.
  */
-export const LOOK_REGIONS = [];
+export const LOOK_REGIONS = [{ x: -150, z: 300, r: 110, fade: 115, look: 'lake' }];
 
 /** A fresh copy of a look that blendLooks() can write into. */
 export function cloneLook(look) {

@@ -8,6 +8,7 @@ import { LAYERS, noiseTexture } from './terrainMaterial.js';
 import { addWind, updateWind } from './wind.js';
 import { Quality } from '../render/Quality.js';
 import { loadGLTF } from '../core/loadModel.js';
+import { PINE_ISLE, PINE_CLEARING, pineHeightAt, pineLayout, pinePathDist, onJetty, rng as pineRng } from './pineIsle.js';
 
 /**
  * The island's living details:
@@ -15,6 +16,7 @@ import { loadGLTF } from '../core/loadModel.js';
  *    longer beach grass along the sand and reeds in the cove use the same blades
  *  - wild flowers, ferns, clover and seeding grass (public/models/ground_cover.glb)
  *  - seagulls circling the coast, butterflies around the village
+ *  - on Pine Isle: tufts in the clearings, sedges among the shore pebbles, ferns under the pines
  *
  * createNature(scene) -> { update(dt, t, cameraPos?, playerPos?), hideUnder(covered), setDensity(0..1), ready }
  *
@@ -321,24 +323,100 @@ function plantGrass() {
       v[o + 4] = tall; v[o + 5] = spread; v[o + 6] = wide;
       v[o + 8] = r; v[o + 9] = gr; v[o + 10] = b; v[o + 11] = dry;
     }
-    if (!n) continue;
-    const root = new Float32Array(n * 4), look = new Float32Array(n * 4), tint = new Uint8Array(n * 4), heights = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const o = i * 12, j = i * 4;
-      for (let k = 0; k < 4; k++) root[j + k] = v[o + k];
-      for (let k = 0; k < 3; k++) look[j + k] = v[o + 4 + k];
-      look[j + 3] = (i + 0.5) / n;
-      for (let k = 0; k < 3; k++) tint[j + k] = 255 * Math.sqrt(clamp(v[o + 8 + k], 0, 1));
-      tint[j + 3] = 255 * clamp(v[o + 11], 0, 1);
-      heights[i] = look[j];
+    if (n) tiles.push(packTile(cx, cz, v, n, lo, hi));
+  }
+  return tiles;
+}
+
+/** A tile's clumps, from rows of 12 numbers in v: x, h, z (x and z from the tile centre), heading, tall, spread, wide, -, r, g, b, dry. */
+function packTile(cx, cz, v, n, lo, hi) {
+  const root = new Float32Array(n * 4), look = new Float32Array(n * 4), tint = new Uint8Array(n * 4), heights = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = i * 12, j = i * 4;
+    for (let k = 0; k < 4; k++) root[j + k] = v[o + k];
+    for (let k = 0; k < 3; k++) look[j + k] = v[o + 4 + k];
+    look[j + 3] = (i + 0.5) / n;
+    for (let k = 0; k < 3; k++) tint[j + k] = 255 * Math.sqrt(clamp(v[o + 8 + k], 0, 1));
+    tint[j + 3] = 255 * clamp(v[o + 11], 0, 1);
+    heights[i] = look[j];
+  }
+  return {
+    x: cx, z: cz, n, lo, hi, heights,
+    root: new THREE.InstancedBufferAttribute(root, 4),
+    look: new THREE.InstancedBufferAttribute(look, 4),
+    tint: new THREE.InstancedBufferAttribute(tint, 4, true),
+    sphere: new THREE.Sphere(new THREE.Vector3(0, (lo + hi) / 2 + 0.3, 0), Math.hypot(TILE * 0.72, (hi - lo) / 2 + 0.9)),
+  };
+}
+
+// ------------------------------------------------------------------------------------- Pine Isle
+const MOSS = layerColor('moss', [0.06, 0.078, 0.032]);
+/** 0 in the open, 1 under the pines of Pine Isle. */
+function pineShade(x, z, canopy) {
+  let s = 0;
+  for (const c of canopy) s += Math.max(0, 1 - Math.hypot(x - c.x, z - c.z) / c.r);
+  return Math.min(1, s * 1.2);
+}
+/** Rocks and trunks of Pine Isle near a tile, as circles nothing grows in. */
+function pineClear(cx, cz, pad) {
+  const L = pineLayout(), near = (c) => Math.abs(c.x - cx) < pad && Math.abs(c.z - cz) < pad;
+  return [...L.obstacles.filter(near).map((o) => ({ x: o.x, z: o.z, r: o.r + 0.1 })),
+    ...L.rocks.filter(near).map((r) => ({ x: r.x, z: r.z, r: Math.max(r.sx, r.sz) * 0.75 }))];
+}
+
+/** [height, shade, path distance] every half metre over a tile of Pine Isle. */
+const pineGrid = new Float32Array((GRID + 1) * (GRID + 1) * 3);
+function readPine(u, v, out) {
+  const i = Math.min(GRID - 1, Math.floor(u * GRID)), j = Math.min(GRID - 1, Math.floor(v * GRID)), a = u * GRID - i, b = v * GRID - j;
+  const p = (j * (GRID + 1) + i) * 3, q = p + (GRID + 1) * 3;
+  for (let k = 0; k < 3; k++) out[k] = (pineGrid[p + k] * (1 - a) + pineGrid[p + 3 + k] * a) * (1 - b) + (pineGrid[q + k] * (1 - a) + pineGrid[q + 3 + k] * a) * b;
+  // slope across the cell
+  const h00 = pineGrid[p], h10 = pineGrid[p + 3], h01 = pineGrid[q], h11 = pineGrid[q + 3];
+  out[3] = Math.hypot((h10 - h00 + h11 - h01) * 0.5, (h01 - h00 + h11 - h10) * 0.5) / (TILE / GRID);
+}
+
+/** Grass on Pine Isle: its own random numbers, so the home island's meadow stays exactly as it was. */
+function plantPineGrass() {
+  const r = pineRng(8086), tiles = [], tries = TILE * TILE * 26, v = new Float32Array(tries * 12), at4 = new Float32Array(4);
+  const canopy = pineLayout().canopy, H = 54;
+  for (let tz = PINE_ISLE.z - H; tz < PINE_ISLE.z + H; tz += TILE) for (let tx = PINE_ISLE.x - H; tx < PINE_ISLE.x + H; tx += TILE) {
+    const cx = tx + TILE / 2, cz = tz + TILE / 2;
+    let top = -Infinity;
+    for (const ox of [0, 0.5, 1]) for (const oz of [0, 0.5, 1]) top = Math.max(top, pineHeightAt(tx + ox * TILE, tz + oz * TILE));
+    if (top < 0.1) continue;
+    const trees = canopy.filter((c) => Math.abs(c.x - cx) < TILE / 2 + c.r && Math.abs(c.z - cz) < TILE / 2 + c.r);
+    const clear = pineClear(cx, cz, TILE / 2 + 3);
+    for (let j = 0, o = 0; j <= GRID; j++) for (let i = 0; i <= GRID; i++, o += 3) {
+      const x = tx + (i / GRID) * TILE, z = tz + (j / GRID) * TILE;
+      pineGrid[o] = pineHeightAt(x, z); pineGrid[o + 1] = pineShade(x, z, trees); pineGrid[o + 2] = pinePathDist(x, z);
     }
-    tiles.push({
-      x: cx, z: cz, n, lo, hi, heights,
-      root: new THREE.InstancedBufferAttribute(root, 4),
-      look: new THREE.InstancedBufferAttribute(look, 4),
-      tint: new THREE.InstancedBufferAttribute(tint, 4, true),
-      sphere: new THREE.Sphere(new THREE.Vector3(0, (lo + hi) / 2 + 0.3, 0), Math.hypot(TILE * 0.72, (hi - lo) / 2 + 0.9)),
-    });
+    let lo = Infinity, hi = -Infinity, n = 0;
+    for (let i = 0; i < tries; i++) {
+      const u = r(), w = r(), x = tx + u * TILE, z = tz + w * TILE, pick = r(), size = r();
+      readPine(u, w, at4);
+      const h = at4[0], shade = at4[1], pd = at4[2], slope = at4[3];
+      if (h < 0.12 || slope > 0.8 || pd < 0.6 || onJetty(x, z)) continue;
+      if (!isFree(x, z, clear, 1 - 0.3 * size)) continue;
+      if (Math.hypot(x - PINE_CLEARING.x, z - PINE_CLEARING.z) < PINE_CLEARING.r * 0.6 && pick < 0.6) continue;
+      const patchy = noise(x * 0.031 + 0.2, z * 0.031 + 0.6, 1) * 0.7 + noise(x * 0.11, z * 0.11, 2) * 0.3;
+      let tall, spread = 0.24, wide = 0.0040, dry = 0.25 + 0.3 * noise(x * 0.05, z * 0.05, 2);
+      const base = shade > 0.3 ? SOIL : MOSS, dim = 0.85 + 0.3 * size;
+      let rr = base[0] * dim, gg = base[1] * dim, bb = base[2] * dim;
+      if (h < 1.3 && pick < 0.22 * smoothstep(patchy, 0.35, 0.6)) {
+        tall = 0.35 + size * 0.4; spread = 0.17; wide = 0.0045; dry = 0.55 + 0.3 * size;          // sedges between the pebbles
+        rr = 0.12; gg = 0.12; bb = 0.08;
+      } else if (h >= 0.9 && pick < (1 - shade) * 0.8 * smoothstep(patchy, 0.3, 0.62) * smoothstep(pd, 0.6, 1.6) * (1 - smoothstep(slope, 0.45, 0.8))) {
+        tall = lerp(0.22, 0.52, smoothstep(patchy, 0.4, 0.8)) * (0.7 + 0.6 * size);              // clearings
+      } else if (h >= 0.9 && pick < 0.10 * (1 - smoothstep(slope, 0.4, 0.8))) {
+        tall = 0.14 + size * 0.16; wide = 0.0034; dry = 0.45;                                      // a few thin tufts under the trees
+      } else continue;
+      if (h < lo) lo = h; if (h > hi) hi = h;
+      const o = n++ * 12;
+      v[o] = x - cx; v[o + 1] = h; v[o + 2] = z - cz; v[o + 3] = r() * 6.2832;
+      v[o + 4] = tall; v[o + 5] = spread; v[o + 6] = wide;
+      v[o + 8] = rr; v[o + 9] = gg; v[o + 10] = bb; v[o + 11] = dry;
+    }
+    if (n) tiles.push(packTile(cx, cz, v, n, lo, hi));
   }
   return tiles;
 }
@@ -347,7 +425,7 @@ function makeGrass() {
   const group = new THREE.Group(); group.name = 'grass';
   const mat = grassMaterial();
   const clumps = [5, 2, 1].map(clumpGeometry);
-  const tiles = plantGrass();
+  const tiles = [...plantGrass(), ...plantPineGrass()];
   for (const T of tiles) {
     T.geos = clumps.map((c) => {
       const g = new THREE.InstancedBufferGeometry();
@@ -450,6 +528,47 @@ function plantFlora() {
   return out;
 }
 
+/** Ferns and a few herbs on Pine Isle, with their own random numbers (the home island's stay as they were). */
+function plantPineFlora() {
+  const r = pineRng(6060), out = {}, L = pineLayout(), C = PINE_ISLE;
+  const put = (kind, x, z, s) => {
+    const names = FLORA[kind].meshes, name = names[Math.floor(r() * names.length) % names.length];
+    (out[name] ??= []).push({ x, y: pineHeightAt(x, z) - 0.02, z, ry: r() * 6.2832, s: s * (0.8 + r() * 0.45), tone: 0.75 + r() * 0.3, hidden: false });
+  };
+  const blocked = (x, z) => {
+    for (const o of L.obstacles) if ((o.x - x) ** 2 + (o.z - z) ** 2 < (o.r + 0.3) ** 2) return true;
+    for (const k of L.rocks) { const rr = Math.max(k.sx, k.sz) * 0.8; if ((k.x - x) ** 2 + (k.z - z) ** 2 < rr * rr) return true; }
+    return false;
+  };
+  const ok = (x, z) => {
+    const h = pineHeightAt(x, z);
+    if (h < 0.9 || h > 20 || pinePathDist(x, z) < 1.2 || onJetty(x, z)) return false;
+    const sl = Math.hypot(pineHeightAt(x + 0.5, z) - h, pineHeightAt(x, z + 0.5) - h) / 0.5;
+    return sl < 0.9 && !blocked(x, z);
+  };
+  const drifts = (kind, patches, per, radius, want, s = 1) => {
+    for (let i = 0, guard = 0; i < patches && guard < patches * 60; guard++) {
+      const a = r() * 6.2832, d = Math.sqrt(r()) * 50, cx = C.x + Math.cos(a) * d, cz = C.z + Math.sin(a) * d;
+      if (!ok(cx, cz) || !want(pineShade(cx, cz, L.canopy))) continue;
+      i++;
+      for (let k = 0; k < per; k++) {
+        const b = r() * 6.2832, rr = Math.sqrt(r()) * radius * (0.6 + r() * 0.7), x = cx + Math.cos(b) * rr, z = cz + Math.sin(b) * rr;
+        if (ok(x, z)) put(kind, x, z, s);
+      }
+    }
+  };
+  drifts('fern', 120, 6, 2.2, (sh) => sh > 0.15, 1.2);
+  drifts('broad', 16, 3, 1.2, (sh) => sh > 0.3, 0.9);
+  drifts('herb', 18, 5, 1.6, (sh) => sh < 0.6, 1.2);
+  drifts('weed', 50, 4, 1.4, () => true);
+  drifts('clover', 18, 10, 1.0, (sh) => sh < 0.4, 1.0);
+  drifts('yellow', 5, 9, 1.8, (sh) => sh < 0.3, 1.3);
+  for (const list of Object.values(out)) for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(r() * (i + 1)) % (i + 1); [list[i], list[j]] = [list[j], list[i]];
+  }
+  return out;
+}
+
 function floraMaterial(map) {
   const mat = new THREE.MeshLambertMaterial({ map, alphaTest: 0.5, side: THREE.DoubleSide });
   mat.name = 'ground cover';
@@ -494,7 +613,8 @@ function floraMaterial(map) {
 function makeFlora() {
   const group = new THREE.Group(); group.name = 'ground cover';
   const plants = plantFlora();          // placed at once, so hideUnder works before the models arrive
-  const kinds = [];                     // { mesh, list, mats, aFlora, reach, sway, tint }
+  const pinePlants = plantPineFlora();  // Pine Isle's, kept apart so the home island's shares stay the same
+  const kinds = [];                     // { mesh, list, mats, aFlora, reach, sway, tint, area }
   let reach = LEVELS.medium.flora, share = 1, dirty = true, loading = null;
   const last = new THREE.Vector3(1e9, 0, 0);
 
@@ -503,8 +623,9 @@ function makeFlora() {
     const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
     gltf.scene.updateMatrixWorld(true);
     let mat = null;
-    gltf.scene.traverse((o) => {
-      const list = o.isMesh && plants[o.name];
+    const meshes = [];
+    gltf.scene.traverse((o) => { if (o.isMesh) meshes.push(o); });
+    const add = (o, list, area) => {
       if (!list) return;
       if (!mat) { const map = o.material.map; if (map) map.anisotropy = 4; mat = floraMaterial(map); }
       const def = Object.values(FLORA).find((d) => d.meshes.includes(o.name));
@@ -517,8 +638,10 @@ function makeFlora() {
       const mats = new Float32Array(list.length * 16);
       list.forEach((it, i) => m4.compose(p.set(it.x, it.y, it.z), q.setFromAxisAngle(up, it.ry), s.setScalar(it.s)).toArray(mats, i * 16));
       group.add(mesh);
-      kinds.push({ mesh, list, mats, aFlora, sway: def.sway, reach: def.reach, tint: def.tint ?? [1, 1, 0.96] });
-    });
+      kinds.push({ mesh, list, mats, aFlora, sway: def.sway, reach: def.reach, tint: def.tint ?? [1, 1, 0.96], area });
+    };
+    for (const o of meshes) add(o, plants[o.name], null);
+    for (const o of meshes) add(o, pinePlants[o.name], { x: PINE_ISLE.x, z: PINE_ISLE.z, r: 60 });
     dirty = true;
   }
 
@@ -532,7 +655,7 @@ function makeFlora() {
       return loading;
     },
     hideUnder(covered) {
-      for (const list of Object.values(plants)) for (const it of list) it.hidden = !!covered(it.x, it.z);
+      for (const list of [...Object.values(plants), ...Object.values(pinePlants)]) for (const it of list) it.hidden = !!covered(it.x, it.z);
       dirty = true;
     },
     /** Keep only plants within reach in the instance buffers; refreshed after every half metre of movement. */
@@ -542,6 +665,10 @@ function makeFlora() {
       for (const K of kinds) {
         const R = reach * K.reach, n = Math.round(K.list.length * share), im = K.mesh.instanceMatrix.array, c = K.mesh.instanceColor.array, f = K.aFlora.array;
         let k = 0;
+        if (K.area && Math.hypot(eye.x - K.area.x, eye.z - K.area.z) > K.area.r + R) { // nowhere near: skip the whole list
+          if (K.mesh.count) { K.mesh.count = 0; K.mesh.visible = false; }
+          continue;
+        }
         for (let i = 0; i < n; i++) {
           const it = K.list[i];
           if (it.hidden) continue;

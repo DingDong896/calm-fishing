@@ -6,6 +6,7 @@ import { seaWarp, waterState } from '../world/Water.js';
 import { addCaustics } from '../world/terrainMaterial.js';
 import { SKY } from '../world/Sky.js';
 import { Quality } from './Quality.js';
+import { WATER_LOOKS, DEFAULT_LOOK } from '../data/waterLooks.js';
 import { screenMaterial } from './passes/fullscreen.js';
 import { drawnPatch, patchHeight } from './seaSurface.js';
 
@@ -15,6 +16,8 @@ import { drawnPatch, patchHeight } from './seaSurface.js';
  *                   blue lower down and far away
  *   haze, extinction  how far you see: absorb + density * haze + extinction is lost per metre
  *   sand            the sea floor as seen in the mirror of the surface from below
+ *   lake            the same three colours in the green lake water around Pine Isle; the view blends
+ *                   to them as the water look does (Water.js lookAt / LOOK_REGIONS)
  *   rays            strength of the light shafts (High and Ultra)
  *   motes           size of the floating specks in metres; count per `effects` setting
  */
@@ -24,6 +27,7 @@ export const UNDERWATER = {
   haze: 0.35,             // share of the water look's density that hides things (the rest is colour only)
   extinction: [0.0, 0.02, 0.02],
   sand: [0.40, 0.37, 0.30],
+  lake: { shallow: [0.030, 0.085, 0.034], deep: [0.005, 0.022, 0.013], sand: [0.24, 0.24, 0.18] },
   rays: 0.085,
   motes: 0.006,
   moteCount: { low: 0, medium: 900, high: 1600, ultra: 2200 },
@@ -40,8 +44,9 @@ const vec3 = (a) => `vec3(${a.map(glf).join(', ')})`;
  */
 const WATER_LIGHT = /* glsl */`
 uniform vec3 uAbsorb, uExt, uLight;
+uniform vec3 uShallow, uDeepW; // UNDERWATER.shallow / deep, blended toward the lake's
 vec3 lightAt(float z) { return uLight * exp(-uAbsorb * max(z, 0.0) * 1.15); }
-vec3 bodyAt(float z, float d) { return mix(${vec3(UNDERWATER.shallow)}, ${vec3(UNDERWATER.deep)}, smoothstep(0.3, 7.0, z * 0.8 + min(d, 40.0) * 0.08)); }
+vec3 bodyAt(float z, float d) { return mix(uShallow, uDeepW, smoothstep(0.3, 7.0, z * 0.8 + min(d, 40.0) * 0.08)); }
 vec3 waterView(vec3 c, float d, float z0, float z1) {
   vec3 T = exp(-uExt * d);
   float zm = 0.5 * (z0 + z1);
@@ -145,7 +150,7 @@ class UnderwaterPass extends Pass {
       tScene: { value: null }, tDepth: { value: null },
       uCamRot: { value: new THREE.Matrix3() }, uCamPos: { value: new THREE.Vector3() },
       uProjScale: { value: new THREE.Vector2(1, 1) }, uNear: { value: 0.1 }, uFar: { value: 1000 },
-      uTime: o.uTime, uAbsorb: o.uAbsorb, uExt: o.uExt, uLight: o.uLight,
+      uTime: o.uTime, uAbsorb: o.uAbsorb, uExt: o.uExt, uLight: o.uLight, uShallow: o.uShallow, uDeepW: o.uDeepW,
       uPX: o.uPX, uPZ: o.uPZ, uPH: o.uPH,
       tPattern: owner.pattern, uSunRefr: o.uSunRefr, uSunLight: o.uSunLight,
     }, PASS_FRAG, defines);
@@ -169,8 +174,9 @@ class UnderwaterPass extends Pass {
 
 const UNDER_VERT = /* glsl */`
 uniform float uTime;
-uniform sampler2D uDepth;
+uniform sampler2D uDepth, uDepth2;
 uniform float uHalf;
+uniform vec3 uBed2;
 varying vec3 vW;
 varying vec3 vSwell;
 varying float vBed;
@@ -180,7 +186,9 @@ void main() {
   vec3 transformed = position;
   transformed.y += vSwell.x; // exactly as the sea itself (Water.js), so both sides meet
   vW = (modelMatrix * vec4(transformed, 1.0)).xyz;
-  vBed = texture2D(uDepth, (position.xz + uHalf) / (2.0 * uHalf)).g;
+  vec2 q = (position.xz - uBed2.xy) / (2.0 * uBed2.z) + 0.5; // Pine Isle has its own depth map
+  vBed = mix(textureLod(uDepth, (position.xz + uHalf) / (2.0 * uHalf), 0.0).g, textureLod(uDepth2, q, 0.0).g,
+    step(abs(q.x - 0.5), 0.5) * step(abs(q.y - 0.5), 0.5));
   vec4 mvPosition = modelViewMatrix * vec4(transformed, 1.0);
   gl_Position = projectionMatrix * mvPosition;
 }`;
@@ -209,7 +217,7 @@ uniform float uTime;
 uniform sampler2D uRipple;
 uniform sampler2D tSky;
 uniform float ready;
-uniform vec3 sunDir, sunColor, hazeColor;
+uniform vec3 sunDir, sunColor, hazeColor, uSand;
 varying vec3 vW;
 varying vec3 vSwell;
 varying float vBed;
@@ -247,7 +255,7 @@ void main() {
   float down = max(-R.y, 0.12);
   float bed = clamp(vBed, 0.3, 30.0);
   // (what is seen is mostly the first few metres of that ray, which stay shallow when it runs flat)
-  vec3 mirror = waterView(${vec3(UNDERWATER.sand)} * lightAt(bed) * 0.6, bed / down, 0.0, min(bed, 7.0 * down));
+  vec3 mirror = waterView(uSand * lightAt(bed) * 0.6, bed / down, 0.0, min(bed, 7.0 * down));
   vec3 col = sky * (1.0 - F) + mirror * F;
   gl_FragColor = vec4(col, 1.0);
   #include <tonemapping_fragment>
@@ -286,6 +294,11 @@ void main() {
 // ------------------------------------------------------------------------------------- the module
 
 const _m = new THREE.Matrix3(), _v = new THREE.Vector3(), _c = new THREE.Vector3();
+/** 0..1: how far a blended water look has gone from the default toward the lake look (by its absorption). */
+function lakeShare(look) {
+  const a = WATER_LOOKS[DEFAULT_LOOK].absorb, b = WATER_LOOKS.lake.absorb;
+  return THREE.MathUtils.clamp((look.absorb[1] - a[1]) / (b[1] - a[1]), 0, 1);
+}
 const CORNERS = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
 
 /**
@@ -318,6 +331,8 @@ export class Underwater {
     this.shared = {
       uTime: wu.uTime,
       uAbsorb: { value: new THREE.Vector3() }, uExt: { value: new THREE.Vector3() }, uLight: { value: new THREE.Vector3() },
+      uShallow: { value: new THREE.Vector3().fromArray(UNDERWATER.shallow) }, uDeepW: { value: new THREE.Vector3().fromArray(UNDERWATER.deep) },
+      uSand: { value: new THREE.Vector3().fromArray(UNDERWATER.sand) },
       uPX: { value: new THREE.Vector4() }, uPZ: { value: new THREE.Vector4() },
       uPH: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
       uSunRefr: { value: new THREE.Vector3(0, -1, 0) }, uSunLight: { value: new THREE.Vector3() },
@@ -337,11 +352,13 @@ export class Underwater {
     // ---- the underside of the surface
     const sky = world.sky.material.uniforms;
     const uniforms = {
-      uTime: wu.uTime, uDepth: wu.uDepth, uHalf: wu.uHalf, uRipple: wu.uRipple,
+      uTime: wu.uTime, uDepth: wu.uDepth, uHalf: wu.uHalf, uRipple: wu.uRipple, uDepth2: wu.uDepth2, uBed2: wu.uBed2,
       tSky: sky.tSky, ready: sky.ready, sunDir: { value: world.sunDir }, hazeColor: sky.hazeColor,
       sunColor: { value: new THREE.Color().setRGB(...SKY.sunColor) },
       uAbsorb: this.shared.uAbsorb, uExt: this.shared.uExt, uLight: this.shared.uLight,
+      uShallow: this.shared.uShallow, uDeepW: this.shared.uDeepW, uSand: this.shared.uSand,
     };
+    this._look = {};
     this._underMats = {};
     this._underMat = (layers) => (this._underMats[layers] ||= new THREE.ShaderMaterial({
       name: 'SeaUnderside', uniforms, vertexShader: UNDER_VERT, fragmentShader: underFrag(layers),
@@ -479,11 +496,16 @@ export class Underwater {
     else if (!on && this.airFog && scene.fog === this.fog) { scene.fog = this.airFog; this.airFog = null; }
   }
 
-  /** Light colours for this frame, from the water look and the sun. */
+  /** Light colours for this frame, from the water look where the camera is and the sun. */
   _light() {
-    const wu = this.water.userData.uniforms, sh = this.shared, world = this.game.world;
-    sh.uAbsorb.value.copy(wu.uAbsorb.value);
-    sh.uExt.value.copy(wu.uDensity.value).multiplyScalar(UNDERWATER.haze).add(wu.uAbsorb.value).add(_v.fromArray(UNDERWATER.extinction));
+    const sh = this.shared, world = this.game.world;
+    const look = this.water.userData.lookAt(_c.x, _c.z, this._look), lake = lakeShare(look);
+    sh.uAbsorb.value.fromArray(look.absorb);
+    sh.uExt.value.fromArray(look.density).multiplyScalar(UNDERWATER.haze).add(sh.uAbsorb.value).add(_v.fromArray(UNDERWATER.extinction));
+    const L = UNDERWATER.lake;
+    sh.uShallow.value.fromArray(UNDERWATER.shallow).lerp(_v.fromArray(L.shallow), lake);
+    sh.uDeepW.value.fromArray(UNDERWATER.deep).lerp(_v.fromArray(L.deep), lake);
+    sh.uSand.value.fromArray(UNDERWATER.sand).lerp(_v.fromArray(L.sand), lake);
     const sun = world.sun, dir = world.sunDir;
     const k = sun.intensity * Math.max(dir.y, 0) / Math.max(dir.length(), 1e-6);
     // sun on flat water plus the sky's share, as light per unit area (divided by pi)
@@ -496,7 +518,7 @@ export class Underwater {
     sh.uSunRefr.value.normalize();
     sh.uSunLight.value.set(sun.color.r, sun.color.g, sun.color.b).multiplyScalar(sun.intensity * UNDERWATER.rays / Math.PI);
     this.moteUniforms.uColor.value.setRGB(0.75, 0.92, 0.85).multiplyScalar(0.9 * sh.uLight.value.y);
-    this.fog.color.setRGB(UNDERWATER.shallow[0], UNDERWATER.shallow[1], UNDERWATER.shallow[2]).multiplyScalar(sh.uLight.value.y);
+    this.fog.color.setRGB(sh.uShallow.value.x, sh.uShallow.value.y, sh.uShallow.value.z).multiplyScalar(sh.uLight.value.y);
   }
 
   // ----------------------------------------------------------------------------------- the drawn surface

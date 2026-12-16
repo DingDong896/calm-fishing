@@ -1,17 +1,21 @@
 import * as THREE from 'three';
-import { heightAt, WATER_LEVEL, WORLD_HALF } from './terrain.js';
+import { homeHeightAt, WATER_LEVEL, HOME_HALF } from './terrain.js';
+import { PINE_ISLE, pineHeightAt } from './pineIsle.js';
 import { MAX_DEPTH, waveGLSL } from './waves.js';
 import { SceneCopy, WaterReflection } from './WaterReflection.js';
-import { cloneLook, lookAt, LOOK_REGIONS, WATER_LOOKS, DEFAULT_LOOK } from '../data/waterLooks.js';
+import { LOOK_REGIONS, WATER_LOOKS, DEFAULT_LOOK } from '../data/waterLooks.js';
 import { Quality } from '../render/Quality.js';
 
 // The swell lives in waves.js (one table for the shader and for everything that floats).
 // Re-exported here so existing imports (BoatMode, Ferry, Wildlife...) keep working.
 export { waveAt, swellScale, waveSample } from './waves.js';
 
-const DEPTH_HALF = WORLD_HALF; // the depth map covers the whole world mesh
+const DEPTH_HALF = HOME_HALF; // the depth map covers the whole home ground mesh
 const DEPTH_RES = 512;
 const ISLAND_R = 75; // everything tall enough to mirror from afar stands within this far of the centre
+/** A second, smaller depth map around Pine Isle: centre, half size (m), texels along a side. */
+const BED2 = { x: PINE_ISLE.x, z: PINE_ISLE.z, half: PINE_ISLE.reach + 2, res: 256 };
+const ISLE2_R = 62;  // ... and the same for Pine Isle, around its own centre
 
 /**
  * What each `water` setting switches on.
@@ -37,8 +41,6 @@ const LEVELS = {
  */
 export const waterState = { seeThrough: false, under: false };
 
-const _cam = new THREE.Vector3();
-
 /**
  * The sea.
  *
@@ -47,13 +49,17 @@ const _cam = new THREE.Vector3();
  * by slow wind patches so no repeat shows. Detail too small for a pixel isn't lost: it turns into
  * roughness, which is what stretches the sun into a broad glitter path far away.
  * Light: mirror reflection by angle, the sea bed dimmed and tinted by the water in between, and the
- * water's own colour growing with depth. All colours come from data/waterLooks.js.
+ * water's own colour growing with depth. All colours come from data/waterLooks.js: the default look
+ * everywhere, blended per pixel toward the look of the first entry in LOOK_REGIONS around its circle
+ * (the green lake water of Pine Isle), so the colour changes gradually as you sail over.
+ * Depth: a map of the home island, and a second one around Pine Isle (see seaBed() in the shader).
  * Foam: bands that follow the depth contours and reach the beach in time with audio/Ambience.js.
  *
  * Hooks for other modules, on mesh.userData:
  *   uniforms        every uniform below, shared by all quality levels
  *   level           'simple' | 'standard' | 'high' | 'ultra', as currently drawn
  *   setLook(name)   use one look everywhere (null = by position, see LOOK_REGIONS)
+ *   lookAt(x, z, out)  the look as it is drawn at a place (used for the view from under water)
  *   setWake(texture, x, z, size, strength)
  *                   a top-down field centred on x, z and `size` metres wide:
  *                   R = foam 0..1, G = churned-up water 0..1, BA = surface slope (dh/dx, dh/dz).
@@ -65,19 +71,23 @@ const _cam = new THREE.Vector3();
  *   resetCopy()     look again at how the picture's depth is stored before copying it
  */
 export function createWater(renderer) {
-  const look = cloneLook(WATER_LOOKS[DEFAULT_LOOK]);
   const aniso = renderer ? renderer.capabilities.getMaxAnisotropy() : 1;
   const tex = loadTextures(aniso);
   const v3 = () => ({ value: new THREE.Vector3() });
   const uniforms = {
     uTime: { value: 0 },
-    uDepth: { value: bakeDepth() }, uHalf: { value: DEPTH_HALF },
+    uDepth: { value: bakeDepth(0, 0, DEPTH_HALF, DEPTH_RES, homeHeightAt) }, uHalf: { value: DEPTH_HALF },
+    uDepth2: { value: bakeDepth(BED2.x, BED2.z, BED2.half, BED2.res, pineHeightAt) },
+    uBed2: { value: new THREE.Vector3(BED2.x, BED2.z, BED2.half) },
     uRipple: tex.ripples, uFoamTex: tex.foam,
-    // the look
+    // the look (and a second one for the region in LOOK_REGIONS[0], names ending in B)
     uAbsorb: v3(), uDeep: v3(), uDensity: v3(), uGlow: v3(), uReflectTint: v3(), uFoamColor: v3(),
     uOffshore: v3(),                          // strength, from, to
     uSurface: { value: new THREE.Vector4() }, // ripple, patches, micro, refract
     uFoamAmount: { value: 1 }, uGlitter: { value: 0 },
+    uAbsorbB: v3(), uDeepB: v3(), uDensityB: v3(), uGlowB: v3(), uReflectTintB: v3(), uFoamColorB: v3(),
+    uOffshoreB: v3(), uSurfaceB: { value: new THREE.Vector4() }, uFoamAmountB: { value: 1 }, uGlitterB: { value: 0 },
+    uLookArea: { value: new THREE.Vector4(0, 0, 0, 0) }, // x, z, r, 1 / fade (0 = no region)
     // the picture so far
     uScene: { value: null }, uSceneDepth: { value: null },
     uProj: { value: new THREE.Matrix4() }, uNearFar: { value: new THREE.Vector2(0.1, 1000) },
@@ -126,8 +136,7 @@ export function createWater(renderer) {
   mesh.onBeforeRender = (r, scene, camera) => {
     const usable = !!r.getRenderTarget();
     if (usable !== canCopy) { canCopy = usable; changed = true; } // switched at the start of the next frame
-    _cam.setFromMatrixPosition(camera.matrixWorld);
-    writeLook(uniforms, fixedLook ?? lookAt(_cam.x, _cam.z, look, LOOK_REGIONS));
+    writeLooks();
     if (LEVELS[level].tier < 1 || !usable) return;
     uniforms.uProj.value.copy(camera.projectionMatrix);
     uniforms.uNearFar.value.set(camera.near, camera.far);
@@ -148,7 +157,11 @@ export function createWater(renderer) {
     mirrorHide: hide,
     /** The picture's depth buffer changed kind (post-processing added or dropped its depth texture). */
     resetCopy() { copy._rt = null; },
-    setLook(name) { fixedLook = name ? WATER_LOOKS[name] ?? null : null; },
+    setLook(name) { fixedLook = name ? WATER_LOOKS[name] ?? null : null; writeLooks(); },
+    lookAt(x, z, out) {
+      if (fixedLook) return blendLooks(fixedLook, fixedLook, 0, out);
+      return blendLooks(WATER_LOOKS[DEFAULT_LOOK], regionLook() ?? WATER_LOOKS[DEFAULT_LOOK], regionWeight(x, z), out);
+    },
     setWake(texture, x = 0, z = 0, size = 1, strength = 1) {
       uniforms.uWake.value = texture ?? blankTexture();
       uniforms.uWakeArea.value.set(x, z, 1 / size, texture ? strength : 0);
@@ -159,24 +172,62 @@ export function createWater(renderer) {
     },
   };
 
-  writeLook(uniforms, look);
+  const regionLook = () => (fixedLook ? null : WATER_LOOKS[LOOK_REGIONS[0]?.look] ?? null);
+  /** 0..1, how much of the region's look shows at a point: the same smoothstep as the shader. */
+  const regionWeight = (x, z) => {
+    const r = LOOK_REGIONS[0];
+    if (!regionLook()) return 0;
+    const u = Math.min(1, Math.max(0, 1 - (Math.hypot(x - r.x, z - r.z) - r.r) / Math.max(1e-3, r.fade)));
+    return u * u * (3 - 2 * u);
+  };
+  function writeLooks() {
+    writeLook(uniforms, fixedLook ?? WATER_LOOKS[DEFAULT_LOOK], '');
+    const b = regionLook(), r = LOOK_REGIONS[0];
+    if (b) { writeLook(uniforms, b, 'B'); uniforms.uLookArea.value.set(r.x, r.z, r.r, 1 / Math.max(1e-3, r.fade)); }
+    else uniforms.uLookArea.value.set(0, 0, 0, 0);
+  }
+  writeLooks();
   Quality.on('water', (v) => { want = LEVELS[v] ? v : 'standard'; apply(); });
   Quality.on('postfx', () => { canCopy = null; apply(); }, { immediate: false });
   return mesh;
 }
 
-function writeLook(u, L) {
-  u.uAbsorb.value.fromArray(L.absorb);
-  u.uDeep.value.fromArray(L.deep);
-  u.uDensity.value.fromArray(L.density);
-  u.uGlow.value.fromArray(L.glow);
-  u.uReflectTint.value.fromArray(L.reflectTint).multiplyScalar(L.reflect);
-  u.uFoamColor.value.fromArray(L.foamColor);
-  u.uOffshore.value.set(L.offshore, L.offshoreFrom, L.offshoreTo);
-  u.uSurface.value.set(L.ripple, L.patches, L.micro, L.refract);
-  u.uFoamAmount.value = L.foam;
-  u.uGlitter.value = L.glitter;
+/** Put a look into the uniforms; s = '' for the main look, 'B' for the region's. */
+function writeLook(u, L, s) {
+  u['uAbsorb' + s].value.fromArray(L.absorb);
+  u['uDeep' + s].value.fromArray(L.deep);
+  u['uDensity' + s].value.fromArray(L.density);
+  u['uGlow' + s].value.fromArray(L.glow);
+  u['uReflectTint' + s].value.fromArray(L.reflectTint).multiplyScalar(L.reflect);
+  u['uFoamColor' + s].value.fromArray(L.foamColor);
+  u['uOffshore' + s].value.set(L.offshore, L.offshoreFrom, L.offshoreTo);
+  u['uSurface' + s].value.set(L.ripple, L.patches, L.micro, L.refract);
+  u['uFoamAmount' + s].value = L.foam;
+  u['uGlitter' + s].value = L.glitter;
 }
+
+/** Like waterLooks.js blendLooks, but `reflect` is folded in the way writeLook() does it. */
+function blendLooks(a, b, k, out) {
+  for (const key in a) {
+    const va = a[key], vb = b[key];
+    if (typeof va === 'number') out[key] = va + (vb - va) * k;
+    else { out[key] ||= [0, 0, 0]; for (let i = 0; i < va.length; i++) out[key][i] = va[i] + (vb[i] - va[i]) * k; }
+  }
+  return out;
+}
+
+/**
+ * GLSL: the sea floor under a point from the two depth maps (home, then Pine Isle where its map
+ * reaches): x = depth / MAX_DEPTH (0..1), y = signed depth in metres. Outside both, the edge of the
+ * home map: the flat open sea floor, the same depth both maps have at their borders.
+ */
+const SEA_BED = /* glsl */`
+vec2 seaBed(vec2 p) {
+  vec2 a = textureLod(uDepth, (p + uHalf) / (2.0 * uHalf), 0.0).rg;
+  vec2 q = (p - uBed2.xy) / (2.0 * uBed2.z) + 0.5;
+  vec2 b = textureLod(uDepth2, q, 0.0).rg;
+  return mix(a, b, step(abs(q.x - 0.5), 0.5) * step(abs(q.y - 0.5), 0.5));
+}`;
 
 /** Where grid line u (-1..1) of the sea lies, in metres from the centre (the same along x and z). */
 export const seaWarp = (u) => 200 * u + 600 * u * u * u + 1600 * u ** 9;
@@ -232,26 +283,45 @@ function rippleGLSL(n) {
 
 const VERT_PARS = /* glsl */`
 uniform float uTime;
-uniform sampler2D uDepth;
+uniform sampler2D uDepth, uDepth2;
 uniform float uHalf;
+uniform vec3 uBed2;
 varying vec3 vWaterPos;
 varying vec3 vSwell; // height, slope x, slope z
 uniform sampler2D uFoamTex;
 varying vec3 vPlace;  // wind patches (big, small), depth of still water in metres
 ${waveGLSL({ time: 'uTime', depth: 'uDepth', half: 'uHalf' })}
+${SEA_BED}
 // things that only change over many metres are looked up here instead of for every pixel
 vec3 placeAt(vec2 p) {
   float gap = 1.4 * (1.0 + dot(p, p) * 2e-4); // metres between grid points: anything finer would flicker
   float big = textureLod(uFoamTex, p / 173.0 + vec2(uTime * 0.0022, uTime * 0.0012), max(log2(gap * 2.96), 0.0)).b;
   float small = textureLod(uFoamTex, p.yx / 41.0 + vec2(-uTime * 0.006, uTime * 0.009), log2(gap * 12.5)).b;
-  return vec3(big, small, texture2D(uDepth, (p + uHalf) / (2.0 * uHalf)).r * ${glf(MAX_DEPTH)});
+  return vec3(big, small, seaBed(p).x * ${glf(MAX_DEPTH)});
 }`;
 
 const FRAG_PARS = /* glsl */`
 uniform float uTime, uHalf, uFoamAmount, uGlitter;
-uniform sampler2D uDepth, uRipple, uFoamTex, uWake;
+uniform sampler2D uDepth, uDepth2, uRipple, uFoamTex, uWake;
+uniform vec3 uBed2;
 uniform vec3 uAbsorb, uDeep, uDensity, uGlow, uReflectTint, uFoamColor, uOffshore;
 uniform vec4 uSurface, uWakeArea;
+uniform float uFoamAmountB, uGlitterB;
+uniform vec3 uAbsorbB, uDeepB, uDensityB, uGlowB, uReflectTintB, uFoamColorB, uOffshoreB;
+uniform vec4 uSurfaceB, uLookArea;
+// the look at this pixel: the main one blended toward the region's (see lookHere)
+float wFoamAmount, wGlitter;
+vec3 wAbsorb, wDeep, wDensity, wGlow, wReflectTint, wFoamColor, wOffshore;
+vec4 wSurface;
+void lookHere(vec2 p) {
+  float u = clamp(1.0 - (distance(p, uLookArea.xy) - uLookArea.z) * uLookArea.w, 0.0, 1.0);
+  float k = uLookArea.w > 0.0 ? u * u * (3.0 - 2.0 * u) : 0.0;
+  wAbsorb = mix(uAbsorb, uAbsorbB, k); wDeep = mix(uDeep, uDeepB, k); wDensity = mix(uDensity, uDensityB, k);
+  wGlow = mix(uGlow, uGlowB, k); wReflectTint = mix(uReflectTint, uReflectTintB, k); wFoamColor = mix(uFoamColor, uFoamColorB, k);
+  wOffshore = mix(uOffshore, uOffshoreB, k); wSurface = mix(uSurface, uSurfaceB, k);
+  wFoamAmount = mix(uFoamAmount, uFoamAmountB, k); wGlitter = mix(uGlitter, uGlitterB, k);
+}
+${SEA_BED}
 varying vec3 vWaterPos;
 varying vec3 vSwell;
 varying vec3 vPlace;
@@ -326,10 +396,14 @@ void RE_IndirectSpecular_Water(const in vec3 radiance, const in vec3 irradiance,
 /** Works out the surface normal, its roughness and the reflected direction. */
 const surfaceGLSL = (L) => /* glsl */`
   vec2 p = vWaterPos.xz;
+  lookHere(p);
   vec3 toEye = cameraPosition - vWaterPos;
   float eyeDist = length(toEye);
   vec3 Vw = toEye / eyeDist;
   float depthB = vPlace.z; // metres of still water here (at most ${MAX_DEPTH})
+  // out by Pine Isle the sea grid is coarse: read the depth for every pixel instead
+  vec2 bed2 = (p - uBed2.xy) / (2.0 * uBed2.z);
+  if (max(abs(bed2.x), abs(bed2.y)) < 0.5) depthB = textureLod(uDepth2, bed2 + 0.5, 0.0).r * ${glf(MAX_DEPTH)};
 
   // wind patches: slow drifting areas of livelier and calmer water
   float gust = vPlace.x, gust2 = vPlace.y;
@@ -409,7 +483,7 @@ const SHADE = /* glsl */`
     vec3 bed = texture2D(uScene, uv).rgb;
     contact = min(below, contact);
   #else
-    float below = max(texture2D(uDepth, (p + uHalf) / (2.0 * uHalf)).g + vSwell.x, 0.0);
+    float below = max(seaBed(p).y + vSwell.x, 0.0);
     float contact = below;
   #endif
 
@@ -418,7 +492,8 @@ const SHADE = /* glsl */`
   float offshore = mix(1.0, uOffshore.x, smoothstep(uOffshore.y, uOffshore.z, depthB));
   // the modelled sea floor is a square that ends here: fade it out completely, in a circle so its
   // corners never show from the air, and gently, so no ring shows either
-  float rim = smoothstep(0.55, 1.0, length(p) / uHalf);
+  // (around Pine Isle its own map holds the floor)
+  float rim = min(smoothstep(0.55, 1.0, length(p) / uHalf), smoothstep(0.62, 1.0, length(p - uBed2.xy) / uBed2.z));
   offshore += rim * rim * 14.0;
   float path = below * offshore * (1.0 / cosT + 0.85); // down with the sun, back up to the eye
   vec3 through = exp(-uAbsorb * path);
@@ -450,7 +525,11 @@ const SHADE = /* glsl */`
     float last = min(30.0 / Rs.y, 260.0); // nothing but the far background is higher or further than this
     // rays that miss the island can only meet something close by: a boat, a buoy
     float toward = dot(p, Rs.xz), reach2 = dot(Rs.xz, Rs.xz);
-    if (dot(p, p) > ISLAND_R2 && (toward > 0.0 || dot(p, p) - toward * toward / reach2 > ISLAND_R2)) last = min(last, 9.0);
+    if (dot(p, p) > ISLAND_R2 && (toward > 0.0 || dot(p, p) - toward * toward / reach2 > ISLAND_R2)) {
+      vec2 p2 = p - ISLE2_C; // ... nor Pine Isle
+      float toward2 = dot(p2, Rs.xz);
+      if (dot(p2, p2) > ISLE2_R2 && (toward2 > 0.0 || dot(p2, p2) - toward2 * toward2 / reach2 > ISLE2_R2)) last = min(last, 9.0);
+    }
     vec2 huv = vec2(0.0);
     for (int i = 0; i < 7; i++) {
       vec4 c = c0 + cd * t;
@@ -526,7 +605,7 @@ const SHADE = /* glsl */`
       float along = FOAM_TEX(p / 47.0 + 0.31, 47.0).b;
       float patchy = FOAM_TEX(p / 19.0 + vec2(0.6, uTime * 0.004), 19.0).b;
       // signed height of the water over the sand
-      float shoreD = textureLod(uDepth, (p + uHalf) / (2.0 * uHalf), 0.0).g + vSwell.x;
+      float shoreD = seaBed(p).y + vSwell.x;
       // the edge never runs in a clean line: frayed over a few metres, and patchy along the beach
       shoreD += (FOAM_TEX(p / 11.0 - 0.17, 11.0).b - 0.5) * 0.16 * smoothstep(-0.05, 0.12, shoreD);
       // a band starts in knee-deep water and runs up the beach. It arrives at the waterline when uTime * 1.5
@@ -568,6 +647,9 @@ const SHADE = /* glsl */`
     diffuseColor.a = cover;
   #endif`;
 
+/** The shading reads the look at this pixel (wAbsorb...), not the main look's uniforms (uAbsorb...). */
+const byPlace = (src) => src.replace(/\bu(Absorb|Deep|Density|Glow|ReflectTint|FoamColor|Offshore|Surface|FoamAmount|Glitter)\b/g, 'w$1');
+
 function makeMaterial(L, uniforms) {
   const solid = L.tier > 0;
   const mat = new THREE.MeshStandardMaterial({
@@ -580,6 +662,7 @@ function makeMaterial(L, uniforms) {
   mat.name = 'water';
   mat.defines = {
     STANDARD: '', ISLAND_R2: glf(ISLAND_R * ISLAND_R), WATER_TIER: L.tier, MIRROR_TAPS: L.taps || 1,
+    ISLE2_R2: glf(ISLE2_R * ISLE2_R), ISLE2_C: `vec2(${glf(PINE_ISLE.x)}, ${glf(PINE_ISLE.z)})`,
     SHORE_PHASE: `(${(0.8 - Math.PI / 2).toFixed(6)})`,
   };
   mat.customProgramCacheKey = () => `water-${L.tier}-${L.layers}`;
@@ -597,8 +680,8 @@ function makeMaterial(L, uniforms) {
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>\n${FRAG_PARS}`)
       .replace('#include <lights_physical_pars_fragment>', `#include <lights_physical_pars_fragment>\n${LIGHTING}`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${surfaceGLSL(L)}`)
-      .replace('#include <opaque_fragment>', `${SHADE}\n#include <opaque_fragment>`);
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${byPlace(surfaceGLSL(L))}`)
+      .replace('#include <opaque_fragment>', `${byPlace(SHADE)}\n#include <opaque_fragment>`);
   };
   return mat;
 }
@@ -671,22 +754,23 @@ function blankTexture() {
 }
 
 /**
- * Water depth around the island: R = depth / MAX_DEPTH (0..1, what the swell uses),
- * G = depth in metres, signed, so it carries on up the beach (for the foam).
+ * Water depth over a square (centre cx, cz, half size in metres, res texels a side) from a height
+ * function: R = depth / MAX_DEPTH (0..1, what the swell uses), G = depth in metres, signed, so it
+ * carries on up the beach (for the foam).
  */
-function bakeDepth() {
+function bakeDepth(cx, cz, size, res, heightFn) {
   const half = THREE.DataUtils.toHalfFloat;
-  const data = new Uint16Array(DEPTH_RES * DEPTH_RES * 4);
-  for (let j = 0; j < DEPTH_RES; j++) {
-    for (let i = 0; i < DEPTH_RES; i++) {
-      const x = -DEPTH_HALF + ((i + 0.5) / DEPTH_RES) * DEPTH_HALF * 2;
-      const z = -DEPTH_HALF + ((j + 0.5) / DEPTH_RES) * DEPTH_HALF * 2;
-      const d = WATER_LEVEL - heightAt(x, z), o = (j * DEPTH_RES + i) * 4;
+  const data = new Uint16Array(res * res * 4);
+  for (let j = 0; j < res; j++) {
+    for (let i = 0; i < res; i++) {
+      const x = cx - size + ((i + 0.5) / res) * size * 2;
+      const z = cz - size + ((j + 0.5) / res) * size * 2;
+      const d = WATER_LEVEL - heightFn(x, z), o = (j * res + i) * 4;
       data[o] = half(THREE.MathUtils.clamp(d / MAX_DEPTH, 0, 1));
       data[o + 1] = half(d);
     }
   }
-  const tex = new THREE.DataTexture(data, DEPTH_RES, DEPTH_RES, THREE.RGBAFormat, THREE.HalfFloatType);
+  const tex = new THREE.DataTexture(data, res, res, THREE.RGBAFormat, THREE.HalfFloatType);
   tex.magFilter = tex.minFilter = THREE.LinearFilter;
   tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.needsUpdate = true;

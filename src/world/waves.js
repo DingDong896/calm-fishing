@@ -7,7 +7,7 @@
  *
  * Pure JS: no three.js import, so Node tests can load it.
  */
-import { heightAt, WATER_LEVEL } from './terrain.js';
+import { homeHeightAt, WATER_LEVEL } from './terrain.js';
 
 /** Depth (m) at which the depth map saturates. The water's depth texture stores depth / MAX_DEPTH. */
 export const MAX_DEPTH = 4;
@@ -58,9 +58,13 @@ function gap2(x, z) { const r2 = x * x + z * z; return GAP2_A + GAP2_B * r2 + GA
 /** How much of wave w is drawn at grid step^2 g (0..1). */
 const _keep = (w, g) => 1 - _smooth(w[5], w[6], g);
 
-/** How big the swell is by water depth (shallows .. open sea). */
+/**
+ * How big the swell is by water depth (shallows .. open sea). Like the shader's depth map, this only
+ * knows the home island's sea floor: Pine Isle lies so far out that the swell has faded away there
+ * (see GAP2_*), and its water is flat calm whatever the depth.
+ */
 export function swellScale(x, z) {
-  const d = Math.min(MAX_DEPTH, Math.max(0, WATER_LEVEL - heightAt(x, z)));
+  const d = Math.min(MAX_DEPTH, Math.max(0, WATER_LEVEL - homeHeightAt(x, z)));
   const u = Math.min(1, Math.max(0, (d - SWELL_DEPTH0) / (SWELL_DEPTH1 - SWELL_DEPTH0)));
   return SWELL_NEAR + (SWELL_FAR - SWELL_NEAR) * u * u * (3 - 2 * u);
 }

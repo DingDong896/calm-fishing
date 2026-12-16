@@ -7,13 +7,18 @@
  *   - a main island about 80 m across, with a beach on the south side (dock + spawn)
  *   - COVE: a sheltered round inlet bitten into the west coast
  *   - REEF: a shallow coral reef out in the open sea to the east, best reached by boat
+ * Far out to the south-west lies a second island, Pine Isle (pineIsle.js). Its ground only exists
+ * inside its own reach; everywhere else heightAt() is exactly the home island's homeHeightAt().
  */
 import { HOUSE } from './houseSpot.js';
+import { inPineReach, pineHeightAt } from './pineIsle.js';
 
 export const WATER_LEVEL = 0;
 
-/** The world mesh / depth map cover x,z in [-WORLD_HALF, WORLD_HALF]. */
-export const WORLD_HALF = 140;
+/** The home island's ground mesh and the sea's main depth map cover x,z in [-HOME_HALF, HOME_HALF]. */
+export const HOME_HALF = 140;
+/** Boats can sail anywhere in x,z [-WORLD_HALF, WORLD_HALF] (far enough to reach Pine Isle and beyond). */
+export const WORLD_HALF = 560;
 
 export const COVE = { x: -39, z: -10, r: 14 };
 export const REEF = { x: 92, z: 18, r: 18 };
@@ -26,7 +31,13 @@ function smoothstep(a, b, x) {
 }
 const lerp = (a, b, t) => a + (b - a) * t;
 
+/** Ground height anywhere: the home island, or Pine Isle inside its reach. */
 export function heightAt(x, z) {
+  return inPineReach(x, z) ? pineHeightAt(x, z) : homeHeightAt(x, z);
+}
+
+/** The home island's ground on its own (out at sea it is a flat floor at -3.8 m). */
+export function homeHeightAt(x, z) {
   // low-frequency wobble so the coastline isn't a perfect circle
   const wobble =
     Math.sin(x * 0.055 + 1.3) * 5.5 +

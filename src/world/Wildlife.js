@@ -1,12 +1,13 @@
 import * as THREE from 'three';
 import { heightAt, COVE, REEF } from './terrain.js';
+import { PINE_ISLE, rng as pineRng } from './pineIsle.js';
 import { keepClear } from './Island.js';
 import { waveAt } from './Water.js';
 
 /**
  * Ambient wildlife (not catchable): fish schools in the shallows, bright reef
  * fish and a sea turtle over the reef, dolphins arcing far offshore, crabs on
- * the beach and ducks paddling in the cove. Instanced and cheap.
+ * the beach and ducks paddling in the cove, and dark lake fish around Pine Isle. Instanced and cheap.
  * createWildlife(scene) -> { update(dt, t, cameraPos) }
  */
 function rng(seed) { return () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646; }
@@ -57,21 +58,21 @@ const fishMat = () => {
 const timeU = { uTime: { value: 0 } };
 
 class School {
-  constructor(mesh, start, count, home, radius, colours, depthMin) {
-    Object.assign(this, { mesh, start, count, home, radius, depthMin });
+  constructor(mesh, start, count, home, radius, colours, depthMin, rnd = rand) {
+    Object.assign(this, { mesh, start, count, home, radius, depthMin, rnd });
     this.c = home.clone(); this.target = home.clone(); this.speed = 1; this.timer = 0;
     this.fish = Array.from({ length: count }, () => ({
-      p: home.clone().add(new THREE.Vector3((rand() - 0.5) * 2, 0, (rand() - 0.5) * 2)),
-      v: new THREE.Vector3(), off: new THREE.Vector3((rand() - 0.5) * 2.2, (rand() - 0.5) * 0.3, (rand() - 0.5) * 2.2), ph: rand() * 6.3,
+      p: home.clone().add(new THREE.Vector3((this.rnd() - 0.5) * 2, 0, (this.rnd() - 0.5) * 2)),
+      v: new THREE.Vector3(), off: new THREE.Vector3((this.rnd() - 0.5) * 2.2, (this.rnd() - 0.5) * 0.3, (this.rnd() - 0.5) * 2.2), ph: this.rnd() * 6.3,
     }));
     const c = new THREE.Color();
-    for (let i = 0; i < count; i++) mesh.setColorAt(start + i, c.set(colours[i % colours.length]).offsetHSL(0, 0, (rand() - 0.5) * 0.08));
+    for (let i = 0; i < count; i++) mesh.setColorAt(start + i, c.set(colours[i % colours.length]).offsetHSL(0, 0, (this.rnd() - 0.5) * 0.08));
     this.pickTarget();
   }
   okWater(x, z) { return heightAt(x, z) < -this.depthMin; }
   pickTarget() {
     for (let k = 0; k < 20; k++) {
-      const a = rand() * 6.3, r = rand() * this.radius, x = this.home.x + Math.cos(a) * r, z = this.home.z + Math.sin(a) * r;
+      const a = this.rnd() * 6.3, r = this.rnd() * this.radius, x = this.home.x + Math.cos(a) * r, z = this.home.z + Math.sin(a) * r;
       if (this.okWater(x, z)) { this.target.set(x, 0, z); return; }
     }
     this.target.copy(this.home);
@@ -79,8 +80,8 @@ class School {
   update(dt, t) {
     this.timer -= dt;
     if (this.timer <= 0 || this.c.distanceTo(this.target) < 0.5) {
-      this.pickTarget(); this.timer = 3 + rand() * 6;
-      this.speed = rand() < 0.25 ? 3.2 : 0.9; // now and then the school darts away
+      this.pickTarget(); this.timer = 3 + this.rnd() * 6;
+      this.speed = this.rnd() < 0.25 ? 3.2 : 0.9; // now and then the school darts away
     }
     this.speed = Math.max(0.9, this.speed - dt * 0.8);
     const d = _p.copy(this.target).sub(this.c); d.y = 0;
@@ -178,7 +179,17 @@ export function createWildlife(scene) {
   shoreHomes.forEach((h, i) => schools.push(new School(shoreMesh, i * SHORE_N, SHORE_N, h, 7, ['#c9d6dc', '#a9bcc8', '#d8dccf'], 0.5)));
   const reefCols = [['#ffd23f', '#ffe066'], ['#3fa7ff', '#5fc1ff'], ['#ff8a3d', '#ffffff'], ['#b56cf0', '#ff7fb6'], ['#4fd1c5', '#ffd23f']];
   reefHomes.forEach((h, i) => schools.push(new School(reefMesh, i * REEF_N, REEF_N, h, 8, reefCols[i % 5], 0.6)));
-  for (const m of [shoreMesh, reefMesh]) { m.frustumCulled = false; group.add(m); m.instanceColor.needsUpdate = true; }
+  // lake fish around Pine Isle: their own random numbers, so everything at home stays as it was
+  const pineRand = pineRng(5150), pineHomes = [];
+  for (let k = 0; k < 400 && pineHomes.length < 6; k++) {
+    const a = pineRand() * 6.3, r = 28 + pineRand() * 30, x = PINE_ISLE.x + Math.cos(a) * r, z = PINE_ISLE.z + Math.sin(a) * r, h = heightAt(x, z);
+    const p = new THREE.Vector3(x, 0, z);
+    if (h > -2.8 && h < -0.9 && pineHomes.every((q) => q.distanceTo(p) > 12)) pineHomes.push(p);
+  }
+  const PINE_N = 11;
+  const pineMesh = new THREE.InstancedMesh(fishGeo(0.8), fishMat(), Math.max(1, pineHomes.length * PINE_N));
+  pineHomes.forEach((h, i) => schools.push(new School(pineMesh, i * PINE_N, PINE_N, h, 9, ['#7d7c55', '#8f8a60', '#646b48'], 0.6, pineRand)));
+  for (const m of [shoreMesh, reefMesh, pineMesh]) { m.frustumCulled = false; group.add(m); m.instanceColor.needsUpdate = true; }
 
   // ---- sea turtle gliding around the reef, surfacing now and then
   const turtle = makeTurtle(); group.add(turtle);
@@ -219,14 +230,11 @@ export function createWildlife(scene) {
     update(dt, t, cameraPos) {
       dt = Math.min(dt, 0.1);
       timeU.uTime.value = t;
-      let shoreDirty = false, reefDirty = false;
       for (const s of schools) {
         if (!near(cameraPos, s.c.x, s.c.z, 70)) continue;
         s.update(dt, t);
-        if (s.mesh === shoreMesh) shoreDirty = true; else reefDirty = true;
+        s.mesh.instanceMatrix.needsUpdate = true;
       }
-      if (shoreDirty) shoreMesh.instanceMatrix.needsUpdate = true;
-      if (reefDirty) reefMesh.instanceMatrix.needsUpdate = true;
 
       if (near(cameraPos, REEF.x, REEF.z, 90)) {
         const a = t * 0.06, r = REEF.r * 0.75 + Math.sin(t * 0.13) * 3;
