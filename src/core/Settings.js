@@ -69,6 +69,9 @@ export class Settings {
       const bad = !(k in saved) || (ALLOWED[k] && !ALLOWED[k].has(saved[k]));
       if (bad) this.values[k] = base[k];
     }
+    // a named preset always means exactly its values (any hand change makes it 'custom'),
+    // so a preset that gained or changed an option takes effect for returning players too
+    if (PRESETS[preset]) for (const k of GRAPHICS_KEYS) this.values[k] = PRESETS[preset][k];
   }
 
   get(k) { return this.values[k]; }

@@ -24,7 +24,7 @@ import bpy, bmesh, math, os, sys, random
 import numpy as np
 from mathutils import Vector, Matrix, Euler, Quaternion
 
-HERE = os.path.dirname(os.path.abspath(__file__)) if '__file__' in dir() else r'C:\Users\brand\Desktop\Fishing Three.js\tools\blender'
+HERE = os.path.dirname(os.path.abspath(__file__)) if '__file__' in dir() else os.path.join(os.getcwd(), 'tools', 'blender')
 sys.path.insert(0, HERE)
 import importlib, bakelab
 importlib.reload(bakelab)

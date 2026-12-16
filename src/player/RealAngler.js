@@ -13,7 +13,7 @@ import { loadGLTF } from '../core/loadModel.js';
  * It offers the same small interface as Character.js, so Player.js can swap it in:
  *   angler.root                    Group to add to the player object (feet at y = 0, facing +z)
  *   angler.seated                  true: the sitting clip (the seat contact is SEAT_CONTACT above the origin,
- *                                  which is what BoatMode's `seat.y - 0.86 + 0.08` already assumes)
+ *                                  so BoatMode puts the hips at seat.y - SEAT_CONTACT)
  *   angler.animate(dt, speed)      idle / walk / run picked and speed-matched from the ground speed (m/s)
  *   angler.reach({ right, left })  put the hands on points given in root space (null = the clip's own arm pose)
  *   angler.setBodyVisible(v)       false for first person: the head and hood fold away, arms and body stay
@@ -62,7 +62,7 @@ export function createRealAngler(opts) {
 const _S = new THREE.Vector3(), _E = new THREE.Vector3(), _W = new THREE.Vector3(), _G = new THREE.Vector3();
 const _T = new THREE.Vector3(), _Tw = new THREE.Vector3(), _P = new THREE.Vector3(), _d = new THREE.Vector3();
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _q = new THREE.Quaternion(), _qp = new THREE.Quaternion();
-const _qw = new THREE.Quaternion(), _y = new THREE.Vector3();
+const _qw = new THREE.Quaternion(), _y = new THREE.Vector3(), _c = new THREE.Vector3();
 
 export class RealAngler {
   constructor({ hands = 'anatomical' } = {}) {
@@ -191,7 +191,7 @@ export class RealAngler {
       _b.copy(pole).addScaledVector(_d, -pole.dot(_d)).normalize();
       const A = Math.acos(THREE.MathUtils.clamp((a * a + dist * dist - b * b) / (2 * a * dist), -1, 1));
       _a.copy(_S).addScaledVector(_d, Math.cos(A) * a).addScaledVector(_b, Math.sin(A) * a);   // new elbow
-      aim(up, _E.sub(_S), _a.clone().sub(_S));
+      aim(up, _E.sub(_S), _c.copy(_a).sub(_S));
       lo.getWorldPosition(_E); hand.getWorldPosition(_W);
       _Tw.copy(_S).addScaledVector(_d, dist);
       aim(lo, _W.sub(_E), _Tw.sub(_E));

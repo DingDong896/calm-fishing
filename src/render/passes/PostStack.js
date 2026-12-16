@@ -121,7 +121,7 @@ export class PostStack {
       if (!pass.scene || !pass.camera || !material) continue;
       const own = pass.fullscreenMaterial;
       pass.fullscreenMaterial = material;
-      r.setRenderTarget(this.composer.inputBuffer); // these draw into targets, never the canvas
+      r.setRenderTarget(pass.renderToScreen ? null : this.composer.inputBuffer); // the last pass draws to the canvas
       try { await r.compileAsync(pass.scene, pass.camera); } catch { /* compiles on first use instead */ }
       finally { pass.fullscreenMaterial = own; r.setRenderTarget(previous); }
     }
