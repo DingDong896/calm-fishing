@@ -45,7 +45,7 @@ export class SwimmingFish {
 
   _useModel(fish, sizeCm) {
     this.fish = fish;
-    this.solid = waterState.seeThrough;
+    this.solid = waterState.seeThrough || !!waterState.under; // seen from under the sea it is simply there
     const key = `${fish.id}/${this.solid ? 'solid' : 'overlay'}`;
     let m = this.models.get(key);
     if (!m) {
@@ -122,7 +122,7 @@ export class SwimmingFish {
     }
     if (this.state === 'hidden') return;
     this.stateT += dt;
-    if (this.solid !== waterState.seeThrough) this._useModel(this.fish, this.sizeCm); // the Water setting changed
+    if (this.solid !== (waterState.seeThrough || !!waterState.under)) this._useModel(this.fish, this.sizeCm); // the Water setting changed, or the camera went under
 
     const tg = this._tg;
     const mouthOff = this.len * 0.48;

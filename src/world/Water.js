@@ -33,8 +33,9 @@ const LEVELS = {
 /**
  * How the water is being drawn right now. `seeThrough` means solid things under water are part of the
  * picture the water looks at, so they must be drawn solid, before it (see fishing/SwimmingFish.js).
+ * `under` means the camera itself is below the surface (set by render/Underwater.js).
  */
-export const waterState = { seeThrough: false };
+export const waterState = { seeThrough: false, under: false };
 
 const _cam = new THREE.Vector3();
 
@@ -58,9 +59,10 @@ const _cam = new THREE.Vector3();
  *                   R = foam 0..1, G = churned-up water 0..1, BA = surface slope (dh/dx, dh/dz).
  *                   A float or half-float texture; world +x = +u, world +z = +v.
  *
- * For an underwater view: this surface is front-sided, so it is already invisible from below. Build the
- * underside as its own back-side mesh from the same `geometry`, waveGLSL() and `uniforms`
- * (uTime, uDepth, uHalf for the shape; uRipple for detail; uAbsorb, uDeep, uDensity for the fog colour).
+ * This surface is front-sided, so it is invisible from below: render/Underwater.js draws the underside
+ * from the same `geometry`, waveGLSL() and `uniforms`, and finds the exact drawn height with seaWarp().
+ *   mirrorHide      objects the mirror image must leave out (the underside adds itself)
+ *   resetCopy()     look again at how the picture's depth is stored before copying it
  */
 export function createWater(renderer) {
   const look = cloneLook(WATER_LOOKS[DEFAULT_LOOK]);
@@ -143,6 +145,9 @@ export function createWater(renderer) {
   mesh.userData = {
     uniforms,
     get level() { return level; },
+    mirrorHide: hide,
+    /** The picture's depth buffer changed kind (post-processing added or dropped its depth texture). */
+    resetCopy() { copy._rt = null; },
     setLook(name) { fixedLook = name ? WATER_LOOKS[name] ?? null : null; },
     setWake(texture, x = 0, z = 0, size = 1, strength = 1) {
       uniforms.uWake.value = texture ?? blankTexture();
@@ -173,17 +178,19 @@ function writeLook(u, L) {
   u.uGlitter.value = L.glitter;
 }
 
+/** Where grid line u (-1..1) of the sea lies, in metres from the centre (the same along x and z). */
+export const seaWarp = (u) => 200 * u + 600 * u * u * u + 1600 * u ** 9;
+
 /**
  * A square grid, about 1 m between points near the island and coarse far out, so the swell you see is
  * the same swell boats ride on (waveAt). It reaches 2.4 km out, well into the haze.
  */
-function seaGrid(seg) {
+export function seaGrid(seg) {
   const geo = new THREE.PlaneGeometry(2, 2, seg, seg);
   geo.rotateX(-Math.PI / 2); // position.xz is now the world plane
   geo.deleteAttribute('uv');
-  const warp = (u) => 200 * u + 600 * u * u * u + 1600 * u ** 9;
   const pa = geo.attributes.position;
-  for (let i = 0; i < pa.count; i++) { pa.setX(i, warp(pa.getX(i))); pa.setZ(i, warp(pa.getZ(i))); }
+  for (let i = 0; i < pa.count; i++) { pa.setX(i, seaWarp(pa.getX(i))); pa.setZ(i, seaWarp(pa.getZ(i))); }
   geo.computeBoundingSphere();
   return geo;
 }

@@ -3,6 +3,7 @@ import { Quality } from '../render/Quality.js';
 import { GRAPHICS_KEYS } from './Settings.js';
 import { installFilmToneMapping } from '../render/passes/filmLook.js';
 import { installShadowCascade } from '../render/passes/shadowCascade.js';
+import { Underwater } from '../render/Underwater.js';
 
 // both patch three's shared shader text, so they have to run before any material compiles
 const FILM_TONE_MAPPING = installFilmToneMapping();
@@ -46,6 +47,7 @@ export class PostFX {
     this.sunDir = new THREE.Vector3(0, 1, 0);
     this._setupSunShadow();
 
+    this.underwater = new Underwater(game); // the view from under the sea; its pass joins the chain below
     this.stack = null;
     this._queued = false;
     this._job = 0;
@@ -71,6 +73,7 @@ export class PostFX {
       await this.ready;
       if (job !== this._settling) return;
       await this.stack?.compilePasses?.();
+      this.underwater.prepareCompile();
       await pipeline.compileAsync();
     })();
     this.settled = Promise.race([work, timeout]).catch((e) => console.warn('Shader pre-compile skipped', e)).finally(release);
@@ -95,7 +98,7 @@ export class PostFX {
       try {
         const { PostStack } = await import('../render/passes/PostStack.js');
         if (job !== this._job) return this.ready; // settings changed again while loading
-        stack = await PostStack.create(renderer, scene, camera, { level, ao, getSunDir: (out) => this.readSunDir(out) });
+        stack = await PostStack.create(renderer, scene, camera, { level, ao, getSunDir: (out) => this.readSunDir(out), underwater: this.underwater });
       } catch (e) {
         console.warn('Post-processing unavailable, drawing without it', e);
       }
