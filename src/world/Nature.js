@@ -202,13 +202,14 @@ export function createNature(scene) {
 
   // grass and flowers under things you build are tucked away (and come back if you take it down)
   const plantMeshes = [grass, ...flowers.children];
+  const full = new Map(plantMeshes.map((im) => [im, im.count])); // every planted instance
   const originals = new Map();
   const zero = new THREE.Matrix4().makeScale(0, 0, 0), tmp = new THREE.Matrix4();
   function hideUnder(covered) {
     for (const im of plantMeshes) {
       let orig = originals.get(im);
       if (!orig) { orig = im.instanceMatrix.array.slice(); originals.set(im, orig); }
-      for (let i = 0; i < im.count; i++) {
+      for (let i = 0; i < full.get(im); i++) {
         const x = orig[i * 16 + 12], z = orig[i * 16 + 14];
         im.setMatrixAt(i, covered(x, z) ? zero : tmp.fromArray(orig, i * 16));
       }
@@ -216,8 +217,14 @@ export function createNature(scene) {
     }
   }
 
+  /** Grass and flowers setting: show this fraction of them (they're scattered at random, so any share looks even). */
+  function setDensity(f) {
+    for (const im of plantMeshes) im.count = Math.max(1, Math.round(full.get(im) * Math.min(1, Math.max(0.05, f))));
+  }
+
   return {
     hideUnder,
+    setDensity,
     update(dt, t) {
       windUniforms.uTime.value = t;
       clouds.userData.update(dt);

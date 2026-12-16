@@ -3,6 +3,22 @@ import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferG
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { heightAt, COVE } from './terrain.js';
 import { keepClear } from './Island.js';
+import { loadGLTF } from '../core/loadModel.js';
+
+// public/models/palm_parts.glb (tools/blender/palmlab.py): three coconut palms with vertex colours
+let PALMS = null;
+export async function loadPalmParts(url = `${import.meta.env?.BASE_URL ?? '/'}models/palm_parts.glb`) {
+  try {
+    const gltf = await loadGLTF(url);
+    const byName = {};
+    gltf.scene.traverse((o) => { if (o.isMesh) byName[o.name] = o.geometry; });
+    PALMS = ['palm_a', 'palm_b', 'palm_c'].map((n) => byName[n]).filter(Boolean);
+    if (PALMS.length < 3) PALMS = null;
+  } catch (e) {
+    console.warn('Palm models not loaded, using built-in palms', e);
+  }
+  return !!PALMS;
+}
 
 /**
  * Island scenery, all procedural: broadleaf trees, layered pines, blossom trees,
@@ -367,7 +383,9 @@ export function createScenery(scene) {
     bushLists[n % 3].push({ x, y: h - 0.05, z, s: 0.7 + rand() * 0.6, ry: rand() * 6.3, color: tintNear(0.1) });
     occupy('bush', x, z, 0.8); n++;
   }
-  const palmVariants = [palm(), palm(), palm()], palmLists = [[], [], []];
+  // the built-in palms still run (they use the seeded random numbers, so everything placed after
+  // them stays put), but the Blender palms are used when they've loaded
+  const palmVariants = [palm(), palm(), palm()].map((g, i) => PALMS?.[i] ?? g), palmLists = [[], [], []];
   for (let tries = 0, n = 0; tries < 6000 && n < 30; tries++) {
     const x = (rand() - 0.5) * 120, z = (rand() - 0.5) * 120, h = heightAt(x, z);
     if (h < 0.8 || h > 1.85 || keepClear(x, z, 1) || !isFree(x, z, 1.4)) continue;

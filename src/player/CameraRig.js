@@ -2,6 +2,10 @@ import * as THREE from 'three';
 import { heightAt } from '../world/terrain.js';
 
 const _dir = new THREE.Vector3(), _look = new THREE.Vector3();
+const _ray = new THREE.Raycaster();
+
+/** Is this object actually drawn (it and every parent visible)? Hidden roofs mustn't stop the camera. */
+function shown(o) { for (; o; o = o.parent) if (!o.visible) return false; return true; }
 
 /** Drag-to-orbit third person camera; press V for first person. */
 export class CameraRig {
@@ -18,6 +22,20 @@ export class CameraRig {
     this.bounds = null;  // { x0, x1, y0, y1, z0, z1 } world box to stay inside (e.g. indoors), or null
     this._boom = 6;      // current (possibly shortened) camera distance
     this._closeFP = false;
+    this.colliders = [];
+    this.sensitivity = 1; // mouse look speed (settings)
+    this.invertY = false; // outdoors: solid things (houses, stalls, built walls) the camera won't pass through
+  }
+
+  /** Outdoors: shorten the boom so the camera stops just in front of the first solid thing behind the angler. */
+  _clearBoom(from, dir, want) {
+    if (!this.colliders.length) return want;
+    _ray.set(from, dir); _ray.far = want + 0.3;
+    for (const h of _ray.intersectObjects(this.colliders, true)) {
+      if (h.object.userData.noCameraHit || h.object.isPoints || h.object.isLine || h.object.isSprite || !shown(h.object)) continue;
+      return Math.max(0.35, h.distance - 0.3);
+    }
+    return want;
   }
 
   /** Longest boom (<= want) from the look point along dir that stays inside the bounds, with a margin. */
@@ -57,8 +75,9 @@ export class CameraRig {
       this._wantLock = false;
     } else if (input.locked) input.unlock();
     if (input.dragging || input.locked) {
-      this.yaw -= input.mouseDX * 0.005;
-      this.pitch = THREE.MathUtils.clamp(this.pitch + input.mouseDY * 0.005, -1.2, 1.3);
+      const k = 0.005 * this.sensitivity;
+      this.yaw -= input.mouseDX * k;
+      this.pitch = THREE.MathUtils.clamp(this.pitch + input.mouseDY * k * (this.invertY ? -1 : 1), -1.2, 1.3);
     }
     this.distance = THREE.MathUtils.clamp(this.distance + input.wheel * 0.005, 2.5, 14);
 
@@ -75,7 +94,8 @@ export class CameraRig {
     const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
     const dir = _dir.set(-Math.sin(this.yaw) * cp, sp, -Math.cos(this.yaw) * cp);
     // indoors the boom shortens so the camera never goes through a wall or the ceiling
-    const want = this.bounds ? this._fitBoom(this._smooth, dir, this.distance) : this.distance;
+    // outdoors it stops in front of walls and roofs instead of passing into a house
+    const want = this.bounds ? this._fitBoom(this._smooth, dir, this.distance) : this._clearBoom(this._smooth, dir, this.distance);
     // no room for a proper over-the-shoulder view: look through the angler's eyes instead (with a
     // little hysteresis so it doesn't flicker at the edge)
     this._closeFP = !!this.bounds && !this.firstPerson && want < (this._closeFP ? 1.0 : 0.75);

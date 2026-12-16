@@ -98,6 +98,10 @@ export class ShoreMode {
     // inside a room you built (floor + roof + walls): the camera stays in the room too
     const room = indoors ? null : this.game.builtView?.roomBounds(p.object.position.x, p.object.position.z);
     this.rig.bounds = indoors ? house.cameraBounds() : room;
+    if (!this.rig.colliders.length) { // solid things the camera won't pass through outdoors
+      const w = this.game.world;
+      this.rig.colliders = [w.house.root, w.village.group, this.game.builtView?.group].filter(Boolean);
+    }
     this.rig.update(dt, input, p.object.position, p.eyeHeight);
 
     // B inside the cottage: decorate
@@ -134,7 +138,15 @@ export class ShoreMode {
       target = { label: '[E] Board the boat', act: () => { this.game.setMode('boat'); return true; } };
     } else {
       let bestD = Infinity;
-      if (!indoors) target = this.game.forestry?.target(pos) || null;
+      if (!indoors && !this.player.chopping) target = this.game.forestry?.target(pos) || null;
+      if (this.game.forestry && !this.game.forestry.swing) { // chopping: face the tree and swing the hatchet
+        this.game.forestry.swing = (tree, hit) => {
+          const p = this.player;
+          p.heading = Math.atan2(tree.x - p.object.position.x, tree.z - p.object.position.z);
+          p.object.rotation.y = p.heading;
+          p.swingAxe(hit);
+        };
+      }
       if (target) bestD = 0;
       for (const s of world.village?.stations || []) {
         const d = Math.hypot(pos.x - s.x, pos.z - s.z);

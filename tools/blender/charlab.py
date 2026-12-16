@@ -80,3 +80,31 @@ def lerp_pts(pts, t):
             u = (t - a) / (b - a); u = u * u * (3 - 2 * u)
             return va + (vb - va) * u
     return pts[-1][1]
+
+
+def hat_lining():
+    """Inside of the straw hat's crown plus a sweatband ring that meets the hair, so the hat
+    reads as solid from below. A lathe of (r, z) points, normals facing into the hat."""
+    _replace('hat_lining')
+    prof = [(0.128, 0.096), (0.150, 0.100), (0.171, 0.104), (0.172, 0.160), (0.164, 0.215),
+            (0.150, 0.236), (0.122, 0.252), (0.080, 0.262), (0.035, 0.266), (0.0, 0.267)]
+    SEG = 48
+    bm = bmesh.new(); rings = []
+    for (r, z) in prof:
+        if r == 0: rings.append([bm.verts.new((0, 0, z))] * SEG); continue
+        rings.append([bm.verts.new((r * math.cos(2 * math.pi * j / SEG), r * math.sin(2 * math.pi * j / SEG), z)) for j in range(SEG)])
+    for A, Bv in zip(rings, rings[1:]):
+        for j in range(SEG):
+            k = (j + 1) % SEG; vs = []
+            for v in (A[j], A[k], Bv[k], Bv[j]):
+                if v not in vs: vs.append(v)
+            bm.faces.new(vs)
+    bm.normal_update()
+    f = next(f for f in bm.faces if abs(f.calc_center_median().z - 0.13) < 0.03)
+    c = f.calc_center_median()
+    if f.normal.dot(Vector((c.x, c.y, 0)).normalized()) > 0:
+        for f in bm.faces: f.normal_flip()
+    me = bpy.data.meshes.new('hat_lining'); bm.to_mesh(me); bm.free()
+    o = bpy.data.objects.new('hat_lining', me); lab().objects.link(o)
+    for p in me.polygons: p.use_smooth = True
+    return o

@@ -58,6 +58,29 @@ export async function loadCharacterParts(url = `${import.meta.env?.BASE_URL ?? '
   return !!CHAR;
 }
 
+/** The hat's lining: the same straw, a shade darker (it's in the hat's shadow). */
+function liningMesh(geo, straw) {
+  const m = straw.clone(); m.color = new THREE.Color('#b8975a');
+  return new THREE.Mesh(geo, m);
+}
+
+/** Sit each eyebrow right on the face: find the skull's surface in front of it and lie flush. */
+function fitBrows(head, skull) {
+  const ray = new THREE.Raycaster(), from = new THREE.Vector3(), back = new THREE.Vector3(0, 0, -1);
+  head.updateMatrixWorld(true);
+  for (const brow of head.children.filter((c) => c.userData.brow)) {
+    from.set(brow.position.x, brow.position.y, 0.5);
+    ray.set(skull.localToWorld(from.clone()), back.clone().transformDirection(skull.matrixWorld));
+    const hit = ray.intersectObject(skull, false)[0];
+    if (!hit) continue;
+    const local = head.worldToLocal(hit.point.clone());
+    const n = hit.face.normal.clone(); // skull geometry sits at the head's origin, unrotated
+    brow.position.set(local.x, local.y, local.z).addScaledVector(n, 0.004);
+    brow.lookAt(head.localToWorld(brow.position.clone().add(n)));
+    brow.rotateZ(-brow.userData.brow * 0.12);
+  }
+}
+
 /** Woven straw for the hat: an original basket-weave pattern. */
 function strawTexture() {
   if (typeof document === 'undefined') return null;
@@ -150,7 +173,7 @@ export class Character {
     }
     const browMat = mat(HAIR, 0.9);
     for (const s2 of [-1, 1]) {
-      const brow = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.01, 0.012), browMat); brow.position.set(s2 * 0.062, 0.07, CHAR ? 0.162 : 0.15); brow.rotation.z = -s2 * 0.12;
+      const brow = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.01, 0.012), browMat); brow.userData.brow = s2; brow.position.set(s2 * 0.062, 0.07, CHAR ? 0.162 : 0.15); brow.rotation.z = -s2 * 0.12;
       const side = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), hair); side.scale.set(0.5, 1, 0.9); side.position.set(s2 * 0.15, 0.02, -0.03);
       this.head.add(brow);
       if (!CHAR) this.head.add(side);
@@ -166,7 +189,11 @@ export class Character {
     this.hat = new THREE.Group(); this.hat.rotation.x = -0.08;
     if (CHAR) {
       this.hat.add(new THREE.Mesh(CHAR.hat_straw, straw), new THREE.Mesh(CHAR.hat_band, band));
+      // the inside of the crown and a sweatband, so the hat looks solid from below
+      if (CHAR.hat_lining) this.hat.add(liningMesh(CHAR.hat_lining, straw));
+      this.hat.position.y = -0.012; // sits snugly on the hair
       this.head.add(skull, new THREE.Mesh(CHAR.head_hair, hair), new THREE.Mesh(CHAR.head_ears, skin), smile, this.hat);
+      fitBrows(this.head, skull);
     } else {
       this.hat.add(brim, crown, ribbon);
       this.head.add(skull, hairCap, nose, smile, this.hat);

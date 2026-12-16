@@ -5,14 +5,14 @@
  */
 const SETS = {
   shore: [
-    ['Moving', [['W A S D', 'Walk'], ['Shift', 'Run'], ['Drag', 'Look around'], ['Scroll', 'Zoom'], ['V', 'First person']]],
+    ['Moving', [['W A S D', 'Walk'], ['Shift', 'Run'], ['Space', 'Jump (rod away)'], ['Drag', 'Look around'], ['Scroll', 'Zoom'], ['V', 'First person']]],
     ['Fishing', [['Hold Space', 'Charge a cast'], ['Space', 'Hook a bite / reel'], ['A / D', 'Side pressure in a fight'], ['Q', 'Put the rod away / take it out']]],
-    ['Places & menus', [['E', 'Use / talk / board'], ['B', 'Decorate (in your cottage)'], ['I', 'Bag'], ['C', 'Catalog'], ['T', 'Tackle box'], ['G', 'Fish gallery']]],
+    ['Places & menus', [['E', 'Use / talk / board / chop'], ['B', 'Decorate or build'], ['P', 'Put down / pick up boombox'], ['I', 'Bag'], ['C', 'Catalog'], ['T', 'Tackle box'], ['G', 'Fish gallery'], ['Esc / O', 'Settings']]],
   ],
   boat: [
     ['Sailing', [['W / S', 'Throttle'], ['A / D', 'Steer'], ['F', 'Stand up / sit down'], ['E', 'Step ashore'], ['Drag', 'Look around']]],
     ['Fishing', [['Hold Space', 'Cast (when stopped)'], ['Space', 'Hook a bite / reel'], ['A / D', 'Side pressure in a fight'], ['Q', 'Put the rod away / take it out']]],
-    ['Menus', [['I', 'Bag'], ['C', 'Catalog'], ['T', 'Tackle box']]],
+    ['Menus', [['I', 'Bag'], ['C', 'Catalog'], ['T', 'Tackle box'], ['Esc / O', 'Settings']]],
   ],
   build: [
     ['Decorating', [['Click', 'Place / pick up'], ['R', 'Rotate'], ['X', 'Put away'], ['Right-click', 'Cancel'], ['Drag', 'Orbit'], ['B / Esc', 'Finish']]],

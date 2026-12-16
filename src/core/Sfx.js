@@ -6,16 +6,23 @@
 export class Sfx {
   constructor(volume = 0.35) {
     this.ctx = null;
+    this._vol = volume;
     const unlock = () => {
       if (!this.ctx) {
         this.ctx = new AudioContext();
         this.master = this.ctx.createGain();
-        this.master.gain.value = volume;
+        this.master.gain.value = this._vol;
         this.master.connect(this.ctx.destination);
       } else if (this.ctx.state === 'suspended') this.ctx.resume();
     };
     window.addEventListener('keydown', unlock);
     window.addEventListener('pointerdown', unlock);
+  }
+
+  /** Overall effects volume (settings). */
+  setVolume(v) {
+    this._vol = v;
+    if (this.master) this.master.gain.setTargetAtTime(v, this.ctx.currentTime, 0.05);
   }
 
   get _t() { return this.ctx.currentTime; }

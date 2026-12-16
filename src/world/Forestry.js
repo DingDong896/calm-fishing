@@ -126,7 +126,7 @@ export class Forestry {
       bd = d;
       if (stage === 'tree') {
         const need = FORESTRY.hits[t.kind] ?? 3, n = this.hits.get(t.id) || 0;
-        best = { label: `[E] Chop the ${FORESTRY.names[t.kind] || 'tree'}${n ? ` · ${need - n} more` : ''}`, act: () => { this.chop(t.id); } };
+        best = { label: `[E] Chop the ${FORESTRY.names[t.kind] || 'tree'}${n ? ` · ${need - n} more` : ''}`, act: () => { this.swing ? this.swing(t, () => this.chop(t.id)) : this.chop(t.id); } };
       } else if (stage === 'stump') {
         best = { label: '[E] Plant a sapling here', act: () => { this.plant(t.id); } };
       } else {

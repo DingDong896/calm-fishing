@@ -17,11 +17,16 @@ import { VILLAGE } from './world/terrain.js';
 import { loadFishParts } from './fishing/fishModel.js';
 import { loadCharacterParts } from './player/Character.js';
 import { loadBoatParts } from './world/Boat.js';
+import { loadPalmParts } from './world/Scenery.js';
+import { loadAxeParts } from './player/Axe.js';
 import { startUpdateCheck } from './core/UpdateCheck.js';
+import { Settings } from './core/Settings.js';
+import { applySettings } from './core/applySettings.js';
+import { SettingsScreen } from './ui/SettingsScreen.js';
 
 
 // the Blender-made fish bodies and fins (public/models/fish_parts.glb) load before anything builds a fish
-await Promise.all([loadFishParts(), loadCharacterParts(), loadBoatParts()]); // and the Blender-made angler
+await Promise.all([loadFishParts(), loadCharacterParts(), loadBoatParts(), loadPalmParts(), loadAxeParts()]); // and the Blender-made angler
 
 const game = new Game(document.body);
 game.world.cameraPos = game.camera.position;
@@ -145,6 +150,11 @@ game.updaters.push((dt) => tips.update(dt));
 // ocean, wind and gulls
 const ambience = new Ambience(game.sfx);
 game.updaters.push((dt, t) => ambience.update(dt, t, game.camera.position));
+
+// settings (Esc / O / the cog chip): graphics, FPS counter, sound, mouse
+game.settings = new Settings();
+new SettingsScreen(game);
+applySettings(game, { ambience, rig: shore.rig });
 
 game.start();
 

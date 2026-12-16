@@ -160,7 +160,19 @@ export class Game {
    * game drops below ~50 fps, and back up when there's headroom. Ignores hidden tabs and the
    * first few seconds (shaders compiling).
    */
+  /** Resolution setting: 'auto' (adapts to keep it smooth), 'native' (the screen's own detail), or a scale. */
+  setResolution(v) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (v === 'auto') { this._prMax = dpr; this._prMin = Math.min(0.7, dpr); this._fixedPr = false; }
+    else {
+      const pr = v === 'native' ? dpr : Math.max(0.4, Number(v) * Math.min(dpr, 1.5));
+      this._prMax = this._prMin = pr; this._fixedPr = true;
+      this._pr = pr; this.renderer.setPixelRatio(pr);
+    }
+  }
+
   _adaptQuality(rawDt, t) {
+    if (this._fixedPr) return;
     if (document.hidden || rawDt > 0.25 || t < 4) { this._qT = 0; return; }
     this._ema = this._ema ? this._ema + (rawDt - this._ema) * 0.05 : rawDt;
     this._qT = (this._qT || 0) + rawDt;

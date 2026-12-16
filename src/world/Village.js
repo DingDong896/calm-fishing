@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { heightAt, VILLAGE } from './terrain.js';
 import { DOCK } from './Dock.js';
+import { createFishModel } from '../fishing/fishModel.js';
+import { fishById } from '../data/fish.js';
 
 /**
  * The village on the terrace above the dock: a market stall, an open-air kitchen,
@@ -30,7 +32,7 @@ const M = {
   soil: new THREE.MeshStandardMaterial({ color: '#5a3f2a', roughness: 1 }),
   soilDark: new THREE.MeshStandardMaterial({ color: '#46301f', roughness: 1 }),
   metal: new THREE.MeshStandardMaterial({ color: '#3d3f44', roughness: 0.4, metalness: 0.7 }),
-  ice: new THREE.MeshStandardMaterial({ color: '#e8f6fb', roughness: 0.2, metalness: 0.05 }),
+  ice: new THREE.MeshStandardMaterial({ color: '#bfdce8', roughness: 0.25, metalness: 0.05 }),
   paper: new THREE.MeshStandardMaterial({ color: '#f6eedb', roughness: 0.9 }),
   leaf: new THREE.MeshStandardMaterial({ color: '#5ea446', roughness: 0.8, side: THREE.DoubleSide }),
   leafDark: new THREE.MeshStandardMaterial({ color: '#3f7d35', roughness: 0.8, side: THREE.DoubleSide }),
@@ -132,12 +134,29 @@ function buildMarket() {
   const tray = box(1.3, 0.08, 0.7, M.metal); tray.position.set(-0.55, 1.02, 0);
   const ice = box(1.2, 0.05, 0.6, M.ice); ice.position.set(-0.55, 1.07, 0);
   g.add(counter, top, tray, ice);
-  const fishMat = [new THREE.MeshStandardMaterial({ color: '#b9c7d0', metalness: 0.4, roughness: 0.3 }),
-    new THREE.MeshStandardMaterial({ color: '#e0a23c', metalness: 0.2, roughness: 0.4 })];
-  for (let k = 0; k < 4; k++) {
-    const f = new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 8), fishMat[k % 2]);
-    f.scale.set(0.45, 0.35, 1.6); f.position.set(-0.95 + k * 0.27, 1.13, (k % 2 ? 0.1 : -0.1)); f.rotation.y = 0.3;
-    g.add(f);
+  // today's catch: real island fish (the same Blender models you reel in), laid on their sides
+  const catchOfDay = [['mackerel', 0.36], ['gilt_bream', 0.3], ['freckled_cod', 0.4], ['sardine', 0.24], ['grey_mullet', 0.36]];
+  catchOfDay.forEach(([id, len], k) => {
+    const fish = fishById(id);
+    let f;
+    try { f = createFishModel(fish); } catch { return; }
+    const holder = new THREE.Group();
+    f.rotation.z = k % 2 ? Math.PI / 2 : -Math.PI / 2; // lying on one side or the other
+    holder.add(f);
+    holder.scale.setScalar(len);
+    // two rows across the ice, lengthways so their whole side shows
+    const back = k < 3, col = back ? k : k - 3;
+    holder.position.set(back ? -0.92 + col * 0.38 : -0.72 + col * 0.38, 1.125, back ? -0.14 : 0.15);
+    holder.rotation.y = Math.PI / 2 + (k % 2 ? 0.22 : -0.18);
+    holder.traverse((o) => { if (o.isMesh) { o.castShadow = true; } });
+    g.add(holder);
+  });
+  // a scatter of ice chunks between the fish
+  for (let k = 0; k < 14; k++) {
+    const chunk = box(0.05 + (k % 3) * 0.015, 0.03, 0.05, M.ice);
+    chunk.position.set(-1.1 + ((k * 0.37) % 1.1), 1.105, -0.26 + ((k * 0.53) % 0.52));
+    chunk.rotation.set(0.2 * (k % 2), k * 0.9, 0.15);
+    g.add(chunk);
   }
   // a hanging scale and crates
   const scalePost = cyl(0.03, 0.03, 0.8, M.metal); scalePost.position.set(0.9, 1.35, 0.1);

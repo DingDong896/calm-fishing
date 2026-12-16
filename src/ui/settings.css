@@ -1,0 +1,43 @@
+/* Settings screen (src/ui/SettingsScreen.js) and the FPS counter */
+.eco-settings section { margin-bottom: 18px; }
+.st-presets { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0 12px; }
+.st-preset {
+  padding: 8px 16px; border-radius: 10px; border: 2px solid #d9c8a6; background: #fffaf0;
+  color: #5a4a35; font: 600 14px system-ui, sans-serif; cursor: pointer;
+}
+.st-preset:hover { border-color: #2f9e7a; }
+.st-preset.on { background: #2f9e7a; border-color: #2f9e7a; color: #fff; }
+.st-custom { color: #9a8462; font-size: 13px; }
+.st-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 8px 0; border-bottom: 1px dashed #e6d8bc; font-size: 14px; color: #5a4a35;
+}
+.st-ctl { display: flex; align-items: center; gap: 10px; }
+.st-ctl input[type=range] { width: 190px; accent-color: #2f9e7a; }
+.st-ctl input[type=checkbox] { width: 20px; height: 20px; accent-color: #2f9e7a; }
+.st-ctl select {
+  padding: 6px 10px; border-radius: 8px; border: 1px solid #d9c8a6; background: #fffaf0;
+  color: #5a4a35; font: 14px system-ui, sans-serif;
+}
+.st-num { min-width: 44px; text-align: right; font-weight: 600; }
+.st-foot { margin-top: 14px; text-align: right; }
+
+/* the cog chip sits just right of the Controls chip */
+.st-chip {
+  position: fixed; left: 128px; bottom: 14px; z-index: 12; display: flex; align-items: center; gap: 7px;
+  padding: 6px 12px 6px 8px; border-radius: 999px; background: rgba(20, 40, 55, .55); color: #fff; cursor: pointer;
+  font: 13px system-ui, sans-serif; backdrop-filter: blur(6px); user-select: none; transition: background .2s;
+}
+.st-chip:hover { background: rgba(20, 40, 55, .75); }
+.st-cog { font-size: 16px; line-height: 1; }
+body[data-screen] .st-chip { display: none; }
+
+.fps-meter {
+  position: fixed; top: 12px; right: 14px; z-index: 30; padding: 4px 10px; border-radius: 8px;
+  background: rgba(20, 40, 55, .6); color: #fff; font: 600 13px ui-monospace, Consolas, monospace;
+  pointer-events: none; display: none;
+}
+.fps-meter.on { display: block; }
+.fps-meter.ok { color: #9df0b8; }
+.fps-meter.mid { color: #ffe08a; }
+.fps-meter.low { color: #ff9a8a; }

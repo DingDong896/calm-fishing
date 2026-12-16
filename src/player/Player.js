@@ -3,6 +3,7 @@ import { groundAt, isWalkable } from '../world/walk.js';
 import { Rod } from '../fishing/Rod.js';
 import { resolveLoadout } from '../data/gear.js';
 import { Character } from './Character.js';
+import { createAxe } from './Axe.js';
 
 const _force = new THREE.Vector3(), _dir = new THREE.Vector3(), _tipW = new THREE.Vector3();
 const _q = new THREE.Quaternion();
@@ -32,6 +33,14 @@ export class Player {
     this._stow = 0;              // 0 rod in hand .. 1 slung on the back (animated)
     this._active = 0;            // 0 relaxed carry .. 1 rod held out in front (animated)
 
+    // the hatchet: swung from the right shoulder (an arm-length pivot), only seen while chopping
+    this.axePivot = new THREE.Group(); this.axePivot.position.set(0.2, 1.36, 0.05);
+    this.axe = createAxe(); this.axe.position.set(0, 0, 0.4); this.axe.rotation.x = Math.PI / 2; // handle along the arm, edge leading
+    this.axePivot.add(this.axe); this.axePivot.visible = false;
+    this.object.add(this.axePivot);
+    this._axeT = -1;           // seconds into a swing, or -1
+    this._onAxeHit = null;
+
     this.object.position.set(0, 0, 14); // start somewhere on the south side, resolved in ShoreMode
     this.heading = 0;
     this.eyeHeight = 1.58;
@@ -44,10 +53,35 @@ export class Player {
    */
   setRodOut(v) { this.rodOut = v; }
 
+  /** Chop: sling the rod, swing the hatchet; onHit runs as the blade strikes. False if mid-swing. */
+  swingAxe(onHit) {
+    if (this._axeT >= 0) return false;
+    this._axeT = 0; this._onAxeHit = onHit; this.axePivot.visible = true;
+    return true;
+  }
+
+  get chopping() { return this._axeT >= 0; }
+
+  /** Wind up over the shoulder, strike down and forward, then lower it. */
+  _updateAxe(dt) {
+    if (this._axeT < 0) return;
+    const UP = 0.32, HIT = 0.42, END = 0.8;
+    const t = (this._axeT += dt);
+    const ease = (x) => x * x * (3 - 2 * x);
+    let a;
+    if (t < UP) a = -0.4 + (-2.35 + 0.4) * ease(t / UP);             // raise behind the shoulder
+    else if (t < HIT) a = -2.35 + (0.45 + 2.35) * ((t - UP) / (HIT - UP)) ** 1.6; // fast strike
+    else a = 0.45 + (-0.2 - 0.45) * ease(Math.min(1, (t - HIT) / (END - HIT))); // recover
+    if (t >= HIT && this._onAxeHit) { const f = this._onAxeHit; this._onAxeHit = null; f(); }
+    this.axePivot.rotation.set(a, -0.18, 0);
+    if (t >= END) { this._axeT = -1; this.axePivot.visible = false; }
+  }
+
   setRodPose(pitch, load, dt, swing = 0, target = null) {
     if (dt <= 0) return;
     // blend between: relaxed carry (one hand), held out in front (fishing), and slung on the back
-    this._stow += ((this.rodOut ? 0 : 1) - this._stow) * Math.min(1, dt * 6);
+    this._stow += ((this.rodOut && this._axeT < 0 ? 0 : 1) - this._stow) * Math.min(1, dt * 6);
+    this._updateAxe(dt);
     this._active += ((this.fishingActive ? 1 : 0) - this._active) * Math.min(1, dt * 5);
     const st = this._stow * this._stow * (3 - 2 * this._stow), ac = this._active;
     const px = 0.28 + (0.13 - 0.28) * ac, pz = 0.24 + (0.36 - 0.24) * ac;
@@ -89,6 +123,12 @@ export class Player {
    */
   _holdRod() {
     const rp = this.rodPivot;
+    if (this._axeT >= 0) { // right hand on the hatchet's grip
+      this.axePivot.updateMatrixWorld(true);
+      _hr.set(0, 0, 0.4); this.axePivot.localToWorld(_hr); this.object.worldToLocal(_hr);
+      this.character.reach({ right: _hr, left: null });
+      return;
+    }
     if (this._stow > 0.5) { this.character.reach({ right: null, left: null }); return; }
     _hr.set(0, -0.03, 0.03);                 // reel seat (rod space)
     rp.localToWorld(_hr); this.object.worldToLocal(_hr);
