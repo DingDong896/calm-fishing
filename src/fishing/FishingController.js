@@ -107,7 +107,7 @@ export class FishingController {
   update(dt, t, ctx) {
     this.tip.copy(ctx.tip);
     this.origin.copy(ctx.origin);
-    this.splash.update(dt);
+    this.splash.update(dt, t);
     if (ctx.moving && this.busy) this.retrieve('Line reeled in. Hold Space to cast');
     this.timer += dt;
 

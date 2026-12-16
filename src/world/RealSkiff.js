@@ -10,7 +10,7 @@ import { loadGLTF } from '../core/loadModel.js';
  *
  * Same boat space and userData as createBoatModel() in Boat.js, so BoatMode can use it unchanged:
  * waterline y = 0, bow toward +z, origin midway between bow and transom.
- *   userData.seat      where the angler's seat contact is (stern bench, starboard of the tiller)
+ *   userData.seat      where the angler's seat contact is (stern bench, port of the tiller: +x)
  *   userData.length / width / wake / float / walk(x, z) / boatId
  *   userData.motor     tilt pivot (rotation.x > 0 tilts the leg up), as Boat.js
  * Extra on this model:

@@ -8,6 +8,9 @@ import { zoneAt, ZONE_NAMES } from '../world/zones.js';
 import { Splash } from '../fishing/Splash.js';
 import { BUOYS } from '../world/Island.js';
 import { setFishingFromBoat } from '../data/fish.js';
+import { HullFloat, trimAt, steer } from '../physics/BoatPhysics.js';
+import { Wake } from '../fx/Wake.js';
+import { Spray } from '../fx/Spray.js';
 
 const DEFAULT_STATS = { speed: 6.5, turn: 1, reverse: 2.2 }; // the starter skiff
 const BOARD_RANGE = 3.2;   // how close you must stand to climb in
@@ -15,7 +18,8 @@ const ASHORE_RANGE = 5;    // how far you can step off to the dock / a beach
 const HULL_CLEARANCE = 0.6; // water this shallow under the bow stops the boat
 const SEAT_HEIGHT = 0.78;   // seat contact above the angler's feet when sitting (both anglers' sit poses)
 
-const _v = new THREE.Vector3(), _seat = new THREE.Vector3();
+const _v = new THREE.Vector3(), _seat = new THREE.Vector3(), _q = new THREE.Quaternion(), _up = new THREE.Vector3(0, 1, 0);
+const _vel = [0, 0], _jet = new THREE.Vector3(), _at = new THREE.Vector3();
 
 /**
  * Boat mode: sail the skiff around the island and fish from it.
@@ -24,7 +28,9 @@ const _v = new THREE.Vector3(), _seat = new THREE.Vector3();
  * so casting, bites and fights work exactly as on land. Nothing can go wrong:
  * nudging the shore slowly bumps the boat to a stop; driving onto a beach at speed slides
  * it up onto the sand (beached). Hop off with E, then E beside it pushes it back out.
- * The hull floats on springs (heave, pitch, roll), so it rides over the swell and rocks after.
+ * The hull floats on the real swell (physics/BoatPhysics.js): heave, pitch and roll from buoyancy points
+ * under the hull, bow lift and squat under throttle, a bank into turns, a sideways slide that the keel
+ * soon catches, and bumps from the beach. It leaves a wake (fx/Wake.js) and throws spray at the bow.
  */
 export class BoatMode {
   constructor(game, shore) {
@@ -32,7 +38,20 @@ export class BoatMode {
     this.shore = shore;
     this.splash = new Splash(game.scene, 120);
     this.lean = 0;
-    this._spring = { h: 0, hv: 0, p: 0, pv: 0, r: 0, rv: 0, init: false };
+    this.float = new HullFloat();
+    this._spring = this.float.state; // { h, p, r, ... init }: init = false snaps the hull onto the water
+    this.side = 0;      // sideways slide (m/s, toward the boat's +x)
+    this.yawRate = 0;   // rad/s
+    this.accel = 0;     // smoothed forward acceleration (m/s^2), for the bow kick
+    this._lastSpeed = 0;
+    this._slapT = 0;
+    this._m = { speed: 0, side: 0, yawRate: 0, heading: 0 };
+    const water = game.world?.water;
+    this.wake = water?.userData?.setWake ? new Wake(water, game.renderer) : null;
+    // bow spray: droplets and a fine mist
+    this.spray = new Spray(game.scene, { max: 480, size: 0.085, drag: 0.8, life: 1.1, opacity: 0.85 });
+    this.mist = new Spray(game.scene, { max: 120, size: 0.6, drag: 2.5, life: 0.9, opacity: 0.18 });
+    this._sprayAcc = 0;
     this.beached = false; this.sliding = false; this.pushing = 0;
     this.boat = null;
     this.setBoat(game.boats?.equippedBoat || null);
@@ -40,7 +59,6 @@ export class BoatMode {
     this.speed = 0;
     this.lean = 0;
     this.zone = null;
-    this._sprayT = 0;
     // beached: sitting on the sand · sliding: skidding up a beach · pushing: metres pushed back out
     this._pose(0, 0);
   }
@@ -60,9 +78,10 @@ export class BoatMode {
     const m = mooringFor();
     this.pos = new THREE.Vector3(m.x, 0, m.z);
     this.heading = m.heading;
-    this.speed = 0;
+    this.speed = 0; this.side = 0; this.yawRate = 0;
     this.beached = this.sliding = false; this.pushing = 0;
     this._spring.init = false;
+    this.wake?.clear();
     this._pose(0, 0);
   }
 
@@ -135,7 +154,7 @@ export class BoatMode {
 
     this._sail(dt, throttle, turn);
     this._pose(dt, t);
-    this._spray(dt);
+    this._spray(dt, t);
     const u = this.boat.userData;
     u.drive?.(dt, throttle, turn); // the photoreal skiff spins its prop and swings the tiller
 
@@ -148,11 +167,13 @@ export class BoatMode {
       Math.abs(Math.atan2(Math.sin(p.heading - this.heading), Math.cos(p.heading - this.heading))) < 0.35;
     if (steering) p.heading = this.heading;
     p.setSteering(steering);
-    p.object.rotation.set(this.boat.rotation.x, p.heading, this.boat.rotation.z, 'YXZ');
+    // seated, the angler moves with the hull: its pitch, roll and sway, turned to where they face
+    _q.setFromAxisAngle(_up, p.heading - this.heading);
+    p.object.quaternion.copy(this.boat.quaternion).multiply(_q);
     this.boat.updateMatrixWorld(true);
     _seat.copy(u.seat);
     this.boat.localToWorld(_seat);
-    _v.set(0, SEAT_HEIGHT, 0).applyEuler(p.object.rotation);
+    _v.set(0, SEAT_HEIGHT, 0).applyQuaternion(p.object.quaternion);
     p.object.position.copy(_seat).sub(_v); // hips on the thwart
     if (steering) p.tiller = u.tillerGrip.getWorldPosition(p.tiller || new THREE.Vector3());
     p.setFirstPerson(s.rig.firstPerson);
@@ -238,6 +259,7 @@ export class BoatMode {
 
     this._sail(dt, 0, 0); // glide to a stop
     this._pose(dt, t);
+    this._spray(dt, t);
     u.drive?.(dt, 0, 0);
 
     // stand on the deck, carried by the boat as it bobs
@@ -271,15 +293,22 @@ export class BoatMode {
     const rate = throttle !== 0 ? 0.7 : 0.45; // eases up to speed, glides to a stop
     this.speed += (target - this.speed) * Math.min(1, dt * rate);
     if (Math.abs(this.speed) < 0.02 && throttle === 0) this.speed = 0;
+    if (this.beached) { this.speed = this.side = this.yawRate = 0; return; }
 
-    // steering bites harder with speed (a little even when stopped, to line up a cast)
+    // steering bites harder with speed (a little even when stopped, to line up a cast); the hull
+    // takes a moment to start and stop turning, and slides out a little in a turn (BoatPhysics.steer)
     const steerPower = 0.35 + Math.min(Math.abs(this.speed), 4) * 0.22;
     const dir = this.speed < -0.1 ? -1 : 1;
-    this.heading += turn * steerPower * dir * dt * TURN;
-    this.lean += (-turn * Math.min(Math.abs(this.speed) / MAX_SPEED, 1) * 0.12 - this.lean) * Math.min(1, dt * 3);
+    const m = this._m;
+    m.speed = this.speed; m.side = this.sliding ? 0 : this.side; m.yawRate = this.yawRate; m.heading = this.heading;
+    steer(m, dt, this.sliding ? 0 : turn * steerPower * dir * TURN, _vel);
+    this.heading = m.heading; this.side = m.side; this.yawRate = m.yawRate;
+    // banks into the turn, more the faster it goes
+    const spk = Math.min(Math.abs(this.speed) / MAX_SPEED, 1);
+    this.lean += (-(this.yawRate / 1.25) * spk * 0.07 - this.lean) * Math.min(1, dt * 3);
 
     const fx = Math.sin(this.heading), fz = Math.cos(this.heading);
-    const nx = this.pos.x + fx * this.speed * dt, nz = this.pos.z + fz * this.speed * dt;
+    const nx = this.pos.x + _vel[0] * dt, nz = this.pos.z + _vel[1] * dt;
     // check the bow (or stern when reversing) for shallow water and the dock
     const half = this.boat.userData.length / 2;
     const ahead = this.speed >= 0 ? half + 0.1 : -(half + 0.2);
@@ -287,75 +316,98 @@ export class BoatMode {
     const blocked = heightAt(bx, bz) > -HULL_CLEARANCE || heightAt(nx, nz) > -HULL_CLEARANCE ||
       inDockFootprint(bx, bz) || inDockFootprint(nx, nz) || nearBuoy(bx, bz) || nearBuoy(nx, nz) ||
       Math.abs(nx) > WORLD_HALF - 8 || Math.abs(nz) > WORLD_HALF - 8;
-    if (this.beached) { this.speed = 0; return; }
     const hardStop = inDockFootprint(bx, bz) || inDockFootprint(nx, nz) || nearBuoy(bx, bz) || nearBuoy(nx, nz) ||
       Math.abs(nx) > WORLD_HALF - 8 || Math.abs(nz) > WORLD_HALF - 8;
     // running onto a beach at speed: skid up the sand instead of bouncing off
     if (!hardStop && (this.sliding || (blocked && this.speed > 2.2 && heightAt(bx, bz) < 1.2))) {
-      if (!this.sliding) { this.sliding = true; this.splash.burst(_v.set(bx, 0, bz), 16, 0.9); this.game.sfx.splash(0.6); this.game.sfx.thud?.(0.5); }
+      if (!this.sliding) {
+        this.sliding = true; this.side = 0; this.yawRate = 0;
+        this.splash.burst(_v.set(bx, 0, bz), 16, 0.9); this.game.sfx.splash(0.6); this.game.sfx.thud?.(0.5);
+        this.float.kick(0.35, 0.45, (Math.random() - 0.5) * 0.2); // the keel hits the sand: bow jolts up
+      }
       this.speed = Math.max(0, this.speed - dt * (3 + Math.max(0, heightAt(nx, nz) + 0.6) * 9)); // sand drags it to a stop
+      // grinding over the sand: small shakes, fewer as it slows
+      if (Math.random() < dt * 14) this.float.kick(0, (Math.random() - 0.4) * 0.08 * this.speed, (Math.random() - 0.5) * 0.06 * this.speed);
       const steep = heightAt(bx, bz) > 1.4 || hitsScenery(bx, bz); // never up a cliff, a dune or into a rock
-      if (!steep) { this.pos.x = nx; this.pos.z = nz; }
+      if (!steep) { this.pos.x += fx * this.speed * dt; this.pos.z += fz * this.speed * dt; }
       if (this.speed < 0.25 || steep || heightAt(nx, nz) > 0.4) {
         this.sliding = false; this.beached = true; this.speed = 0;
+        this.float.kick(-0.1, -0.15, 0.12); // settles over onto its side
         this.shore.prompt.flash('Beached! Jump off (E) and push the boat back out', 3);
       }
       return;
     }
     if (blocked) {
-      if (Math.abs(this.speed) > 1.5) { this.splash.burst(_v.set(bx, 0, bz), 10, 0.7); this.game.sfx.splash(0.4); }
-      this.speed *= -0.15; // soft bump back
+      const hit = Math.abs(this.speed);
+      if (hit > 1.5) { this.splash.burst(_v.set(bx, 0, bz), 10, 0.7); this.game.sfx.splash(0.4); }
+      // soft bump back: the hull rocks from the knock
+      if (hit > 0.3) this.float.kick(0.06 * hit, (this.speed > 0 ? 0.09 : -0.09) * hit, (Math.random() - 0.5) * 0.05 * hit);
+      this.speed *= -0.15;
+      this.side *= -0.3;
+      this.yawRate *= 0.5;
     } else {
       this.pos.x = nx; this.pos.z = nz;
     }
   }
 
   /**
-   * Float on the swell. The wave surface under the hull gives a target height, pitch and roll;
-   * the hull follows on soft springs, so it rides up each crest, dips into the trough and rocks
-   * a little after. Small boats are lively, big ones steadier. On the sand it settles onto the beach.
+   * Float on the swell (physics/BoatPhysics.js). Buoyancy points under the hull give the height, pitch
+   * and roll the hull is pulled toward, and how fast the water under it rises; the hull follows on
+   * springs sized to the boat, so the skiff bobs and the cruiser wallows. Under throttle the bow lifts
+   * and the stern squats; opening or closing the throttle kicks the bow up or lets it drop; at speed it
+   * slaps through the chop. On the sand it settles onto the beach. Stopped, it sways a little on its
+   * mooring (only the model: the boat itself stays put).
    */
   _pose(dt, t) {
-    const u = this.boat.userData;
+    const u = this.boat.userData, F = this.float;
     const L = u.length * 0.9, W = u.width * 0.88;
     const MAX_SPEED = this.stats.speed;
-    const fx = Math.sin(this.heading), fz = Math.cos(this.heading);
-    const rx = Math.cos(this.heading), rz = -Math.sin(this.heading);
     const x = this.pos.x, z = this.pos.z;
     const sp = Math.min(Math.max(this.speed, 0), MAX_SPEED) / MAX_SPEED;
-    let th, tp, tr;
+    if (dt > 0) {
+      const acc = (this.speed - this._lastSpeed) / dt;
+      this.accel += (THREE.MathUtils.clamp(acc, -6, 6) - this.accel) * Math.min(1, dt * 5);
+    }
+    this._lastSpeed = this.speed;
+    let th, tp, tr, dth = 0, dtp = 0, dtr = 0;
     if (this.beached || this.sliding) {
       // resting on the sand: follow the beach slope, keel down, leaning over a touch
+      const fx = Math.sin(this.heading), fz = Math.cos(this.heading);
       const g = (px, pz) => Math.max(heightAt(px, pz), waveAt(px, pz, t) - 0.25);
       const front = g(x + fx * L / 2, z + fz * L / 2), back = g(x - fx * L / 2, z - fz * L / 2);
       th = Math.max((front + back) / 2 + 0.2, waveAt(x, z, t) + (u.float ?? 0) - 0.1);
       tp = Math.atan2(front - back, L);
       tr = this.beached ? 0.08 : 0;
     } else {
-      const h = waveAt(x, z, t);
-      const front = waveAt(x + fx * L / 2, z + fz * L / 2, t), back = waveAt(x - fx * L / 2, z - fz * L / 2, t);
-      const left = waveAt(x - rx * W / 2, z - rz * W / 2, t), right = waveAt(x + rx * W / 2, z + rz * W / 2, t);
-      const chop = swellScale(x, z) * sp * (Math.sin(t * 6.3) * 0.5 + Math.sin(t * 9.1 + 1) * 0.3); // slapping through the chop
-      th = Math.max(h, (front + back) / 2) + (u.float ?? 0) + sp * 0.05; // lifts a little at speed
-      tp = Math.atan2(front - back, L) - sp * 0.07 + chop * 0.02;          // bow up when planing
-      tr = Math.atan2(right - left, W) + this.lean + Math.sin(t * 0.9) * 0.012 * (1 - sp);
-    }
-    const sgs = this._spring;
-    if (!sgs.init || !dt) { Object.assign(sgs, { h: th, hv: 0, p: tp, pv: 0, r: tr, rv: 0, init: true }); }
-    else {
-      const lively = THREE.MathUtils.clamp(5 / u.length, 0.6, 1.3);   // the skiff bobs, the cruiser wallows
-      const w = 5.5 * lively, wr = 4.2 * lively, z1 = 0.32;
-      const steps = Math.ceil(dt / 0.02), h1 = dt / steps;
-      for (let i = 0; i < steps; i++) {
-        sgs.hv += (w * w * (th - sgs.h) - 2 * z1 * w * sgs.hv) * h1; sgs.h += sgs.hv * h1;
-        sgs.pv += (w * w * (tp - sgs.p) - 2 * z1 * w * sgs.pv) * h1; sgs.p += sgs.pv * h1;
-        sgs.rv += (wr * wr * (tr - sgs.r) - 2 * 0.22 * wr * sgs.rv) * h1; sgs.r += sgs.rv * h1;
+      const T = F.sample(x, z, this.heading, L, W, t);
+      const trim = trimAt(sp);
+      // opening the throttle lifts the bow, closing it lets the bow drop
+      const kickP = THREE.MathUtils.clamp(this.accel / MAX_SPEED, -0.6, 0.6) * 0.09;
+      th = T.h + (u.float ?? 0) + trim.lift;
+      tp = T.p + trim.pitch + kickP;
+      tr = T.r + this.lean;
+      dth = T.dh; dtp = T.dp; dtr = T.dr;
+      // slapping through the chop at speed: now and then the bow meets a wavelet
+      if (sp > 0.35 && dt > 0) {
+        this._slapT -= dt;
+        if (this._slapT <= 0) {
+          this._slapT = 0.22 + Math.random() * 0.55;
+          const k = swellScale(x, z) * (sp - 0.25);
+          F.kick(k * 0.1, -k * (0.12 + Math.random() * 0.18), (Math.random() - 0.5) * k * 0.14);
+          this._slap = k;
+        }
       }
     }
-    this.boat.position.set(x, sgs.h, z);
+    const lively = THREE.MathUtils.clamp(5 / u.length, 0.6, 1.3);   // the skiff bobs, the cruiser wallows
+    const S = F.step(dt, th, tp, tr, dth, dtp, dtr, { wh: 5.2 * lively, wp: 4.9 * lively, wr: 3.9 * lively, zh: 0.36, zp: 0.38, zr: 0.2 });
+    // the moored boat swings a little on its rope and drifts a hand's width back and forth
+    const still = this.beached || this.sliding ? 0 : 1 - Math.min(1, Math.abs(this.speed) / 0.8);
+    const yaw = (Math.sin(t * 0.19) * 0.022 + Math.sin(t * 0.47 + 1.3) * 0.009) * still;
+    const dx = Math.sin(t * 0.23 + 0.4) * 0.07 * still, dz = Math.sin(t * 0.17 + 2.1) * 0.07 * still;
+    this.boat.position.set(x + dx, S.h, z + dz);
     const motor = u.motor;
     if (motor) motor.rotation.x = (this.beached ? 0.9 : sp * 0.12); // the outboard tilts up (right up on the beach)
-    this.boat.rotation.set(-sgs.p, this.heading, sgs.r, 'YXZ');
+    this.boat.rotation.set(-S.p, this.heading + yaw, S.r, 'YXZ');
   }
 
   /** Every frame while you're not aboard: the boat still floats, and can be pushed off the beach. */
@@ -374,6 +426,7 @@ export class BoatMode {
       }
     }
     this._pose(dt, t);
+    this._spray(dt, t);
     this.boat.userData.drive?.(dt, 0, 0);
   }
 
@@ -390,19 +443,42 @@ export class BoatMode {
     return this.beached && Math.hypot(p.x - this.pos.x, p.z - this.pos.z) < this.boat.userData.length / 2 + 2.2;
   }
 
-  _spray(dt) {
-    const sp = Math.abs(this.speed), MAX_SPEED = this.stats.speed;
-    const bow = this.boat.userData.length * 0.35, stern = this.boat.userData.wake;
-    if (sp < 1.5) return;
-    this._sprayT -= dt;
-    if (this._sprayT > 0) return;
-    this._sprayT = 0.09;
+  /**
+   * Bow spray, splashes and the wake. Droplets peel off both bow shoulders in proportion to the speed
+   * squared, with a fine mist; each slap through the chop throws a bigger burst. The wake trail and
+   * bow wave are drawn into the water by fx/Wake.js. Runs every frame, aboard or not.
+   */
+  _spray(dt, t) {
+    const u = this.boat.userData;
+    this.splash.update(dt, t);
+    this.spray.update(dt, t);
+    this.mist.update(dt, t);
+    this.wake?.update(dt, {
+      x: this.pos.x, z: this.pos.z, heading: this.heading, speed: this.sliding ? 0 : this.speed, side: this.side,
+      length: u.length, width: u.width, stern: u.wake ?? -u.length / 2,
+    });
+    const sp = Math.abs(this.speed), k = Math.min(1.2, sp / 6);
+    if (sp < 1.6 || this.sliding || this.beached) { this._slap = 0; return; }
+    const b = this.boat;
     const fx = Math.sin(this.heading), fz = Math.cos(this.heading);
     const rx = Math.cos(this.heading), rz = -Math.sin(this.heading);
-    for (const side of [-1, 1]) {
-      this.splash.burst(_v.set(this.pos.x + fx * bow + rx * side * 0.6, 0, this.pos.z + fz * bow + rz * side * 0.6), 2, sp / MAX_SPEED * 0.6);
+    const vx = fx * this.speed + rx * this.side, vz = fz * this.speed + rz * this.side;
+    this._sprayAcc += dt * 90 * k * k + (this._slap || 0) * 50;
+    const slap = this._slap || 0;
+    this._slap = 0;
+    let n = Math.floor(this._sprayAcc);
+    this._sprayAcc -= n;
+    n = Math.min(n, 30);
+    for (let i = 0; i < n; i++) {
+      const side = i % 2 ? 1 : -1;
+      const along = 0.18 + Math.random() * 0.14;       // just aft of the stem, where the hull meets the water
+      _at.set(side * (u.width * (0.46 - along * 0.4) + 0.12), 0.05 - (u.float ?? 0.1), u.length * along); // just off the hull, at the waterline
+      b.localToWorld(_at);
+      const out = (1.3 + Math.random() * 1.9) * k + slap * 1.5, up = (1.2 + Math.random() * 2.0) * k + slap * 1.4;
+      _jet.set(rx * side * out + vx * 0.55, up, rz * side * out + vz * 0.55);
+      this.spray.emit(_at, _jet, 1, 0.35, 0.15);
+      if (Math.random() < 0.3) { _jet.multiplyScalar(0.6); this.mist.emit(_at, _jet, 1, 0.5, 0.3); }
     }
-    this.splash.burst(_v.set(this.pos.x + fx * stern, 0, this.pos.z + fz * stern), 3, sp / MAX_SPEED * 0.5); // wake behind the motor
   }
 
   /** Announce the zone when sailing into it (and whether it's open yet). */

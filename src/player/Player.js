@@ -3,7 +3,7 @@ import { groundAt, isWalkable } from '../world/walk.js';
 import { Rod } from '../fishing/Rod.js';
 import { resolveLoadout } from '../data/gear.js';
 import { Character } from './Character.js';
-import { createRealAngler } from './RealAngler.js';
+import { createRealAngler, CHOP_HIT } from './RealAngler.js';
 import { createAxe } from './Axe.js';
 
 const _force = new THREE.Vector3(), _dir = new THREE.Vector3(), _tipW = new THREE.Vector3();
@@ -80,7 +80,7 @@ export class Player {
   /** Wind up over the shoulder, strike down and forward, then lower it. */
   _updateAxe(dt) {
     if (this._axeT < 0) return;
-    const UP = 0.32, HIT = 0.42, END = 0.8;
+    const UP = 0.32, HIT = CHOP_HIT, END = 0.8;
     const t = (this._axeT += dt);
     const ease = (x) => x * x * (3 - 2 * x);
     let a;
