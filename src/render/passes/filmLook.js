@@ -11,12 +11,12 @@ import { CustomToneMapping, ShaderChunk } from 'three';
 
 /** Grade settings. Change them here: both users of the look read the same numbers. */
 export const GRADE = {
-  contrast: 1.30,                 // power applied to the encoded tones; above 1 deepens the shadows
+  contrast: 1.34,                 // power applied to the encoded tones; above 1 deepens the shadows
   gain: 1.05,                     // lifts the top end again, so highlights stay bright after the power
   lift: 0.030,                    // blacks are never quite black, as on film; keeps forest shade readable
   liftTint: [0.86, 1.0, 1.08],
-  saturation: 0.95,               // AgX alone is already soft; 1 = leave as is
-  greenMute: 0.22,                // extra desaturation of strong yellow-greens (game-like grass)
+  saturation: 0.92,               // AgX alone is already soft; 1 = leave as is
+  greenMute: 0.34,                // extra desaturation of strong yellow-greens (game-like grass)
   highlightMute: 0.3,             // bright tones lose a little colour, like film does
   shadowTint: [0.94, 1.0, 1.035],
   highlightTint: [1.006, 1.002, 0.991],

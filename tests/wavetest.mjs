@@ -1,4 +1,4 @@
-// One wave source: the CPU swell (waveAt) must never change and must match the shader's wave().
+// One wave source: the CPU swell (waveAt) must only change on purpose and must match the shader's wave().
 // Run: node tests/wavetest.mjs (or npm test)
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -11,26 +11,28 @@ const { heightAt, WATER_LEVEL } = await import(root + '/src/world/terrain.js');
 let fails = 0;
 const ok = (cond, msg) => { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) fails++; };
 
-// 1. Exact values recorded from the original Water.js BEFORE the move (x, z, t, waveAt, swellScale)
+// 1. Exact values recorded from the six-wave table in waves.js (x, z, t, waveAt, swellScale).
+//    If these change, the sea everything floats on has changed: only on purpose.
 const GOLDEN = [
-  [3, 4, 5, -0.03077491360169524, 0.5],
+  [3, 4, 5, -0.06511554335440381, 0.5],
   [0, 0, 0, 0, 0.5],
-  [20, -15, 12.34, 0.032206199518938244, 0.5],
-  [-60, 30, 100.5, 0.03352895518333702, 2.378662109375],
-  [92, 18, 7.7, -0.03422451637263963, 0.5444942467515771],
-  [-39, -10, 3.3, -0.12277503587518701, 1.2037453214376055],
-  [200, -300, 55.5, -0.057117007712016984, 2.378662109375],
-  [10.5, 2.25, 0.1, -0.05088131007757712, 0.5],
+  [20, -15, 12.34, 0.05522974629274006, 0.5],
+  [-60, 30, 100.5, 0.04206208430783162, 2.378662109375],
+  [92, 18, 7.7, 0.03926160730604903, 0.5444942467515771],
+  [-39, -10, 3.3, 0.020526526696157732, 1.2037453214376055],
+  [90, -80, 55.5, 0.25041546984531265, 2.378662109375],
+  [10.5, 2.25, 0.1, -0.07807630040454011, 0.5],
 ];
 for (const [x, z, t, h, k] of GOLDEN) {
   ok(Water.waveAt(x, z, t) === h, `Water.waveAt(${x}, ${z}, ${t}) === ${h} (got ${Water.waveAt(x, z, t)})`);
   ok(Water.swellScale(x, z) === k, `Water.swellScale(${x}, ${z}) === ${k}`);
   ok(Waves.waveAt(x, z, t) === h, `waves.waveAt(${x}, ${z}, ${t}) is the same function`);
 }
-ok(Water.waveAt(3, 4, 5) === -0.03077491360169524, 'plan check value waveAt(3,4,5) === -0.03077491360169524');
+ok(Waves.waveAt(400, -500, 9) === 0, 'far out, where the sea grid is coarse, the swell has faded away (no false stripes)');
 
 // 2. waveSample: h equals waveAt exactly; slope and dh/dt match finite differences
-//    (in deep water where swellScale is constant, so the shader's "k locally constant" slope is exact)
+//    (in deep water where swellScale is constant, and where each wave is either whole or faded out,
+//    so the shader's "k and fade locally constant" slope is exact)
 let worstH = 0;
 for (let i = 0; i < 400; i++) {
   const x = (i * 37.13) % 560 - 280, z = (i * 91.7) % 560 - 280, t = i * 0.731;
@@ -38,7 +40,7 @@ for (let i = 0; i < 400; i++) {
 }
 ok(worstH < 1e-15, `waveSample().h matches waveAt (worst ${worstH})`);
 {
-  const x = 200, z = -300, t = 55.5, e = 1e-5;
+  const x = 90, z = -80, t = 55.5, e = 1e-5;
   const s = Waves.waveSample(x, z, t);
   const fx = (Waves.waveAt(x + e, z, t) - Waves.waveAt(x - e, z, t)) / (2 * e);
   const fz = (Waves.waveAt(x, z + e, t) - Waves.waveAt(x, z - e, t)) / (2 * e);

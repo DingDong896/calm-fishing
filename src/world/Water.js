@@ -345,10 +345,11 @@ const surfaceGLSL = (L) => /* glsl */`
   ${rippleGLSL(L.layers)}
 
   // the swell's own slope; far away the grid is too coarse for it, so it fades into roughness
-  // (and the gusts break up its long even rows)
-  float swellFar = smoothstep(60.0, 300.0, eyeDist);
-  slope += vSwell.yz * (1.0 - swellFar) * mix(1.0, 0.35 + 1.3 * gust2, smoothstep(40.0, 120.0, eyeDist)) + wake.ba;
-  rough += 0.006 * swellFar;
+  // (and the gusts break up its long rows; out there only the longest trains are left, and two waves
+  // alone would line up into even stripes)
+  float swellFar = smoothstep(45.0, 200.0, eyeDist);
+  slope += vSwell.yz * (1.0 - swellFar) * mix(1.0, 0.35 + 1.3 * gust2, smoothstep(30.0, 110.0, eyeDist)) + wake.ba;
+  rough += 0.008 * swellFar;
 
   float slopeVar = rough + uSurface.z;
   wN = normalize(vec3(-slope.x, 1.0, -slope.y));
@@ -408,8 +409,10 @@ const SHADE = /* glsl */`
   // light in the water
   float cosT = sqrt(1.0 - (1.0 - Vw.y * Vw.y) / 1.777);
   float offshore = mix(1.0, uOffshore.x, smoothstep(uOffshore.y, uOffshore.z, depthB));
-  vec2 rim = smoothstep(0.72, 0.99, abs(p) / uHalf); // the modelled sea floor ends here: fade it out completely
-  offshore += max(rim.x, rim.y) * 14.0;
+  // the modelled sea floor is a square that ends here: fade it out completely, in a circle so its
+  // corners never show from the air, and gently, so no ring shows either
+  float rim = smoothstep(0.55, 1.0, length(p) / uHalf);
+  offshore += rim * rim * 14.0;
   float path = below * offshore * (1.0 / cosT + 0.85); // down with the sun, back up to the eye
   vec3 through = exp(-uAbsorb * path);
   // light also comes in from the sides: shadows on deep water are softer than on the ground
@@ -527,8 +530,10 @@ const SHADE = /* glsl */`
       float zone = smoothstep(0.66, 0.10, shoreD) * smoothstep(-0.25, 0.0, shoreD);
       float fade = mix(0.14, 0.95, pow(age, 0.5)) + (0.5 - patchy) * 0.5 + (1.0 - zone) * 0.75 - strength * 0.22 * zone;
       foam = smoothstep(fade, fade + 0.30, lace) * smoothstep(0.0, 0.035, age) * zone;
-      // the line of bubbles that sits at the water's edge
-      foam = max(foam, smoothstep(0.05, 0.0, shoreD) * smoothstep(0.75, 1.05, lace + patchy * 0.95) * 0.7);
+      // the line of bubbles that sits at the water's edge. From afar its lace blurs into an even value
+      // and the line would turn into a hard white stroke along the beach, so it thins out with distance
+      float edgeLine = 0.7 * mix(1.0, 0.3, smoothstep(10.0, 40.0, eyeDist));
+      foam = max(foam, smoothstep(0.05, 0.0, shoreD) * smoothstep(0.75, 1.05, lace + patchy * 0.95) * edgeLine);
     }
     // a little froth where the water laps at posts, rocks and hulls
     foam = max(foam, lapping * smoothstep(0.25, 0.6, lace + 0.12 * sin(uTime * 1.5 + p.x * 2.0)) * 0.6);
@@ -544,8 +549,10 @@ const SHADE = /* glsl */`
     outgoingLight = mix(col, foamLit, foam * 0.94);
     diffuseColor.a = 1.0;
   #else
-    // blending has one opacity for all colours, so the tint the bottom would get is added on top instead
-    float clear = through.r * 0.55 + through.g * 0.45;
+    // blending has one opacity for all colours: it lets through as much of the bottom as the colour that
+    // fades first (red), and what the other colours keep beyond that is added on top, as lit sand.
+    // (An average opacity lets too much red through, and the shallows turn grey.)
+    float clear = min(through.r, min(through.g, through.b));
     vec3 sand = vec3(0.42, 0.36, 0.27) * E;
     vec3 light = (body + sand * max(through - clear, 0.0)) * (1.0 - F) + reflected * F + wSpec * film;
     float alpha = saturate(max(1.0 - clear * (1.0 - F), dot(wSpec, vec3(0.2))));
