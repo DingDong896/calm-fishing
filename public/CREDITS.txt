@@ -1,0 +1,46 @@
+Calm Fishing - credits and thanks
+=================================
+
+Every third-party asset in this game is CC0 (public domain). CC0 needs no credit, but these
+people and projects made the game possible, so thank you. Add a line to the right section
+whenever a new asset ships (name, source page, licence).
+
+Code libraries
+--------------
+- three.js (MIT) - https://threejs.org
+- postprocessing by pmndrs (Zlib) - https://github.com/pmndrs/postprocessing
+- N8AO by N8python (CC0 / ISC) - https://github.com/N8python/n8ao
+- Basis Universal transcoder and meshopt decoder, shipped with three.js
+
+Models
+------
+(none yet)
+
+Textures and materials
+----------------------
+(none yet)
+
+Skies and lighting (HDRI)
+-------------------------
+(none yet)
+
+Characters and animations
+-------------------------
+(none yet)
+
+Effects and particles
+---------------------
+(none yet)
+
+Sound and music
+---------------
+(none yet)
+
+Thanks
+------
+- Poly Haven - https://polyhaven.com (CC0 assets)
+- ambientCG - https://ambientcg.com (CC0 assets)
+- Quaternius - https://quaternius.com (CC0 models and animations)
+- Kenney - https://kenney.nl (CC0 game assets)
+- OpenGameArt contributors - https://opengameart.org (CC0 assets)
+- MakeHuman / MPFB community - https://static.makehumancommunity.org (CC0 assets)

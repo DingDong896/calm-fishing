@@ -24,6 +24,10 @@ export function createWorld(scene, renderer) {
   const scenery = createScenery(scene);    // trees, rocks, cliffs, beach details, lighthouse
   const wildlife = createWildlife(scene);  // fish schools, turtle, dolphins, crabs, ducks
 
+  // extra per-frame world callbacks (dt, t), run after the built-in parts in the order added;
+  // new render/world modules register here instead of editing update() below
+  const updaters = [];
+
   return {
     ...skyBits,
     island,
@@ -36,6 +40,14 @@ export function createWorld(scene, renderer) {
     wildlife,
     cameraPos: null, // set by main.js so wildlife can skip far-away creatures
     house,
-    update(dt, t) { water.userData.update(dt, t); causticUniforms.uTime.value = t; nature.update(dt, t); house.update(dt); scenery.update(dt, t); wildlife.update(dt, t, this.cameraPos || undefined); },
+    /** Register fn(dt, t) to run every frame after the built-in world parts. Returns a remove function. */
+    addUpdater(fn) {
+      updaters.push(fn);
+      return () => { const i = updaters.indexOf(fn); if (i >= 0) updaters.splice(i, 1); };
+    },
+    update(dt, t) {
+      water.userData.update(dt, t); causticUniforms.uTime.value = t; nature.update(dt, t); house.update(dt); scenery.update(dt, t); wildlife.update(dt, t, this.cameraPos || undefined);
+      for (let i = 0; i < updaters.length; i++) updaters[i](dt, t);
+    },
   };
 }

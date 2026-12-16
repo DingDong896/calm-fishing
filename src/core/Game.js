@@ -26,6 +26,7 @@ import { MusicPlayer } from '../audio/Music.js';
 import { FurnitureShopScreen } from '../ui/FurnitureShopScreen.js';
 import { DockScreen } from '../ui/DockScreen.js';
 import { RadioScreen } from '../ui/RadioScreen.js';
+import { RenderPipeline } from '../render/RenderPipeline.js';
 
 /**
  * Owns the renderer, scene, camera, input and the main loop.
@@ -35,8 +36,9 @@ import { RadioScreen } from '../ui/RadioScreen.js';
  * rewiring everything.
  */
 export class Game {
-  constructor(container) {
-    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+  constructor(container, renderer) {
+    // main.js creates the renderer before the preload (KTX2 needs it); fall back to our own
+    this.renderer = renderer ?? new THREE.WebGLRenderer({ antialias: true });
     // resolution: start at up to 1.5x; the adaptive quality in start() moves it between
     // 0.7x and the screen's own ratio (max 2x) to keep the frame rate smooth
     this._prMax = Math.min(window.devicePixelRatio || 1, 2);
@@ -50,6 +52,8 @@ export class Game {
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2000);
+    // every size / pixel-ratio change and the final draw go through here (render/RenderPipeline.js)
+    this.pipeline = new RenderPipeline(this.renderer, this.scene, this.camera);
     this.input = new Input(this.renderer.domElement);
     this.clock = new THREE.Clock();
 
@@ -167,7 +171,7 @@ export class Game {
     else {
       const pr = v === 'native' ? dpr : Math.max(0.4, Number(v) * Math.min(dpr, 1.5));
       this._prMax = this._prMin = pr; this._fixedPr = true;
-      this._pr = pr; this.renderer.setPixelRatio(pr);
+      this._pr = pr; this.pipeline.setPixelRatio(pr);
     }
   }
 
@@ -181,7 +185,7 @@ export class Game {
     let pr = this._pr;
     if (this._ema > 1 / 50 && pr > this._prMin) pr = Math.max(this._prMin, pr - 0.1);
     else if (this._ema < 1 / 58 && pr < this._prMax) pr = Math.min(this._prMax, pr + 0.05);
-    if (Math.abs(pr - this._pr) > 0.001) { this._pr = pr; this.renderer.setPixelRatio(pr); }
+    if (Math.abs(pr - this._pr) > 0.001) { this._pr = pr; this.pipeline.setPixelRatio(pr); }
   }
 
   start() {
@@ -199,14 +203,14 @@ export class Game {
       this.mode?.update(dt, t);
       for (const fn of this.updaters) fn(dt, t);
       this.input.endFrame();
-      if (this.renderFrame) this.renderFrame(); // post-processing (core/PostFX.js), set in main.js
-      else this.renderer.render(this.scene, this.camera);
+      if (this.renderFrame) this.renderFrame(dt); // custom final draw, if a module sets one
+      else this.pipeline.render(dt);
     });
   }
 
   onResize() {
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.pipeline.setSize(window.innerWidth, window.innerHeight);
   }
 }

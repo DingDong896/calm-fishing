@@ -4,21 +4,33 @@
  *
  *   settings.get('shadows'); settings.set('shadows', 'off'); settings.applyPreset('low');
  *   settings.onChange((key, value, all) => ...)
+ * Render modules should listen through src/render/Quality.js instead of onChange.
  */
 const KEY = 'island-fishing-settings';
+const GAME_SAVE_KEY = 'island-fishing-save'; // read only, to spot returning players (see constructor)
 
 // a preset sets every graphics option at once; touching any one of them makes it 'custom'
 export const PRESETS = {
-  low:    { shadows: 'off',  resolution: 0.75,   plants: 0.35, viewDistance: 300 },
-  medium: { shadows: 'low',  resolution: 'auto', plants: 0.65, viewDistance: 550 },
-  high:   { shadows: 'high', resolution: 'auto', plants: 1,    viewDistance: 950 },
-  ultra:  { shadows: 'ultra', resolution: 'native', plants: 1, viewDistance: 1400 },
+  low:    { shadows: 'off',   resolution: 0.75,     plants: 0.35, viewDistance: 300,
+            water: 'simple',   postfx: 'off',   ao: 'off',  foliage: 'low',    character: 'simple',      effects: 'low' },
+  medium: { shadows: 'low',   resolution: 'auto',   plants: 0.65, viewDistance: 550,
+            water: 'standard', postfx: 'low',   ao: 'off',  foliage: 'medium', character: 'realistic',   effects: 'medium' },
+  high:   { shadows: 'high',  resolution: 'auto',   plants: 1,    viewDistance: 950,
+            water: 'high',     postfx: 'high',  ao: 'low',  foliage: 'high',   character: 'realistic2k', effects: 'high' },
+  ultra:  { shadows: 'ultra', resolution: 'native', plants: 1,    viewDistance: 1400,
+            water: 'ultra',    postfx: 'ultra', ao: 'high', foliage: 'ultra',  character: 'realistic2k', effects: 'ultra' },
 };
-export const GRAPHICS_KEYS = ['shadows', 'resolution', 'plants', 'viewDistance'];
+export const GRAPHICS_KEYS = Object.keys(PRESETS.low);
+// keys added for the photoreal plan; their allowed values are exactly the preset values
+export const NEW_GRAPHICS_KEYS = ['water', 'postfx', 'ao', 'foliage', 'character', 'effects'];
+const ALLOWED = Object.fromEntries(NEW_GRAPHICS_KEYS.map((k) => [k, new Set(Object.values(PRESETS).map((p) => p[k]))]));
+
+export const NEW_PLAYER_PRESET = 'medium';
+const LEGACY_DEFAULT_PRESET = 'high'; // what players got before presets were always saved
 
 export const DEFAULTS = {
-  preset: 'high',
-  ...PRESETS.high,
+  preset: NEW_PLAYER_PRESET,
+  ...PRESETS[NEW_PLAYER_PRESET],
   showFps: false,
   sfxVolume: 0.8,
   ambienceVolume: 0.8,
@@ -31,12 +43,32 @@ export class Settings {
     this.storage = storage;
     this.values = { ...DEFAULTS };
     try {
-      const saved = JSON.parse(storage?.getItem(KEY) || 'null');
-      if (saved && typeof saved === 'object') {
-        for (const k of Object.keys(DEFAULTS)) if (k in saved) this.values[k] = saved[k];
+      const raw = storage?.getItem(KEY);
+      const saved = JSON.parse(raw || 'null');
+      if (saved && typeof saved === 'object') this._migrate(saved);
+      else if (raw == null) {
+        // No settings entry yet. Before presets were always saved, a player who never opened
+        // Settings ran on High; a game save tells such a returning player from a new one.
+        if (storage?.getItem(GAME_SAVE_KEY)) {
+          this.values = { ...this.values, preset: LEGACY_DEFAULT_PRESET, ...PRESETS[LEGACY_DEFAULT_PRESET] };
+        }
+        this._save(); // decide once, so the new player's own save never turns them into "returning"
       }
     } catch { /* blocked storage or bad JSON: defaults */ }
     this._subs = [];
+  }
+
+  /** Saved values win; a graphics key the save lacks comes from the save's own preset, never from the new-player default. */
+  _migrate(saved) {
+    for (const k of Object.keys(DEFAULTS)) if (k in saved) this.values[k] = saved[k];
+    let preset = 'preset' in saved ? saved.preset : LEGACY_DEFAULT_PRESET;
+    if (preset !== 'custom' && !PRESETS[preset]) preset = 'custom';
+    this.values.preset = preset;
+    const base = PRESETS[preset] || PRESETS.low; // custom or unknown -> low
+    for (const k of GRAPHICS_KEYS) {
+      const bad = !(k in saved) || (ALLOWED[k] && !ALLOWED[k].has(saved[k]));
+      if (bad) this.values[k] = base[k];
+    }
   }
 
   get(k) { return this.values[k]; }

@@ -12,7 +12,9 @@ export class PostFX {
     this.game = game;
     const r = game.renderer;
     r.shadowMap.enabled = true;
-    r.shadowMap.type = THREE.PCFSoftShadowMap;
+    // PCFShadowMap: r0.187 removed PCFSoftShadowMap (WebGLShadowMap swaps it for PCF with a warning),
+    // so this is the same look without the console warning. Softness comes from shadow.radius.
+    r.shadowMap.type = THREE.PCFShadowMap;
     this._setupSunShadow();
   }
 

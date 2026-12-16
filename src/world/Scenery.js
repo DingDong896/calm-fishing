@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
-import { heightAt, COVE } from './terrain.js';
-import { keepClear } from './Island.js';
+import { heightAt } from './terrain.js';
 import { loadGLTF } from '../core/loadModel.js';
+import LAYOUT from '../data/sceneryLayout.json' with { type: 'json' };
 
 // public/models/palm_parts.glb (tools/blender/palmlab.py): three coconut palms with vertex colours
 let PALMS = null;
@@ -21,35 +21,38 @@ export async function loadPalmParts(url = `${import.meta.env?.BASE_URL ?? '/'}mo
 }
 
 /**
- * Island scenery, all procedural: broadleaf trees, layered pines, blossom trees,
+ * Island scenery: broadleaf trees, layered pines, blossom trees,
  * bushes, palms, noise boulders (coastal clusters, shallows, cove cliffs),
  * driftwood, shells, starfish and a lighthouse on the east headland.
+ * Shapes are procedural; every position comes from src/data/sceneryLayout.json.
  * Every tree/rock kind is one InstancedMesh per variant (merged, vertex-coloured).
  * createScenery(scene) -> { group, update(dt, t) }
  */
 
 function rng(seed) { return () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646; }
-const rand = rng(777);
+// rng(777) with a settable state: it only shapes the meshes now (colour jitter, blob noise offsets,
+// branch angles); positions come from the frozen layout
+let randState = 777;
+const rand = () => ((randState = (randState * 16807) % 2147483647) - 1) / 2147483646;
+const reseed = (state) => { randState = state; };
+const RNG = LAYOUT.rngStates;
 const simplex = new SimplexNoise({ random: rng(1234) });
 
 /** Every placed item, for checks: { kind, x, z, r, water } */
 export const PLACED = [];
 /** Solid things a walker could bump into: { x, z, r } */
 export const OBSTACLES = [];
-export const LIGHTHOUSE = { x: 43, z: -10 };
+export const LIGHTHOUSE = { x: LAYOUT.lighthouse.x, z: LAYOUT.lighthouse.z };
 /**
  * Choppable trees (see world/Forestry.js): { id, kind, x, y, z, s, ry, rz?, color, mesh, index }.
- * ids are stable because the island is generated from a fixed seed.
+ * ids are stable: they are stored in src/data/sceneryLayout.json with every position.
  */
 export const TREES = [];
 
+/** Footprints used when the layout was generated: { x, z, r } (kept for future placement checks). */
 const occupied = [];
-const isFree = (x, z, r) => occupied.every((o) => (x - o.x) ** 2 + (z - o.z) ** 2 >= (r + o.r) ** 2);
-function occupy(kind, x, z, r, { water = false, solid = 0 } = {}) {
-  occupied.push({ x, z, r });
-  PLACED.push({ kind, x, z, r, water });
-  if (solid) OBSTACLES.push({ x, z, r: solid });
-}
+/** Layout entry -> placement item; colours are [r, g, b] (linear) or CSS strings in the JSON. */
+const thaw = (it) => ({ ...it, color: Array.isArray(it.color) ? new THREE.Color(it.color[0], it.color[1], it.color[2]) : it.color });
 
 const windU = { uTime: { value: 0 } };
 function addSway(mat, k) {
@@ -289,8 +292,6 @@ function instanced(group, geo, mat, list, { shadow = true } = {}) {
   group.add(mesh);
   return mesh;
 }
-const tintNear = (v = 0.08) => new THREE.Color(1, 1, 1).offsetHSL((rand() - 0.5) * 0.03, 0, (rand() - 0.5) * v);
-const downhill = (x, z) => [heightAt(x - 0.5, z) - heightAt(x + 0.5, z), heightAt(x, z - 0.5) - heightAt(x, z + 0.5)];
 
 // ------------------------------------------------------------------ main
 export function createScenery(scene) {
@@ -301,124 +302,49 @@ export function createScenery(scene) {
   const rockMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95 });
   const propMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8 });
 
+  reseed(RNG.lighthouse);
   const beam = buildLighthouse(group, propMat);
 
-  // --- rocks: cove cliffs, coastal clusters with some in the shallows, a few inland boulders
-  const rockSmall = [], rockMoss = [], rockBig = [];
-  for (const [a0, a1] of [[-60, -15], [15, 60]]) {
-    for (let a = a0; a <= a1; a += 4) {
-      const ph = THREE.MathUtils.degToRad(a);
-      for (const [d, tall] of [[14.5, 1.6], [16.5, 2.6]]) {
-        const dd = d + (rand() - 0.5);
-        const x = COVE.x + Math.cos(ph) * dd, z = COVE.z + Math.sin(ph) * dd, h = heightAt(x, z);
-        if (keepClear(x, z) || h < 0.3) continue;
-        const s = 1.4 + rand() * 0.9;
-        rockBig.push({ x, y: h - 0.3, z, sx: s, sy: tall * (0.8 + rand() * 0.4), sz: s, ry: rand() * 6.3, color: tintNear() });
-        occupy('cliff', x, z, s * 0.9, { solid: s * 0.8 });
-      }
-    }
-  }
-  let clusters = 0;
-  for (let tries = 0; tries < 3000 && clusters < 18; tries++) {
-    const a = rand() * Math.PI * 2, r = 25 + rand() * 30, cx = Math.cos(a) * r, cz = Math.sin(a) * r, hc = heightAt(cx, cz);
-    if (hc < -0.4 || hc > 0.5 || keepClear(cx, cz, 2) || !isFree(cx, cz, 3)) continue;
-    clusters++;
-    const n = 3 + Math.floor(rand() * 4);
-    for (let k = 0; k < n; k++) {
-      const x = cx + (rand() - 0.5) * 5, z = cz + (rand() - 0.5) * 5, h = heightAt(x, z);
-      if (h < -0.6 || h > 1.2 || keepClear(x, z) || !isFree(x, z, 0.4)) continue;
-      const s = 0.35 + rand() * 0.8, wet = h < 0.2;
-      const y = Math.max(h - s * 0.2, wet ? -s * 0.35 : -9); // shallows rocks poke out of the water
-      rockSmall.push({ x, y, z, s, ry: rand() * 6.3, rx: (rand() - 0.5) * 0.3, color: wet ? new THREE.Color(0.72, 0.72, 0.74) : tintNear() });
-      occupy('rock', x, z, s * 0.8, { water: h < 0, solid: h > -0.45 ? s * 0.7 : 0 });
-    }
-  }
-  for (let tries = 0, n = 0; tries < 2000 && n < 16; tries++) {
-    const x = (rand() - 0.5) * 100, z = (rand() - 0.5) * 100, h = heightAt(x, z);
-    if (h < 2.1 || keepClear(x, z) || !isFree(x, z, 1.5)) continue;
-    const s = 0.4 + rand() * 0.7;
-    rockMoss.push({ x, y: h - s * 0.25, z, s, ry: rand() * 6.3, color: tintNear() });
-    occupy('boulder', x, z, s, { solid: s * 0.8 }); n++;
-  }
+  // --- everything is placed from the frozen layout (src/data/sceneryLayout.json, written by
+  // tools/dumpLayout.mjs from the old seeded generator). The shapes are still built from rng(777):
+  // each block of shape building restarts the generator at the state it used to have, so the
+  // meshes stay exactly as they were.
+  for (const o of LAYOUT.occupied) occupied.push({ ...o });
+  for (const p of LAYOUT.placed) PLACED.push({ ...p });
+  for (const o of LAYOUT.obstacles) OBSTACLES.push({ ...o });
+  const rockSmall = LAYOUT.rocks.small.map(thaw), rockMoss = LAYOUT.rocks.moss.map(thaw), rockBig = LAYOUT.rocks.big.map(thaw);
 
   // --- trees: groves inland (pines north, broadleaf elsewhere), blossom near the village, bushes at edges
   const greens = [['#4f8f3f', '#5d9a45', '#6aa84f'], ['#3f7d3a', '#4a8a40', '#57964a'], ['#6aa84f', '#7bb356', '#5d9a45']];
   const pineGreens = [['#2f6a43'], ['#3a7a4c'], ['#2c5f40']];
+  reseed(RNG.trees);
   const broadVariants = greens.map((g) => broadleaf(g)), pineVariants = pineGreens.map((g) => pine(g));
-  const broadLists = broadVariants.map(() => []), pineLists = pineVariants.map(() => []);
-  for (let gi = 0, groves = 0; gi < 800 && groves < 30; gi++) {
-    const gx = (rand() - 0.5) * 90, gz = (rand() - 0.5) * 90;
-    if (heightAt(gx, gz) < 2.3 || keepClear(gx, gz, 1)) continue;
-    groves++;
-    const piny = gz < -8 || simplex.noise(gx * 0.04, gz * 0.04) > 0.35;
-    for (let k = 0; k < 16; k++) {
-      const x = gx + (rand() + rand() - 1) * 7, z = gz + (rand() + rand() - 1) * 7, h = heightAt(x, z);
-      if (h < 2.05 || keepClear(x, z) || !isFree(x, z, 1.6)) continue;
-      const s = 0.8 + rand() * 0.45, item = { x, y: h - 0.08, z, s, ry: rand() * 6.3, color: tintNear(0.1) };
-      const isPine = piny ? rand() < 0.8 : rand() < 0.2;
-      (isPine ? pineLists : broadLists)[Math.floor(rand() * 3)].push(item);
-      item.kind = isPine ? 'pine' : 'broadleaf';
-      occupy(isPine ? 'pine' : 'tree', x, z, 1.6 * s, { solid: 0.3 });
-    }
-  }
+  reseed(RNG.blossom);
   const blossomVariants = [blossom(['#f7b7cc', '#f4a6c0', '#fbd3e0']), blossom(['#fbf1f2', '#f6e3ea', '#fde9ef'])];
-  const blossomLists = [[], []], petals = [];
-  for (let tries = 0, n = 0; tries < 1500 && n < 12; tries++) {
-    const a = rand() * Math.PI * 2, d = 15 + rand() * 5;
-    const x = -6 + Math.cos(a) * d, z = 13 + Math.sin(a) * d, h = heightAt(x, z);
-    if (h < 2.05 || keepClear(x, z) || !isFree(x, z, 1.6)) continue;
-    blossomLists[n % 2].push({ x, y: h - 0.05, z, s: 0.9 + rand() * 0.3, ry: rand() * 6.3, color: tintNear(0.05), kind: 'blossom' });
-    occupy('blossom', x, z, 1.4, { solid: 0.25 });
-    for (let k = 0; k < 18; k++) {
-      const pa = rand() * 6.3, pr = rand() * 1.8, px = x + Math.cos(pa) * pr, pz = z + Math.sin(pa) * pr;
-      petals.push({ x: px, y: heightAt(px, pz) + 0.03, z: pz, ry: rand() * 6.3, color: n % 2 ? '#fbeef2' : '#f6aac4' });
-    }
-    n++;
-  }
+  reseed(RNG.bush);
   const bushVariants = [bush(['#4f8f3f', '#5d9a45']), bush(['#3f7d3a', '#4a7f3c']), bush(['#5d9a45', '#6aa84f'], ['#ffffff', '#fff1a8', '#f7b7cc'])];
-  const bushLists = [[], [], []];
-  for (let tries = 0, n = 0; tries < 4000 && n < 110; tries++) {
-    const x = (rand() - 0.5) * 100, z = (rand() - 0.5) * 100, h = heightAt(x, z);
-    if (h < 1.85 || keepClear(x, z) || !isFree(x, z, 0.8)) continue;
-    bushLists[n % 3].push({ x, y: h - 0.05, z, s: 0.7 + rand() * 0.6, ry: rand() * 6.3, color: tintNear(0.1) });
-    occupy('bush', x, z, 0.8); n++;
-  }
-  // the built-in palms still run (they use the seeded random numbers, so everything placed after
-  // them stays put), but the Blender palms are used when they've loaded
-  const palmVariants = [palm(), palm(), palm()].map((g, i) => PALMS?.[i] ?? g), palmLists = [[], [], []];
-  for (let tries = 0, n = 0; tries < 6000 && n < 30; tries++) {
-    const x = (rand() - 0.5) * 120, z = (rand() - 0.5) * 120, h = heightAt(x, z);
-    if (h < 0.8 || h > 1.85 || keepClear(x, z, 1) || !isFree(x, z, 1.4)) continue;
-    const [dx, dz] = downhill(x, z);
-    palmLists[n % 3].push({ x, y: h - 0.05, z, s: 0.9 + rand() * 0.25, ry: Math.atan2(-dz, dx) + (rand() - 0.5) * 0.6, color: tintNear(0.08), kind: 'palm' });
-    occupy('palm', x, z, 1.4, { solid: 0.25 }); n++;
-  }
+  // the Blender palms are used when they've loaded, otherwise the built-in ones
+  reseed(RNG.palm);
+  const palmVariants = PALMS ? PALMS.slice(0, 3) : [palm(), palm(), palm()];
+  const treeLists = { broadleaf: broadVariants.map(() => []), pine: pineVariants.map(() => []), blossom: blossomVariants.map(() => []), palm: palmVariants.map(() => []) };
+  for (const t of LAYOUT.trees) treeLists[t.kind][t.variant].push(thaw(t));
+  const broadLists = treeLists.broadleaf, pineLists = treeLists.pine, blossomLists = treeLists.blossom, palmLists = treeLists.palm;
+  const bushLists = LAYOUT.bushes.map((l) => l.map(thaw));
+  const petals = LAYOUT.petals.map(thaw);
 
   // --- beach details: driftwood, shells, starfish
-  const drift = [], shells = [], stars = [];
-  for (let tries = 0; tries < 3000 && drift.length < 14; tries++) {
-    const x = (rand() - 0.5) * 110, z = (rand() - 0.5) * 110, h = heightAt(x, z);
-    if (h < 0.35 || h > 1.3 || keepClear(x, z) || !isFree(x, z, 1)) continue;
-    drift.push({ x, y: h + 0.06, z, s: 0.8 + rand() * 0.7, ry: rand() * 6.3, rz: (rand() - 0.5) * 0.1, color: tintNear(0.1) });
-    occupy('driftwood', x, z, 1);
-  }
-  const shellCols = ['#fff4e6', '#f7d6c4', '#f2b9a6', '#ffe9c9', '#e9d3f0'], starCols = ['#ff8a4c', '#f26b5b', '#e7885a', '#c96bd1'];
-  for (let tries = 0; tries < 6000 && (shells.length < 80 || stars.length < 22); tries++) {
-    const x = (rand() - 0.5) * 110, z = (rand() - 0.5) * 110, h = heightAt(x, z);
-    if (h < 0.08 || h > 1.1 || keepClear(x, z)) continue;
-    if (shells.length < 80) { shells.push({ x, y: h + 0.01, z, s: 0.7 + rand() * 0.6, ry: rand() * 6.3, color: shellCols[Math.floor(rand() * 5)] }); PLACED.push({ kind: 'shell', x, z, r: 0.1 }); }
-    else { stars.push({ x, y: h + 0.015, z, s: 0.7 + rand() * 0.5, ry: rand() * 6.3, color: starCols[Math.floor(rand() * 4)] }); PLACED.push({ kind: 'starfish', x, z, r: 0.15 }); }
-  }
+  const drift = LAYOUT.driftwood.map(thaw), shells = LAYOUT.shells.map(thaw), stars = LAYOUT.starfish.map(thaw);
 
   // --- build the instanced meshes
-  const registerTrees = (mesh, list, prefix) => list.forEach((it, index) => {
-    TREES.push({ id: `${prefix}${TREES.filter((t) => t.id.startsWith(prefix)).length}`, kind: it.kind, x: it.x, y: it.y, z: it.z, s: it.s, ry: it.ry, color: it.color, mesh, index });
+  const registerTrees = (mesh, list) => list.forEach((it, index) => {
+    TREES.push({ id: it.id, kind: it.kind, x: it.x, y: it.y, z: it.z, s: it.s, ry: it.ry, color: it.color, mesh, index });
   });
-  broadVariants.forEach((g, i) => registerTrees(instanced(group, g, leafMat, broadLists[i]), broadLists[i], 'b'));
-  pineVariants.forEach((g, i) => registerTrees(instanced(group, g, leafMat, pineLists[i]), pineLists[i], 'p'));
-  blossomVariants.forEach((g, i) => registerTrees(instanced(group, g, leafMat, blossomLists[i]), blossomLists[i], 'c'));
+  broadVariants.forEach((g, i) => registerTrees(instanced(group, g, leafMat, broadLists[i]), broadLists[i]));
+  pineVariants.forEach((g, i) => registerTrees(instanced(group, g, leafMat, pineLists[i]), pineLists[i]));
+  blossomVariants.forEach((g, i) => registerTrees(instanced(group, g, leafMat, blossomLists[i]), blossomLists[i]));
   bushVariants.forEach((g, i) => instanced(group, g, leafMat, bushLists[i]));
-  palmVariants.forEach((g, i) => registerTrees(instanced(group, g, palmMat, palmLists[i]), palmLists[i], 'm'));
+  palmVariants.forEach((g, i) => registerTrees(instanced(group, g, palmMat, palmLists[i]), palmLists[i]));
+  reseed(RNG.props);
   // stumps for chopped trees (one instance per tree, hidden until it's chopped)
   const stumpGeo = mergeGeometries([
     part(new THREE.CylinderGeometry(0.2, 0.27, 0.32, 8).translate(0, 0.16, 0), '#7a5a3e', { jitter: 0.08 }),
@@ -460,8 +386,7 @@ export function createScenery(scene) {
 
 // ------------------------------------------------------------------ lighthouse
 function buildLighthouse(group, propMat) {
-  const { x, z } = LIGHTHOUSE, h = heightAt(x, z), parts = [];
-  occupy('lighthouse', x, z, 6, { solid: 2.2 });
+  const { x, z } = LIGHTHOUSE, h = heightAt(x, z), parts = [];  // its footprint is in the layout's PLACED/OBSTACLES
   const base = h + 0.3;
   parts.push(part(new THREE.CylinderGeometry(2.1, 2.4, 0.9, 8), '#9a958c', { m: M4(0, base, 0), jitter: 0.08 }));
   const towerH = 9, bands = 6, r0 = 1.55, r1 = 1.05;
@@ -490,7 +415,6 @@ function buildLighthouse(group, propMat) {
   parts.push(part(new THREE.SphereGeometry(0.14, 8, 6), '#3b3f44', { m: M4(0, topY + 2.6, 0) }));
   // keeper's hut
   const hx = -4.5, hz = -3.5, hy = heightAt(x + hx, z + hz);
-  occupy('hut', x + hx, z + hz, 3, { solid: 2 });
   parts.push(part(new THREE.BoxGeometry(3.2, 2.0, 2.6), '#f1e6d0', { m: M4(hx, hy + 0.9, hz), jitter: 0 }));
   const roof = new THREE.CylinderGeometry(1.75, 1.75, 3.6, 3, 1).rotateZ(Math.PI / 2).rotateX(Math.PI / 2).rotateY(Math.PI / 2);
   parts.push(part(roof.scale(1, 0.55, 1), '#b5523f', { m: M4(hx, hy + 2.35, hz), jitter: 0.03 }));

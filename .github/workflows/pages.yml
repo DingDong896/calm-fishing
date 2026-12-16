@@ -27,6 +27,10 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      # fails the deploy if dist/ grows past the download budget (40 MB)
+      - run: npm run budget
+      # note: tools/glb2json.mjs (.glb.json copies for hosts that can't serve .glb) is a manual
+      # step (npm run glb2json after a build); GitHub Pages serves .glb fine, so CI skips it
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

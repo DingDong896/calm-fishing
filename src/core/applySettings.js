@@ -1,9 +1,12 @@
+import { Quality, applyViewDistance } from '../render/Quality.js';
+
 /**
  * Connects the Settings to the running game: shadows, resolution, grass density, view distance,
  * sound levels, mouse controls and the FPS counter. Runs once with every value, then on each change.
  */
 export function applySettings(game, { ambience, rig } = {}) {
   const S = game.settings;
+  Quality.attach(S); // render modules subscribe with Quality.on(key, fn); no need to edit this file
   const fpsEl = document.createElement('div');
   fpsEl.className = 'fps-meter';
   document.body.appendChild(fpsEl);
@@ -40,12 +43,7 @@ export function applySettings(game, { ambience, rig } = {}) {
     },
     resolution(v) { game.setResolution?.(v); },
     plants(v) { game.world.nature?.setDensity?.(v); },
-    viewDistance(v) {
-      const fog = game.scene.fog;
-      if (fog?.isFog) { fog.far = v; fog.near = Math.min(140, v * 0.25); }
-      game.camera.far = Math.max(600, v * 2.1);
-      game.camera.updateProjectionMatrix();
-    },
+    viewDistance(v) { applyViewDistance(game.scene.fog, game.camera, v); }, // Fog and FogExp2
     showFps(v) { fpsEl.classList.toggle('on', !!v); if (!v) { frames = 0; acc = 0; } },
     sfxVolume(v) { game.sfx?.setVolume?.(v * 0.44); },
     ambienceVolume(v) { if (ambience) ambience.volume = v * 1.25; },

@@ -23,12 +23,37 @@ import { startUpdateCheck } from './core/UpdateCheck.js';
 import { Settings } from './core/Settings.js';
 import { applySettings } from './core/applySettings.js';
 import { SettingsScreen } from './ui/SettingsScreen.js';
+import { WebGLRenderer } from 'three';
+import { initLoaders, onLoadProgress, beginLoadTask, resetLoadProgress } from './core/loadModel.js';
 
+// ---- boot order: settings -> renderer -> loaders -> preload -> game -> shader compile -> fade in
+// 1) settings first, so later milestones can pick what to download (e.g. `character`) and how to
+//    create the renderer (`postfx` decides antialias) before anything else exists
+const settings = new Settings();
 
-// the Blender-made fish bodies and fins (public/models/fish_parts.glb) load before anything builds a fish
-await Promise.all([loadFishParts(), loadCharacterParts(), loadBoatParts(), loadPalmParts(), loadAxeParts()]); // and the Blender-made angler
+// 2) the renderer exists before the preload: KTX2 textures need detectSupport(renderer)
+//    (antialias stays on for now; once post-processing ships it follows settings.get('postfx'))
+const renderer = new WebGLRenderer({ antialias: true });
+await initLoaders(renderer);
 
-const game = new Game(document.body);
+// the loading bar follows the real downloads (and the shader compile below)
+const loadingBar = document.getElementById('loading-bar');
+const loadingFill = loadingBar?.firstElementChild;
+document.getElementById('loading')?.classList.add('has-progress');
+const stopProgress = onLoadProgress(({ fraction }) => {
+  const pct = Math.round(fraction * 100);
+  if (loadingFill) loadingFill.style.width = `${pct}%`;
+  loadingBar?.setAttribute('aria-valuenow', String(pct));
+});
+
+// 3) the Blender-made fish, angler, boats, palms and axe load before anything builds them
+//    (every preset needs all of these today; preset-dependent files get skipped here later)
+// the shader step is registered up front so the bar never jumps back after the downloads finish
+const shaderTask = beginLoadTask('shaders');
+await Promise.all([loadFishParts(), loadCharacterParts(), loadBoatParts(), loadPalmParts(), loadAxeParts()]);
+
+// 4) the game, on the renderer made above
+const game = new Game(document.body, renderer);
 game.world.cameraPos = game.camera.position;
 
 // the dock is built to whatever stage the save has reached (before the boat moors to it)
@@ -152,24 +177,40 @@ const ambience = new Ambience(game.sfx);
 game.updaters.push((dt, t) => ambience.update(dt, t, game.camera.position));
 
 // settings (Esc / O / the cog chip): graphics, FPS counter, sound, mouse
-game.settings = new Settings();
+game.settings = settings;
 new SettingsScreen(game);
 applySettings(game, { ambience, rig: shore.rig });
 
+// 5) compile the scene's shaders behind the loading screen (in parallel where the browser
+//    supports it). Never blocks the boot for long: a failure or a slow driver just falls back to
+//    compiling on the first frames, as before.
+{
+  try {
+    await Promise.race([
+      renderer.compileAsync(game.scene, game.camera),
+      new Promise((resolve) => setTimeout(resolve, 8000)),
+    ]);
+  } catch (e) {
+    console.warn('Shader pre-compile skipped', e);
+  }
+  shaderTask.end();
+}
+
 game.start();
 
-// fade the loading screen once a few frames have drawn (shaders compile on the first frames)
+// 6) fade the loading screen once a few frames have drawn
 {
   const loading = document.getElementById('loading');
+  const done = () => { stopProgress(); resetLoadProgress(); };
   if (loading) {
     let frames = 0;
     const tick = () => {
       if (++frames < 4) { requestAnimationFrame(tick); return; }
       loading.classList.add('done');
-      setTimeout(() => loading.remove(), 900);
+      setTimeout(() => { loading.remove(); done(); }, 900);
     };
     requestAnimationFrame(tick);
-  }
+  } else done();
 }
 
 window.game = game; // handy for poking around in the browser console

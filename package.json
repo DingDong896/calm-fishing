@@ -7,12 +7,19 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node tests/run.mjs"
+    "test": "node tests/run.mjs",
+    "budget": "node tools/check-budget.mjs",
+    "compress": "node tools/compress-assets.mjs",
+    "glb2json": "node tools/glb2json.mjs"
   },
   "dependencies": {
-    "three": "^0.187.0"
+    "n8ao": "^2.1.1",
+    "postprocessing": "^6.39.6",
+    "three": "0.187.0"
   },
   "devDependencies": {
+    "@gltf-transform/cli": "^4.5.1",
+    "stats-gl": "^4.2.3",
     "vite": "^8.4.4"
   }
 }

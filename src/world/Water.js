@@ -1,10 +1,13 @@
 import * as THREE from 'three';
 import { heightAt, WATER_LEVEL, WORLD_HALF } from './terrain.js';
+import { MAX_DEPTH, waveGLSL } from './waves.js';
+
+// The swell lives in waves.js (one table for the shader and for everything that floats).
+// Re-exported here so existing imports (BoatMode, Ferry, Wildlife...) keep working.
+export { waveAt, swellScale, waveSample } from './waves.js';
 
 const DEPTH_HALF = WORLD_HALF; // the depth map covers the whole world mesh
 const DEPTH_RES = 512;
-const MAX_DEPTH = 4;
-const SWELL_NEAR = 0.5, SWELL_FAR = 2.4; // swell size in the shallows / out at sea
 
 /**
  * Warm tropical sea.
@@ -53,20 +56,8 @@ export function createWater(renderer) {
         uniform float uHalf;
         varying vec3 vWPos;
         // height + analytic slope of a few summed sine waves: a calm ripple in the shallows,
-        // a proper rolling swell out at sea (scaled by depth, same as waveAt() below)
-        vec3 wave(vec2 p) {
-          float dep = texture2D(uDepth, (p + uHalf) / (2.0 * uHalf)).r * ${MAX_DEPTH.toFixed(1)};
-          float k = ${SWELL_NEAR.toFixed(2)} + ${(SWELL_FAR - SWELL_NEAR).toFixed(2)} * smoothstep(0.8, 4.0, dep);
-          vec2 d1 = normalize(vec2(1.0, 0.4));  float f1 = 0.40, a1 = 0.09, s1 = 0.7;
-          vec2 d2 = normalize(vec2(-0.3, 1.0)); float f2 = 0.65, a2 = 0.05, s2 = 1.0;
-          vec2 d3 = normalize(vec2(0.7, -0.8)); float f3 = 1.20, a3 = 0.025, s3 = 1.4;
-          float p1 = dot(d1, p) * f1 + uTime * s1;
-          float p2 = dot(d2, p) * f2 + uTime * s2;
-          float p3 = dot(d3, p) * f3 + uTime * s3;
-          float h = a1 * sin(p1) + a2 * sin(p2) + a3 * sin(p3);
-          vec2 g = d1 * a1 * f1 * cos(p1) + d2 * a2 * f2 * cos(p2) + d3 * a3 * f3 * cos(p3);
-          return vec3(h, g) * k;
-        }`)
+        // a proper rolling swell out at sea (scaled by depth, same as waveAt() in waves.js)
+        ${waveGLSL({ time: 'uTime', depth: 'uDepth', half: 'uHalf' })}`)
       .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
         vec3 wv = wave(position.xz);
         objectNormal = normalize(vec3(-wv.y, 1.0, -wv.z));`)
@@ -172,27 +163,6 @@ function makeRippleNormals(renderer) {
   tex.colorSpace = THREE.NoColorSpace;
   tex.needsUpdate = true;
   return tex;
-}
-
-/** How big the swell is by water depth (shallows .. open sea). */
-export function swellScale(x, z) {
-  const d = Math.min(MAX_DEPTH, Math.max(0, WATER_LEVEL - heightAt(x, z)));
-  const u = Math.min(1, Math.max(0, (d - 0.8) / 3.2));
-  return SWELL_NEAR + (SWELL_FAR - SWELL_NEAR) * u * u * (3 - 2 * u);
-}
-
-const _n = (a, b) => { const l = Math.hypot(a, b); return [a / l, b / l]; };
-const [d1x, d1z] = _n(1.0, 0.4), [d2x, d2z] = _n(-0.3, 1.0), [d3x, d3z] = _n(0.7, -0.8);
-
-/** Swell height at a point, matching the vertex shader's wave() (for floating things). */
-export function waveAt(x, z, t) {
-  return swellScale(x, z) * rawWave(x, z, t);
-}
-
-function rawWave(x, z, t) {
-  return 0.09 * Math.sin((d1x * x + d1z * z) * 0.40 + t * 0.7)
-       + 0.05 * Math.sin((d2x * x + d2z * z) * 0.65 + t * 1.0)
-       + 0.025 * Math.sin((d3x * x + d3z * z) * 1.20 + t * 1.4);
 }
 
 /** Bake water depth around the island into a texture (R = depth / MAX_DEPTH). */

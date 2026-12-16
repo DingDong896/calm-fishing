@@ -23,10 +23,24 @@
       animation: bob 1.6s ease-in-out infinite;
     }
     @keyframes bob { 0%, 100% { transform: translateY(0) rotate(-6deg); } 50% { transform: translateY(8px) rotate(6deg); } }
+    /* progress bar: slides across until main.js reports real progress
+       (adds .has-progress to #loading and sets the fill width + aria-valuenow) */
+    #loading .bar {
+      width: min(260px, 70vw); height: 8px; margin-top: 18px; border-radius: 999px; overflow: hidden;
+      background: rgba(36, 81, 90, .15); box-shadow: inset 0 1px 2px rgba(36, 81, 90, .2);
+    }
+    #loading .bar-fill {
+      height: 100%; width: 30%; border-radius: inherit; background: linear-gradient(90deg, #4f9a7c, #2f5d4a);
+      animation: bar-slide 1.4s ease-in-out infinite;
+    }
+    #loading.has-progress .bar-fill { animation: none; width: 0; transition: width .25s ease-out; }
+    @keyframes bar-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
   </style>
 </head>
 <body>
-  <div id="loading"><div class="bob"></div><h1>Calm Fishing</h1><p>Getting the island ready…</p></div>
+  <div id="loading"><div class="bob"></div><h1>Calm Fishing</h1><p>Getting the island ready…</p>
+    <div class="bar" id="loading-bar" role="progressbar" aria-label="Loading" aria-valuemin="0" aria-valuemax="100"><div class="bar-fill"></div></div>
+  </div>
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>
