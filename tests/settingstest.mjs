@@ -20,7 +20,7 @@ ok(NEW_GRAPHICS_KEYS.join() === 'water,postfx,ao,foliage,character,effects', 'ne
 ok(TIERS.every((t) => NEW_GRAPHICS_KEYS.every((k) => GRAPHICS_OPTIONS[k].includes(NEW_GRAPHICS_DEFAULTS[t][k]))), 'every preset value is an allowed option');
 ok(NEW_GRAPHICS_DEFAULTS.low.ao === 'off' && NEW_GRAPHICS_DEFAULTS.medium.ao === 'off' && NEW_GRAPHICS_DEFAULTS.high.ao === 'low' && NEW_GRAPHICS_DEFAULTS.ultra.ao === 'high', 'ao: off/off/low/high');
 ok(NEW_GRAPHICS_DEFAULTS.ultra.character === 'realistic2k' && NEW_GRAPHICS_DEFAULTS.low.character === 'simple', 'character: simple .. realistic2k');
-ok(requiresReload('postfx', 'off', 'low') && requiresReload('postfx', 'high', 'off') && !requiresReload('postfx', 'low', 'ultra'), 'postfx needs a reload only across off');
+ok(!requiresReload('postfx', 'off', 'low') && !requiresReload('postfx', 'high', 'off') && !requiresReload('postfx', 'low', 'ultra'), 'postfx never needs a reload (every preset draws through the same chain)');
 ok(requiresReload('character', 'simple', 'realistic') && !requiresReload('character', 'simple', 'simple') && !requiresReload('water', 'simple', 'ultra'), 'character needs a reload, water does not');
 
 // view distance: linear Fog keeps today's formula, FogExp2 gets a density, camera far

@@ -38,11 +38,11 @@ import { RenderPipeline } from '../render/RenderPipeline.js';
 export class Game {
   constructor(container, renderer) {
     // main.js creates the renderer before the preload (KTX2 needs it); fall back to our own
-    this.renderer = renderer ?? new THREE.WebGLRenderer({ antialias: true });
+    this.renderer = renderer ?? new THREE.WebGLRenderer({ antialias: false });
     // resolution: start at up to 1.5x; the adaptive quality in start() moves it between
-    // 0.7x and the screen's own ratio (max 2x) to keep the frame rate smooth
+    // 0.65x and the screen's own ratio (max 2x) to keep the frame rate smooth
     this._prMax = Math.min(window.devicePixelRatio || 1, 2);
-    this._prMin = Math.min(0.7, this._prMax);
+    this._prMin = Math.min(0.65, this._prMax);
     this._pr = Math.min(this._prMax, 1.5);
     this.renderer.setPixelRatio(this._pr);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
@@ -165,7 +165,7 @@ export class Game {
   /** Resolution setting: 'auto' (adapts to keep it smooth), 'native' (the screen's own detail), or a scale. */
   setResolution(v) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (v === 'auto') { this._prMax = dpr; this._prMin = Math.min(0.7, dpr); this._fixedPr = false; }
+    if (v === 'auto') { this._prMax = dpr; this._prMin = Math.min(0.65, dpr); this._fixedPr = false; }
     else {
       const pr = v === 'native' ? dpr : Math.max(0.4, Number(v) * Math.min(dpr, 1.5));
       this._prMax = this._prMin = pr; this._fixedPr = true;
@@ -175,13 +175,15 @@ export class Game {
 
   _adaptQuality(rawDt, t) {
     if (this._fixedPr) return;
-    if (document.hidden || rawDt > 0.25 || t < 4) { this._qT = 0; return; }
-    this._ema = this._ema ? this._ema + (rawDt - this._ema) * 0.05 : rawDt;
+    // (nothing is drawn while new shaders compile, so those frames say nothing)
+    if (document.hidden || rawDt > 0.25 || t < 2.5 || this.pipeline.hold) { this._qT = 0; return; }
+    this._ema = this._ema ? this._ema + (rawDt - this._ema) * 0.08 : rawDt;
     this._qT = (this._qT || 0) + rawDt;
-    if (this._qT < 2) return;
+    const struggling = this._ema > 1 / 36; // well below the target: react sooner and in bigger steps
+    if (this._qT < (struggling ? 0.75 : 2)) return;
     this._qT = 0;
     let pr = this._pr;
-    if (this._ema > 1 / 50 && pr > this._prMin) pr = Math.max(this._prMin, pr - 0.1);
+    if (this._ema > 1 / 50 && pr > this._prMin) pr = Math.max(this._prMin, pr - (struggling ? 0.15 : 0.1));
     else if (this._ema < 1 / 58 && pr < this._prMax) pr = Math.min(this._prMax, pr + 0.05);
     if (Math.abs(pr - this._pr) > 0.001) { this._pr = pr; this.pipeline.setPixelRatio(pr); }
   }

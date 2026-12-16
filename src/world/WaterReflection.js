@@ -173,8 +173,9 @@ export class SceneCopy {
     const w = rt.width, h = rt.height, check = !this._checked;
     if (check) while (gl.getError() !== gl.NO_ERROR) { /* clear older errors, so ours can be told apart */ }
     state.setScissorTest(false);
-    state.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
-    state.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to);
+    // bound directly: three's cache of the read binding can be stale (binding FRAMEBUFFER also moves it)
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to);
     gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST);
     if (check) {
       this._checked = true;
@@ -184,6 +185,7 @@ export class SceneCopy {
         console.warn(`Water: the picture could not be copied (GL error ${e}); using the simple water.`);
       }
     }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, from);
     state.bindFramebuffer(gl.FRAMEBUFFER, from);
     renderer.setRenderTarget(rt);
     return !this.broken;

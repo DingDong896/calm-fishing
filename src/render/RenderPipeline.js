@@ -6,7 +6,8 @@
  * AO, reflection and wake targets) resize together with the canvas. Those passes register
  * through addResizeTarget(); the post-processing chain is set by core/PostFX.js with setComposer().
  *
- * Without a composer (the Low preset), render(dt) = renderer.render(scene, camera).
+ * Without a composer (only when post-processing can't run), render(dt) = renderer.render(scene, camera).
+ * While `hold` is set nothing is drawn, so the canvas keeps showing the last picture (see PostFX._settle).
  * Safe to import in Node (no DOM access at module top level).
  */
 import { Vector2 } from 'three';
@@ -22,6 +23,7 @@ export class RenderPipeline {
     this.scene = scene;
     this.camera = camera;
     this.composer = null;            // the post-processing chain (render/passes/PostStack.js) or null
+    this.hold = false;               // true while new shaders compile: keep the last picture
     this._targets = new Set();       // objects with setSize(w, h) in drawing-buffer pixels
     this._pr = renderer.getPixelRatio();
     this._updateStyle = true;
@@ -81,6 +83,7 @@ export class RenderPipeline {
 
   /** Draw one frame. dt (seconds) is passed on to the composer. */
   render(dt = 0) {
+    if (this.hold) return;
     if (this.composer) this.composer.render(dt);
     else this.renderer.render(this.scene, this.camera);
   }
@@ -88,11 +91,30 @@ export class RenderPipeline {
   /**
    * Compile the scene's shaders ahead of time for the way they will really be drawn: drawing into
    * the composer's buffer needs different programs than drawing to the canvas.
+   * Works through the materials a few at a time, so the page never stalls for long in one go.
    */
-  compileAsync() {
-    const r = this.renderer, previous = r.getRenderTarget();
-    r.setRenderTarget(this.composer?.sceneTarget ?? null);
-    try { return r.compileAsync(this.scene, this.camera); } finally { r.setRenderTarget(previous); }
+  async compileAsync(sliceMs = 12) {
+    const r = this.renderer, scene = this.scene, camera = this.camera;
+    const seen = new Set(), owners = [];
+    scene.traverse((o) => {
+      if (!o.material) return;
+      const list = Array.isArray(o.material) ? o.material : [o.material];
+      if (list.every((m) => seen.has(m))) return;
+      for (const m of list) seen.add(m);
+      owners.push(o);
+    });
+    const pending = [];
+    let start = performance.now();
+    for (const o of owners) {
+      const previous = r.getRenderTarget();
+      r.setRenderTarget(this.composer?.sceneTarget ?? null);
+      try { pending.push(r.compileAsync(o, camera, scene)); } finally { r.setRenderTarget(previous); }
+      if (performance.now() - start > sliceMs) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        start = performance.now();
+      }
+    }
+    await Promise.all(pending);
   }
 
   dispose() {

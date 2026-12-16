@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { HOUSE } from './houseSpot.js';
+import { mergeStatic } from '../render/staticBatch.js';
 
 /**
  * The player's cottage. Interior floor = 6 m x 5 m (the 12 x 10 build grid).
@@ -89,7 +90,7 @@ export function createHouse() {
     wood: new THREE.MeshStandardMaterial({ color: '#8a5f3a', roughness: 0.75 }),
     stone: new THREE.MeshStandardMaterial({ color: '#a39d92', roughness: 1, flatShading: true }),
     roof: new THREE.MeshStandardMaterial({ map: shingleTex(), roughness: 0.85, side: THREE.DoubleSide, transparent: true }),
-    glass: new THREE.MeshPhysicalMaterial({ color: '#cfe9f2', roughness: 0.05, transmission: 0.6, transparent: true, opacity: 0.45 }),
+    glass: new THREE.MeshPhysicalMaterial({ color: '#cfe9f2', roughness: 0.05, transparent: true, opacity: 0.45 }), // no transmission: it redraws the whole scene once more
     white: new THREE.MeshStandardMaterial({ color: '#fbf6ec', roughness: 0.6 }),
   };
 
@@ -243,6 +244,7 @@ export function createHouse() {
 
   // everything placed by the player goes in here (house-local space, floor at y = 0)
   const furniture = new THREE.Group(); root.add(furniture);
+  mergeStatic(root, { skip: [furniture] }); // the shell is many small parts that never move on their own
 
   let inside = false, cutaway = false, roofFade = 1;
   const camBox = {

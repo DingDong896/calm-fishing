@@ -11,7 +11,7 @@ const GAME_SAVE_KEY = 'island-fishing-save'; // read only, to spot returning pla
 
 // a preset sets every graphics option at once; touching any one of them makes it 'custom'
 export const PRESETS = {
-  low:    { shadows: 'off',   resolution: 0.75,     plants: 0.35, viewDistance: 300,
+  low:    { shadows: 'static', resolution: 0.75,     plants: 0.35, viewDistance: 300,
             water: 'simple',   postfx: 'off',   ao: 'off',  foliage: 'low',    character: 'simple',      effects: 'low' },
   medium: { shadows: 'low',   resolution: 'auto',   plants: 0.65, viewDistance: 550,
             water: 'standard', postfx: 'low',   ao: 'off',  foliage: 'medium', character: 'realistic',   effects: 'medium' },

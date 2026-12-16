@@ -28,7 +28,7 @@ export function applySettings(game, { ambience, rig } = {}) {
   const apply = {
     shadows(v) {
       const r = game.renderer, on = v !== 'off';
-      const size = { low: 1024, high: 2048, ultra: 4096 }[v] || 2048;
+      const size = { low: 1024, high: 2048, ultra: 4096 }[v] || 2048; // 'static': the island-wide map
       const changed = r.shadowMap.enabled !== on;
       r.shadowMap.enabled = on; sun.castShadow = on;
       if (on && sun.shadow.mapSize.x !== size) {
@@ -36,6 +36,7 @@ export function applySettings(game, { ambience, rig } = {}) {
         sun.shadow.map?.dispose(); sun.shadow.map = null;
       }
       sun.shadow.radius = v === 'low' ? 4 : 3;
+      game.fx?.setStaticShadows?.(v === 'static');
       if (changed) game.scene.traverse((o) => { // materials recompile with or without shadows
         const ms = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
         for (const m of ms) m.needsUpdate = true;

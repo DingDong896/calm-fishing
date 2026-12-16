@@ -1,20 +1,28 @@
 /**
- * The post-processing chain (Medium and up; Low never loads this file):
+ * The post-processing chain, used by every preset:
  *
  *   scene (half-float, MSAA) -> ambient occlusion -> sun shafts + bloom -> film grade -> SMAA
+ *
+ * Low (`postfx` 'off') keeps only what makes the picture look the same: the scene without MSAA, the
+ * film grade, and FXAA for the edges. Every preset draws the scene into the same kind of buffer, so
+ * switching presets never has to rebuild every shader for a different output.
  *
  * It looks like a composer to RenderPipeline: render(dt), setSize, setPixelRatio, dispose.
  * Loaded with import() by PostFX.js; N8AO is loaded only when ambient occlusion is on.
  */
 import { HalfFloatType } from 'three';
-import { EdgeDetectionMode, EffectComposer, EffectPass, RenderPass, SMAAEffect, SMAAPreset } from 'postprocessing';
+import { EdgeDetectionMode, EffectComposer, EffectPass, FXAAEffect, RenderPass, SMAAEffect, SMAAPreset } from 'postprocessing';
 import { BloomStage } from './BloomStage.js';
 import { SunShaftsPass } from './SunShaftsPass.js';
 import { FilmPass } from './FilmPass.js';
 
-/** What each `postfx` value switches on. Two MSAA samples on Medium: integrated graphics feel every extra one. */
+/**
+ * What each `postfx` value switches on. Off and Low use FXAA instead of MSAA: on integrated graphics
+ * even two samples cost more than everything else in the chain together.
+ */
 const LEVELS = {
-  low:   { samples: 2, smaa: null,               bloom: { levels: 5, divide: 4 }, shafts: 0 },
+  off:   { samples: 0, smaa: null, fxaa: true,  bloom: null,                    shafts: 0 },
+  low:   { samples: 0, smaa: null, fxaa: true,  bloom: { levels: 5, divide: 4 }, shafts: 0 },
   high:  { samples: 4, smaa: null,               bloom: { levels: 6, divide: 2 }, shafts: 12 },
   ultra: { samples: 4, smaa: SMAAPreset.HIGH,    bloom: { levels: 7, divide: 2 }, shafts: 18 },
 };
@@ -65,15 +73,40 @@ export class PostStack {
       this.shafts = new SunShaftsPass(camera, getSunDir, { taps: level.shafts });
       composer.addPass(this.shafts);
     }
-    this.bloom = new BloomStage(level.bloom);
-    composer.addPass(this.bloom);
-    this.film = new FilmPass({ bloom: this.bloom, shafts: this.shafts || null });
+    if (level.bloom) {
+      this.bloom = new BloomStage(level.bloom);
+      composer.addPass(this.bloom);
+    }
+    this.film = new FilmPass({ bloom: this.bloom || null, shafts: this.shafts || null });
     composer.addPass(this.film);
+    if (level.fxaa) {
+      // after the grade, like SMAA below: one cheap pass instead of multisampling
+      const fxaa = new EffectPass(camera, new FXAAEffect());
+      fxaa.encodeOutput = false;
+      composer.addPass(fxaa);
+    }
     if (level.smaa !== null) {
       // after the grade, on sRGB values, where edges look the way the eye sees them
       const smaa = new EffectPass(camera, new SMAAEffect({ preset: level.smaa, edgeDetectionMode: EdgeDetectionMode.COLOR }));
       smaa.encodeOutput = false; // FilmPass has written sRGB already
       composer.addPass(smaa);
+    }
+  }
+
+  /** Compile the full-screen passes' own shaders ahead of time, in parallel where the browser can. */
+  async compilePasses() {
+    const r = this.renderer, previous = r.getRenderTarget();
+    const jobs = this.composer.passes.map((pass) => [pass, pass.fullscreenMaterial]);
+    // the bloom's blur swaps two materials in and out of its own full-screen pass
+    const blur = this.bloom?.blur;
+    if (blur) jobs.push([blur, blur.downsamplingMaterial], [blur, blur.upsamplingMaterial]);
+    for (const [pass, material] of jobs) {
+      if (!pass.scene || !pass.camera || !material) continue;
+      const own = pass.fullscreenMaterial;
+      pass.fullscreenMaterial = material;
+      r.setRenderTarget(this.composer.inputBuffer); // these draw into targets, never the canvas
+      try { await r.compileAsync(pass.scene, pass.camera); } catch { /* compiles on first use instead */ }
+      finally { pass.fullscreenMaterial = own; r.setRenderTarget(previous); }
     }
   }
 

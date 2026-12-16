@@ -24,7 +24,7 @@ import { loadGLTF, beginLoadTask } from '../core/loadModel.js';
 /** Where the levels meet, in metres for a plant of scale 1: near|middle and middle|far. */
 const RANGES = {
   low:    { tree: [7, 30],   bush: [5, 20],  rock: [9] },
-  medium: { tree: [13, 50],  bush: [9, 34],  rock: [16] },
+  medium: { tree: [9, 44],   bush: [7, 30],  rock: [16] },
   high:   { tree: [28, 85],  bush: [20, 60], rock: [34] },
   ultra:  { tree: [48, 140], bush: [34, 95], rock: [60] },
 };
@@ -511,9 +511,9 @@ export class VegetationLOD {
     this.refresh();
   }
 
-  /** Soft leaf edges need a picture with several samples per pixel; drawing straight to the page has none we can rely on. */
+  /** Soft leaf edges need a picture with several samples per pixel: only the High and Ultra film look has them. */
   _edges() {
-    const soft = Quality.get('postfx') !== 'off';
+    const soft = Quality.get('postfx') === 'high' || Quality.get('postfx') === 'ultra';
     for (const m of this._leafy()) if (m.alphaToCoverage !== soft) { m.alphaToCoverage = soft; m.needsUpdate = true; }
   }
   _leafy() {

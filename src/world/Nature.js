@@ -32,7 +32,7 @@ const { clamp, smoothstep, lerp } = THREE.MathUtils;
  */
 const LEVELS = {
   low:    { fade: 26, full: 3,   share: 0.60, lod: [0, 7],   flora: 20 },
-  medium: { fade: 40, full: 4.5,  share: 0.85, lod: [4, 12],  flora: 30 },
+  medium: { fade: 32, full: 4,    share: 0.70, lod: [3, 9],   flora: 24 },
   high:   { fade: 58, full: 7,   share: 0.75, lod: [7, 20],  flora: 45 },
   ultra:  { fade: 80, full: 11,  share: 1.00, lod: [12, 32], flora: 65 },
 };

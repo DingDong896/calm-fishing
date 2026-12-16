@@ -35,8 +35,9 @@ const settings = new Settings();
 Quality.attach(settings);
 
 // 2) the renderer exists before the preload: KTX2 textures need detectSupport(renderer)
-//    (with the film look on, the composer does the anti-aliasing instead of the canvas)
-const renderer = new WebGLRenderer({ antialias: settings.get('postfx') === 'off' });
+//    (every preset draws through the post-processing chain, which does its own anti-aliasing; a
+//    multisampled canvas would only cost time)
+const renderer = new WebGLRenderer({ antialias: false });
 await initLoaders(renderer);
 
 // the loading bar follows the real downloads (and the shader compile below)

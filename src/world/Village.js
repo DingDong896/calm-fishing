@@ -3,6 +3,7 @@ import { heightAt, VILLAGE } from './terrain.js';
 import { DOCK } from './Dock.js';
 import { createFishModel } from '../fishing/fishModel.js';
 import { fishById } from '../data/fish.js';
+import { mergeStatic } from '../render/staticBatch.js';
 
 /**
  * The village on the terrace above the dock: a market stall, an open-air kitchen,
@@ -97,6 +98,9 @@ export function createVillage() {
       },
     })),
   ];
+
+  // hundreds of small boxes and posts: join the ones that share a material (the crops keep changing)
+  mergeStatic(group, { skip: plots.map((p) => p.plants) });
 
   let lastT = 0;
   return {

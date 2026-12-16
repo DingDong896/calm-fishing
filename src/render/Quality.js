@@ -34,12 +34,11 @@ export const GRAPHICS_OPTIONS = Object.fromEntries(NEW_GRAPHICS_KEYS.map((k) =>
 
 /**
  * Changing these between the given values cannot be done live:
- * postfx off <-> on changes the renderer's antialias (fixed at context creation);
  * character decides what is preloaded (Low skips the rig download).
+ * (postfx used to need one across 'off'; every preset now draws through the same chain.)
  */
 export function requiresReload(key, from, to) {
   if (from === to) return false;
-  if (key === 'postfx') return (from === 'off') !== (to === 'off');
   if (key === 'character') return true;
   return false;
 }

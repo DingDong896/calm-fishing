@@ -4,13 +4,13 @@ import { PRESETS } from '../core/Settings.js';
 import { Quality, requiresReload } from '../render/Quality.js';
 
 const PRESET_NAMES = { low: 'Low', medium: 'Medium', high: 'High', ultra: 'Ultra' };
-const SHADOWS = [['off', 'Off'], ['low', 'Soft'], ['high', 'Sharp'], ['ultra', 'Crisp']];
+const SHADOWS = [['off', 'Off'], ['static', 'Basic'], ['low', 'Soft'], ['high', 'Sharp'], ['ultra', 'Crisp']];
 const RESOLUTION = [['auto', 'Auto (keeps it smooth)'], [0.5, '50%'], [0.75, '75%'], [1, '100%'], ['native', 'Full screen detail']];
 const VIEW = [[300, 'Near'], [550, 'Medium'], [950, 'Far'], [1400, 'Very far']];
 // photoreal keys: a row appears only once a module listens to that key through Quality.on()
 const NEW_ROWS = [
   ['water',     'Water',            [['simple', 'Simple'], ['standard', 'Standard'], ['high', 'Reflections'], ['ultra', 'Ultra']]],
-  ['postfx',    'Film look',        [['off', 'Off'], ['low', 'Low'], ['high', 'High'], ['ultra', 'Ultra']]],
+  ['postfx',    'Film look',        [['off', 'Basic'], ['low', 'Low'], ['high', 'High'], ['ultra', 'Ultra']]],
   ['ao',        'Contact shadows',  [['off', 'Off'], ['low', 'Half resolution'], ['high', 'Full resolution']]],
   ['foliage',   'Trees and grass',  [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['ultra', 'Ultra']]],
   ['character', 'Angler',           [['simple', 'Simple'], ['realistic', 'Realistic'], ['realistic2k', 'Realistic (sharp)']]],
