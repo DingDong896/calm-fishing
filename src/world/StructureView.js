@@ -24,33 +24,43 @@ const T = 0.16;            // wall thickness
 const FLOOR_T = 0.1;
 const ROOF_Y = PLOT.y + WALL_H;
 export const ROOF_STEP = 1; // one roof level = 1 m up
+/** The surface each roof style is made of (surfaces.js); any other style gets clay tiles. */
+const ROOFING = { red: 'tiles', slate: 'slate', thatch: 'thatch', teal: 'tin' };
 
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _p = new THREE.Vector3(), _c = new THREE.Color();
 const _e = new THREE.Euler();
 
 // ---------------------------------------------------------------- shapes
-/** A prism from a 2D cross-section in (z, y), x from -0.5 to 0.5. Sloped faces full colour, the rest a bit darker. */
+/**
+ * A prism from a 2D cross-section in (z, y), x from -0.5 to 0.5. Sloped faces full colour, the rest a bit darker.
+ * Two material groups: 0 the roofing (slopes and underside), 1 the upright faces (the gable triangles at
+ * both ends and any vertical sides), which are boards rather than tiles.
+ */
 function prism(pts, bright) {
-  const pos = [], col = [];
-  const tri = (a, b, c, k) => { pos.push(...a, ...b, ...c); for (let i = 0; i < 3; i++) col.push(k, k, k); };
+  const faces = [[], []]; // per group: positions, then colours
+  const cols = [[], []];
+  const tri = (grp, a, b, c, k) => { faces[grp].push(...a, ...b, ...c); for (let i = 0; i < 3; i++) cols[grp].push(k, k, k); };
   const P = (x, [z, y]) => [x, y, z];
   // ends (fan)
   for (let i = 1; i < pts.length - 1; i++) {
-    tri(P(-0.5, pts[0]), P(-0.5, pts[i]), P(-0.5, pts[i + 1]), 0.75);
-    tri(P(0.5, pts[0]), P(0.5, pts[i + 1]), P(0.5, pts[i]), 0.75);
+    tri(1, P(-0.5, pts[0]), P(-0.5, pts[i]), P(-0.5, pts[i + 1]), 0.75);
+    tri(1, P(0.5, pts[0]), P(0.5, pts[i + 1]), P(0.5, pts[i]), 0.75);
   }
   // sides
   for (let i = 0; i < pts.length; i++) {
     const a = pts[i], b = pts[(i + 1) % pts.length], k = bright(a, b) ? 1 : 0.75;
-    tri(P(-0.5, a), P(0.5, a), P(0.5, b), k);
-    tri(P(-0.5, a), P(0.5, b), P(-0.5, b), k);
+    const grp = a[0] === b[0] ? 1 : 0; // an upright side
+    tri(grp, P(-0.5, a), P(0.5, a), P(0.5, b), k);
+    tri(grp, P(-0.5, a), P(0.5, b), P(-0.5, b), k);
   }
+  const pos = [...faces[0], ...faces[1]], col = [...cols[0], ...cols[1]];
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(pos.length / 3 * 2), 2)); // worked out in the shader
+  g.addGroup(0, faces[0].length / 3, 0);
+  g.addGroup(faces[0].length / 3, faces[1].length / 3, 1);
   g.computeVertexNormals();
-  // make sure faces point outwards: flip if the first end triangle faces +x
   return g;
 }
 const sloped = (a, b) => a[0] !== b[0] && a[1] !== b[1];
@@ -74,13 +84,15 @@ export class StructureView {
 
     // one material per surface, never shared with the village (the shader places their textures)
     // the photos are darker on average than white: lift them so each style keeps its own colour
-    const LIFT = { siding: 1.3, plaster: 1.3, stone: 2.1, wood: 1.9, floor: 1.7, tiles: 1.5 };
+    const LIFT = { siding: 1.3, plaster: 1.3, stone: 2.1, wood: 1.9, floor: 1.7, tiles: 1.5, slate: 1.45, thatch: 1.55, tin: 1.15 };
     const mat = (kind, mode, opts = {}) => boxMapped(surface(kind, new THREE.Color(1, 1, 1).multiplyScalar(LIFT[kind]), { name: `built ${kind} ${mode}`, mode, ...opts }), mode);
     const plain = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.85 });
     const glass = new THREE.MeshPhysicalMaterial({ color: '#cfeef5', roughness: 0.05, transparent: true, opacity: 0.35, depthWrite: false, clearcoat: 1 });
-    const tiles = mat('tiles', 'level'), tilesV = mat('tiles', 'level', { vertexColors: true, side: THREE.DoubleSide });
+    // the gable ends and upright sides of sloped roof pieces: weatherboards in a muted shade of the roof's colour
+    const gable = boxMapped(surface('siding', new THREE.Color(0.95, 0.9, 0.84), { name: 'built gable boards', mode: 'level', vertexColors: true, side: THREE.DoubleSide }), 'level');
     const unit = new THREE.BoxGeometry(1, 1, 1);
     const solid = (m) => ({ geo: unit, mat: m, group: this.group, shadow: true });
+    const wedge = WEDGE(), peak = PEAK(), pyramid = PYRAMID();
     this.kinds = {
       siding: solid(mat('siding', 'level')),   // painted boards
       plaster: solid(mat('plaster', 'level')),
@@ -90,11 +102,17 @@ export class StructureView {
       floor: solid(mat('floor', 'level')),     // floorboards, continuous from tile to tile
       box: solid(plain),                       // hedges
       glass: { geo: unit, mat: glass, group: this.group, shadow: false },
-      roofbox: { geo: unit, mat: tiles, group: this.roofs, shadow: true },
-      wedge: { geo: WEDGE(), mat: tilesV, group: this.roofs, shadow: true },
-      peak: { geo: PEAK(), mat: tilesV, group: this.roofs, shadow: true },
-      pyramid: { geo: PYRAMID(), mat: tiles, group: this.roofs, shadow: true },
     };
+    // every roof shape in every roofing: clay tiles, slate, thatch, tin (only those in use are drawn)
+    for (const roofing of new Set(Object.values(ROOFING))) {
+      const flat = mat(roofing, 'level', roofing === 'tin' ? { metal: 0.35 } : {});
+      const sloped = mat(roofing, 'level', { vertexColors: true, side: THREE.DoubleSide, ...(roofing === 'tin' ? { metal: 0.35 } : {}) });
+      const roof = (geo, m) => ({ geo, mat: m, group: this.roofs, shadow: true });
+      this.kinds[`roofbox:${roofing}`] = roof(unit, flat);
+      this.kinds[`wedge:${roofing}`] = roof(wedge, [sloped, gable]);
+      this.kinds[`peak:${roofing}`] = roof(peak, [sloped, gable]);
+      this.kinds[`pyramid:${roofing}`] = roof(pyramid, flat);
+    }
     this.meshes = {};
     this.hidden = new Set();     // piece ids drawn as a ghost elsewhere (not used yet)
 
@@ -245,10 +263,11 @@ export class StructureView {
     const c = Structure.cellCentre(p.x, p.z);
     const y = ROOF_Y + (p.lvl || 0) * ROOF_STEP;
     const ry = (p.rot || 0) * Math.PI / 2;
-    if (def.shape === 'flat') add('roofbox', c.x, y + 0.06, c.z, 1.04, 0.12, 1.04, st.color);
-    else if (def.shape === 'slope') add('wedge', c.x, y, c.z, 1.02, 1, 1.02, st.color, ry);
-    else if (def.shape === 'peak') add('peak', c.x, y, c.z, 1.02, 1, 1.02, st.color, ry);
-    else add('pyramid', c.x, y, c.z, 1.04, 1.1, 1.04, st.color);
+    const r = ROOFING[st.id] || 'tiles';
+    if (def.shape === 'flat') add(`roofbox:${r}`, c.x, y + 0.06, c.z, 1.04, 0.12, 1.04, st.color);
+    else if (def.shape === 'slope') add(`wedge:${r}`, c.x, y, c.z, 1.02, 1, 1.02, st.color, ry);
+    else if (def.shape === 'peak') add(`peak:${r}`, c.x, y, c.z, 1.02, 1, 1.02, st.color, ry);
+    else add(`pyramid:${r}`, c.x, y, c.z, 1.04, 1.1, 1.04, st.color);
     // a ceiling board underneath (what you see from inside)
     add('plaster', c.x, y - 0.02, c.z, 1, 0.04, 1, 0xf3ead8);
   }

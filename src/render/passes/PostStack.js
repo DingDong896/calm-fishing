@@ -155,6 +155,17 @@ export class PostStack {
 
   dispose() {
     if (this.underwater && !this._uwOn) this.underwater.dispose();
+    // N8AO's pass has no dispose of its own: the composer's generic one frees only its render targets,
+    // materials and textures, not the helpers that hold them (the depth mip atlas with its float
+    // target, the full-screen quads). Without this every chain with ambient occlusion left a texture behind.
+    const ao = this.ao;
+    if (ao) {
+      // only its own helpers: the pass also keeps the renderer, scene and camera, which must live on
+      for (const key of Object.keys(ao)) {
+        if (key !== 'depthMipAtlas' && !/Quad$|depthCopyPass$/.test(key)) continue;
+        ao[key]?.dispose?.();
+      }
+    }
     this.composer.dispose();
   }
 }

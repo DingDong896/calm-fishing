@@ -3,6 +3,7 @@ import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeom
 import { createFishModel, animateFish } from '../fishing/fishModel.js';
 import { FURNITURE, furnitureById } from '../data/furniture.js';
 import { surface, surfacesReady, fitSurfaceUVs } from '../world/surfaces.js';
+import { glowsIndoors } from '../world/House.js';
 
 /**
  * Procedural furniture models (all original designs, no external assets).
@@ -305,8 +306,16 @@ function sandTex() {
 
 // the photo surfaces are darker on average than the old drawn ones: lift the tint so the colours stay the same
 const lift = (color, k) => new THREE.Color(color).multiplyScalar(k);
+// furniture wood is finished: stained and oiled, so warmer and a little richer than the colour as given,
+// and smoother than bare boards
+const finish = (color) => {
+  const c = new THREE.Color(color), hsl = {};
+  c.getHSL(hsl);
+  // nudge toward amber, deepen the colour
+  return c.setHSL(hsl.h + (0.075 - hsl.h) * 0.35, Math.min(1, hsl.s * 1.35 + 0.08), hsl.l * 0.96);
+};
 const M = {
-  wood: (color, rough = 0.62) => (surfacesReady() ? surface('wood', lift(color, 1.7), { rough, normal: 0.6, name: 'furniture wood' })
+  wood: (color, rough = 0.62) => (surfacesReady() ? surface('finish', lift(finish(color), 2.05), { rough: rough * 0.8, normal: 0.45, name: 'furniture wood' })
     : cached(`wood${color}${rough}`, () => new THREE.MeshStandardMaterial({ color, roughness: rough, map: woodGrainTex() }))),
   paint: (color, rough = 0.55) => cached(`paint${color}`, () => new THREE.MeshStandardMaterial({ color, roughness: rough })),
   fabric: (color) => (surfacesReady() ? surface('canvas', lift(color, 1.2), { rough: 0.95, name: 'furniture fabric' })
@@ -1326,6 +1335,8 @@ export function createFurnitureModel(id, ctx = {}) {
     const transparent = Array.isArray(o.material) ? false : o.material?.transparent;
     o.castShadow = !isRug && !transparent;
     o.receiveShadow = true;
+    // inside the cottage it takes the room's warm bounce light (House.js); elsewhere nothing changes
+    for (const m of Array.isArray(o.material) ? o.material : [o.material]) if (m?.isMeshStandardMaterial && !m.transparent) glowsIndoors(m);
   });
   return g;
 }

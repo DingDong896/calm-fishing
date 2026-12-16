@@ -15,11 +15,15 @@ import { Quality } from '../render/Quality.js';
  */
 const LEVELS = {
   //        texels  metres  seconds  frames per update
-  low:    { res: 64,  size: 44, life: 6,  every: 2 },
+  low:    { res: 96,  size: 42, life: 6,  every: 2, low: true },
   medium: { res: 96,  size: 52, life: 8,  every: 1 },
   high:   { res: 128, size: 60, life: 10, every: 1 },
   ultra:  { res: 160, size: 64, life: 11, every: 1 },
 };
+// Low's water has no trough, slope detail or churned ripples to carry the V, only the foam: there the
+// arms keep more foam at low speed, and no splat is smaller than this many texels (a smaller one
+// lands on one or two texels and shows up as a square once the water's foam threshold bites)
+const LOW_MIN_RADIUS = 1.25;
 const MAX_SAMPLES = 220;
 const SPREAD = 0.354;   // tan(19.5 degrees): how fast the arms open per metre run
 const toHalf = THREE.DataUtils.toHalfFloat;
@@ -98,8 +102,9 @@ export class Wake {
     // the part of the field anything was drawn into this time (only that part is converted)
     let bi0 = N, bi1 = -1, bj0 = N, bj1 = -1;
 
+    const minR = L.low ? LOW_MIN_RADIUS : 0;
     const splat = (x, z, r, f, c, h) => {
-      const gx = (x - x0) / texel - 0.5, gz = (z - z0) / texel - 0.5, rt = r / texel;
+      const gx = (x - x0) / texel - 0.5, gz = (z - z0) / texel - 0.5, rt = Math.max(r / texel, minR);
       const i0 = Math.max(0, Math.floor(gx - rt * 1.6)), i1 = Math.min(N - 1, Math.ceil(gx + rt * 1.6));
       const j0 = Math.max(0, Math.floor(gz - rt * 1.6)), j1 = Math.min(N - 1, Math.ceil(gz + rt * 1.6));
       if (i0 > i1 || j0 > j1) return;
@@ -126,15 +131,17 @@ export class Wake {
       // the V: both arms move out sideways as the boat runs on
       const out = S.w + SPREAD * S.v * a;
       const armR = 0.4 + 0.18 * a;
-      const armFoam = v * 1.0 * Math.exp(-a / 2.8) * (0.7 + 0.3 * Math.sin(S.seed));
-      const armH = 0.13 * v * Math.exp(-a / 3.5) * Math.min(1, a * 3 + 0.4);
+      // (on Low the foam alone draws the arms: it grows faster with speed and lasts a little longer)
+      const armV = L.low ? Math.min(1.25, 0.45 + Math.sqrt(v) * 0.8) : v;
+      const armFoam = armV * Math.exp(-a / (L.low ? 3.4 : 2.8)) * (L.low ? 0.85 + 0.15 * Math.sin(S.seed) : 0.7 + 0.3 * Math.sin(S.seed));
+      const armH = 0.13 * armV * Math.exp(-a / 3.5) * Math.min(1, a * 3 + 0.4);
       if (armFoam > 0.02 || armH > 0.003) {
         for (const side of [-1, 1]) {
           const x = S.bx + S.rx * side * out, z = S.bz + S.rz * side * out;
           splat(x, z, Math.min(armR, 1.6), armFoam > 0.02 ? armFoam : 0, armFoam * 0.6, armH);
-          // the trough just outside the crest, so each arm reads as a travelling wave (not on Low)
+          // the trough just outside the crest, so each arm reads as a travelling wave
           const o2 = out + 0.9 + 0.3 * a;
-          if (L.every === 1) splat(S.bx + S.rx * side * o2, S.bz + S.rz * side * o2, Math.min(armR * 1.2, 1.8), 0, 0, -armH * 0.6);
+          splat(S.bx + S.rx * side * o2, S.bz + S.rz * side * o2, Math.min(armR * 1.2, 1.8), 0, 0, -armH * 0.6);
         }
       }
       // white water churned up by the prop, in the middle of the track

@@ -21,6 +21,42 @@ const IW = GRID.w * GRID.cell, ID = GRID.h * GRID.cell;   // interior 6 x 5
 const T = HOUSE.wall, WALL_H = 2.6, CUT_H = 0.75;
 const DOOR_W = 1.0;
 
+/**
+ * Light bounced around the room. Indoors the only sky light comes through the windows and door and
+ * has bounced off the warm plaster and floorboards before it reaches anything, so it is softer and
+ * warmer than outside. Materials marked with glowsIndoors() get that inside the room's box (and only
+ * there, so the outside of the cottage and furniture placed elsewhere are untouched): the sky's light
+ * turned warmer and a little warm fill. Patched into three's shader text once, before anything
+ * compiles; only marked materials pay for it (a few operations per pixel).
+ */
+const ROOM_GLOW = (() => {
+  const f = (v) => v.toFixed(3);
+  const c = [HOUSE.x, HOUSE.floorY + WALL_H / 2, HOUSE.z], h = [IW / 2, WALL_H / 2, ID / 2];
+  return /* glsl */`
+#ifdef ROOM_GLOW
+{
+	// world position from the view-space one (the view matrix is a rotation and a move)
+	vec3 roomP = cameraPosition - vViewPosition * mat3( viewMatrix );
+	vec3 roomQ = abs( roomP - vec3( ${c.map(f).join(', ')} ) ) - vec3( ${h.map(f).join(', ')} );
+	float inRoom = 1.0 - smoothstep( 0.02, 0.12, max( max( roomQ.x, roomQ.y ), roomQ.z ) );
+	iblIrradiance *= mix( vec3( 1.0 ), vec3( 1.04, 0.9, 0.74 ), inRoom );
+	irradiance += inRoom * vec3( 0.42, 0.3, 0.19 );
+}
+#endif
+`;
+})();
+if (!THREE.ShaderChunk.lights_fragment_end.includes('roomGlow')) {
+  THREE.ShaderChunk.lights_fragment_end = `// roomGlow${ROOM_GLOW}${THREE.ShaderChunk.lights_fragment_end}`;
+}
+/** Let a material pick up the room's warm bounce light while it is inside the cottage. Returns it. */
+export function glowsIndoors(material) {
+  if (material && !material.defines?.ROOM_GLOW) {
+    material.defines = { ...material.defines, ROOM_GLOW: '' };
+    material.needsUpdate = true;
+  }
+  return material;
+}
+
 export function createHouse() {
   const root = new THREE.Group();
   root.position.set(HOUSE.x, HOUSE.floorY, HOUSE.z);
@@ -44,6 +80,7 @@ export function createHouse() {
     leafDark: new THREE.MeshStandardMaterial({ color: '#2f5424', roughness: 0.85, flatShading: true }),
     glass: new THREE.MeshPhysicalMaterial({ color: '#b9d3da', roughness: 0.04, metalness: 0.1, transparent: true, opacity: 0.32 }), // no transmission: it redraws the whole scene once more
   };
+  for (const m of [M.floor, M.paper, M.ceiling, M.beam]) glowsIndoors(m); // what the room is made of
   // the roof fades while it lifts away for decorating: its own copies, see-through only while fading
   const roofMat = (m) => { const c = m.clone(); c.side = THREE.DoubleSide; return c; };
   const R = { tiles: roofMat(surface('roof', '#f2e0d2')), white: roofMat(M.white), soffit: roofMat(surface('siding', '#efe4d2', { env: 0.6 })), stone: roofMat(M.stone), gable: roofMat(M.siding) };

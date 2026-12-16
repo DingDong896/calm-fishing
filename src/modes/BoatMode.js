@@ -48,9 +48,9 @@ export class BoatMode {
     this._m = { speed: 0, side: 0, yawRate: 0, heading: 0 };
     const water = game.world?.water;
     this.wake = water?.userData?.setWake ? new Wake(water, game.renderer) : null;
-    // bow spray: droplets and a fine mist
-    this.spray = new Spray(game.scene, { max: 480, size: 0.085, drag: 0.8, life: 1.1, opacity: 0.85 });
-    this.mist = new Spray(game.scene, { max: 120, size: 0.6, drag: 2.5, life: 0.9, opacity: 0.18 });
+    // bow spray: droplets streaking off the bow, and thin torn sheets of water among them
+    this.spray = new Spray(game.scene, { max: 480, size: 0.024, drag: 0.8, life: 1.1, opacity: 0.85, stretch: 0.04, maxLength: 0.35, soft: 0.4 });
+    this.mist = new Spray(game.scene, { max: 120, size: 0.3, drag: 2.5, life: 0.8, opacity: 0.32, stretch: 0.1, maxLength: 0.8, sheet: 1, soft: 0.7 });
     this._sprayAcc = 0;
     this.beached = false; this.sliding = false; this.pushing = 0;
     this.boat = null;

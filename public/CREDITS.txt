@@ -37,6 +37,7 @@ All CC0.
 - Cottage, village, dock, built pieces and furniture, from ambientCG (https://ambientcg.com/a/<name>):
   Wood062, WoodSiding009, Plaster002, WoodFloor051, PaintedMetal012, Bricks099, Rope001;
   and from Poly Haven: rough_linen (canvas, awnings, upholstery), roof_09 (cottage and built roofs)
+- Built slate, thatch and tin roofs, from Poly Haven: roof_slates_02, thatch_roof_angled, corrugated_iron
 - Pine Isle forest floor, from ambientCG: Moss002
 
 Skies and lighting (HDRI)

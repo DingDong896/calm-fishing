@@ -27,6 +27,10 @@ export const SURFACES = {
   rope:    { tile: 0.1, rough: 0.95, normal: 1.0, mode: 'grain' },
   canvas:  { tile: 0.7, rough: 0.95, normal: 0.8, mode: 'grain' },
   tiles:   { tile: 1.5, rough: 0.85, normal: 1.0, mode: 'level' },
+  slate:   { tile: 2.4, rough: 0.72, normal: 1.0, mode: 'level' },  // the built roof styles: slates,
+  thatch:  { tile: 0.9, rough: 0.95, normal: 1.0, mode: 'level' },  // reed thatch (stems run down the slope)
+  tin:     { tile: 1.12, rough: 0.42, normal: 1.0, mode: 'level' }, // and corrugated tin
+  finish:  { tile: 1.1, rough: 0.5,  normal: 0.45, mode: 'grain' }, // furniture: stained, oiled wood
   roof:    { tile: 1.5, rough: 0.85, normal: 1.0, mode: 'level', dir: 'foliage/', file: 'roof' }, // the lighthouse hut's tiles, in their own colour
 };
 

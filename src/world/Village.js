@@ -5,6 +5,7 @@ import { createFishModel } from '../fishing/fishModel.js';
 import { fishById } from '../data/fish.js';
 import { mergeStatic } from '../render/staticBatch.js';
 import { surface, fitSurfaceUVs, bakeInto, crateParts, signBoard } from './surfaces.js';
+import { Quality } from '../render/Quality.js';
 
 /**
  * The village on the terrace above the dock: a market stall, an open-air kitchen,
@@ -64,7 +65,9 @@ const cyl = (rt, rb, h, mat, seg = 10) => new THREE.Mesh(new THREE.CylinderGeome
 export function createVillage() {
   makeMaterials();
   const group = new THREE.Group();
-  group.add(buildMarket(), buildKitchen(), buildBoard(), buildLectern(), buildTackleShop());
+  const kitchen = buildKitchen();
+  group.add(buildMarket(), kitchen, buildBoard(), buildLectern(), buildTackleShop());
+  const fire = kitchen.userData.fire;
 
   const plots = PLOTS.map((p) => {
     const bed = buildBed();
@@ -124,6 +127,7 @@ export function createVillage() {
         }
       });
       smoke.userData.update(t - lastT);
+      fire.update(t);
       lastT = t;
     },
   };
@@ -217,14 +221,21 @@ function buildKitchen() {
   const embers = new THREE.Mesh(new THREE.CircleGeometry(0.35, 16).rotateX(-Math.PI / 2),
     new THREE.MeshStandardMaterial({ color: '#3a2a20', emissive: '#ff5a1c', emissiveIntensity: 1.0, roughness: 0.9 }));
   embers.position.y = 0.06; g.add(embers);
-  // flames: two crossed soft-edged cards, glowing (added light, so they never look like solid shapes)
+  // flames: three crossed cards of moving fire, glowing (added light, so they never look like solid shapes)
   const flame = new THREE.Group();
-  const flameMat = new THREE.MeshBasicMaterial({ map: flameTexture(), color: '#ffd7a0', transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: true });
-  for (const r of [0, Math.PI / 2]) {
-    const card = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.6), flameMat);
-    card.rotation.y = r + 0.4; card.position.y = 0.3; card.userData.noShadow = true; flame.add(card);
+  const flameMat = flameMaterial();
+  for (let k = 0; k < 3; k++) {
+    const card = new THREE.Mesh(new THREE.PlaneGeometry(0.52, 0.64).translate(0, 0.32, 0), flameMat);
+    card.rotation.y = 0.4 + k * Math.PI / 3; card.position.y = 0.04; card.userData.noShadow = true;
+    card.onBeforeRender = () => { flameMat.uniforms.uSeed.value = k * 3.7; flameMat.uniformsNeedUpdate = true; }; // each card its own flames
+    flame.add(card);
   }
   g.add(flame);
+  // the fire lights its surroundings on High and Ultra (a point light costs every lit pixel something)
+  const light = new THREE.PointLight('#ff9a4c', 0, 6.5, 1.7);
+  light.position.set(0, 0.55, 0);
+  g.add(light);
+  Quality.on('effects', (v) => { light.visible = v === 'high' || v === 'ultra'; });
   // iron grill grate on legs, with a pot
   const grate = box(0.9, 0.02, 0.6, M.metal); grate.position.y = 0.55; g.add(grate);
   for (let k = 0; k < 9; k++) { const bar = box(0.012, 0.015, 0.6, M.metal); bar.position.set(-0.4 + k * 0.1, 0.57, 0); g.add(bar); }
@@ -242,23 +253,64 @@ function buildKitchen() {
   const sPost = box(0.05, 0.55, 0.05, M.woodDark); sPost.position.set(-1.4, 1.05, -0.5); g.add(sPost);
   g.position.set(KITCHEN.x, ground(KITCHEN.x, KITCHEN.z), KITCHEN.z);
   g.userData.flame = flame;
+  g.userData.fire = {
+    update(t) {
+      flameMat.uniforms.uTime.value = t % 1000;
+      if (!light.visible) return;
+      // a fire's light never holds still: a slow breath, quicker flicker, now and then a gutter
+      const f = 0.78 + 0.12 * Math.sin(t * 2.3) + 0.07 * Math.sin(t * 7.9 + 1.3) + 0.05 * Math.sin(t * 17.3 + 0.4) - 0.08 * Math.max(0, Math.sin(t * 0.9) - 0.8) * 5;
+      light.intensity = 4.2 * f;
+      light.position.set(Math.sin(t * 3.1) * 0.05, 0.55 + 0.04 * Math.sin(t * 5.3), Math.cos(t * 2.7) * 0.05);
+    },
+  };
   return g;
 }
 
-/** A soft teardrop of flame, white-hot at the base and fading to red at the tips. */
-function flameTexture() {
-  if (typeof document === 'undefined') return null;
-  const cv = document.createElement('canvas'); cv.width = 64; cv.height = 128;
-  const g = cv.getContext('2d');
-  for (const [x, w, h, a] of [[32, 26, 118, 0.55], [22, 12, 80, 0.5], [42, 12, 92, 0.5], [32, 14, 70, 0.9]]) {
-    const gr = g.createRadialGradient(x, 120, 2, x, 120 - h * 0.35, h * 0.75);
-    gr.addColorStop(0, `rgba(255,240,200,${a})`); gr.addColorStop(0.35, `rgba(255,170,60,${a * 0.8})`);
-    gr.addColorStop(0.7, `rgba(200,60,20,${a * 0.35})`); gr.addColorStop(1, 'rgba(120,20,0,0)');
-    g.fillStyle = gr;
-    g.beginPath(); g.moveTo(x - w, 124); g.quadraticCurveTo(x - w * 1.1, 124 - h * 0.5, x, 124 - h); g.quadraticCurveTo(x + w * 1.1, 124 - h * 0.5, x + w, 124); g.closePath(); g.fill();
-  }
-  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
-  return t;
+/**
+ * Moving fire on a card: turbulence rising through a flame shape that sways and breaks into tongues,
+ * white-yellow at the root, orange, then red at the tips. Drawn added on (no depth), all in the shader.
+ */
+function flameMaterial() {
+  return new THREE.ShaderMaterial({
+    uniforms: { uTime: { value: 0 }, uSeed: { value: 0 } },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform float uTime, uSeed;
+      varying vec2 vUv;
+      float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float noise(vec2 p) {
+        vec2 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+      }
+      void main() {
+        float t = uTime + uSeed, y = vUv.y, x = vUv.x - 0.5;
+        // turbulence carried upward, faster higher up
+        float n = noise(vec2(x * 3.2 + uSeed, y * 2.4 - t * 2.1)) * 0.65 + noise(vec2(x * 7.0 - uSeed, y * 5.5 - t * 3.6)) * 0.35;
+        // the whole flame sways, its top most
+        x += (n - 0.5) * 0.32 * y + sin(t * 2.7 + uSeed) * 0.035 * y;
+        // a fat base narrowing to a point, broken into tongues by the turbulence
+        float width = mix(0.46, 0.06, pow(y, 0.55)) * (0.7 + 0.6 * n);
+        float shape = smoothstep(width, width * 0.15, abs(x)) * smoothstep(0.0, 0.08, y);
+        float heat = shape * (1.1 - y) - (1.0 - n) * 0.5 * y;
+        heat = clamp(heat * 1.25, 0.0, 1.0);
+        if (heat <= 0.003) discard;
+        vec3 col = mix(vec3(0.5, 0.06, 0.01), vec3(1.0, 0.38, 0.05), smoothstep(0.05, 0.5, heat));
+        col = mix(col, vec3(1.0, 0.8, 0.45), smoothstep(0.7, 1.0, heat));
+        // (the thin outer flame still shows against daylight: brightness rises quickly, colour slowly)
+        gl_FragColor = vec4(col * smoothstep(0.0, 0.55, heat) * 1.25, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
 }
 
 /** A lectern with an open furniture catalogue beside the market. */
