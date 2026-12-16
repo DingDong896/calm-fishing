@@ -1,9 +1,12 @@
 import * as THREE from 'three';
 import { DOCK } from './Dock.js';
 import { waveAt } from './Water.js';
+import { loadGLTF } from '../core/loadModel.js';
 
 /**
- * The supply ferry. It follows economy.supplies.delivery():
+ * The supply ferry: a small steel work boat with a wheelhouse aft and cargo on the foredeck
+ * (public/models/ferry_real.glb, built by tools/blender/ferrylab.py; baked PBR textures).
+ * It follows economy.supplies.delivery():
  *   enRoute  -> sails in from the open sea; its distance matches the time left
  *   arrived  -> tied up at the west side of the dock, with a crate on the dock
  *   collected -> steams back out to sea and disappears
@@ -16,7 +19,33 @@ const MAX_SHOW = 150;     // beyond this it's over the horizon (hidden)
 
 export const CRATE_SPOT = new THREE.Vector3(DOCK.x - 0.5, DOCK.deckY, DOCK.z1 - 5.5);
 
-export function createFerry() {
+let SRC = null, CRATE = null;
+
+/** Load the ferry model once, during the start-up preload. Without it the plain ferry below is used. */
+export async function loadRealFerry(url = `${import.meta.env?.BASE_URL ?? '/'}models/ferry_real.glb`) {
+  try {
+    const gltf = await loadGLTF(url);
+    SRC = gltf.scene.getObjectByName('ferry_real');
+    CRATE = gltf.scene.getObjectByName('delivery_crate');
+  } catch (e) {
+    console.warn('Ferry model not loaded', e);
+  }
+  return !!SRC;
+}
+
+/** The model's copies, placed like the plain ferry: waterline y = 0, bow toward +z, hull from z = -4 to 5. */
+function realFerry() {
+  const g = new THREE.Group();
+  const boat = SRC.clone(true);
+  boat.position.set(0, 0, 0);
+  g.add(boat);
+  const crate = new THREE.Group();
+  if (CRATE) { const c = CRATE.clone(true); c.position.set(0, 0, 0); crate.add(c); }
+  return { g, crate };
+}
+
+/** The old hand-built ferry, kept for when the model could not be loaded. */
+function plainFerry() {
   const g = new THREE.Group();
   const white = new THREE.MeshPhysicalMaterial({ color: '#f5f1e8', roughness: 0.4, clearcoat: 0.5 });
   const blue = new THREE.MeshStandardMaterial({ color: '#2f6d8c', roughness: 0.5 });
@@ -52,7 +81,6 @@ export function createFerry() {
   for (const [x, z, s] of [[-0.6, 1.6, 0.7], [0.5, 1.8, 0.6], [0, 2.8, 0.55]]) {
     const c = new THREE.Mesh(new THREE.BoxGeometry(s, s, s), wood); c.position.set(x, 0.95 + s / 2, z); c.rotation.y = x; g.add(c);
   }
-  g.visible = false;
 
   // the delivery crate left on the dock
   const crate = new THREE.Group();
@@ -60,6 +88,12 @@ export function createFerry() {
   const strap = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.08, 0.72), new THREE.MeshStandardMaterial({ color: '#6f4d2e' })); strap.position.y = 0.4; crate.add(strap);
   const tag = new THREE.Mesh(new THREE.PlaneGeometry(0.25, 0.16), new THREE.MeshStandardMaterial({ color: '#fff3d6', side: THREE.DoubleSide }));
   tag.position.set(0, 0.3, 0.36); crate.add(tag);
+  return { g, crate };
+}
+
+export function createFerry() {
+  const { g, crate } = SRC ? realFerry() : plainFerry();
+  g.visible = false;
   crate.position.copy(CRATE_SPOT);
   crate.visible = false;
 

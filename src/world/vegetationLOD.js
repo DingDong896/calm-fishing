@@ -23,7 +23,7 @@ import { loadGLTF, beginLoadTask } from '../core/loadModel.js';
 
 /** Where the levels meet, in metres for a plant of scale 1: near|middle and middle|far. */
 const RANGES = {
-  low:    { tree: [7, 30],   bush: [5, 20],  rock: [9] },
+  low:    { tree: [6, 20],   bush: [4, 14],  rock: [9] },
   medium: { tree: [9, 44],   bush: [7, 30],  rock: [16] },
   high:   { tree: [28, 85],  bush: [20, 60], rock: [34] },
   ultra:  { tree: [48, 140], bush: [34, 95], rock: [60] },

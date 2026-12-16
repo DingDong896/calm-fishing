@@ -24,6 +24,7 @@ import { Quality } from './render/Quality.js';
 import { loadAxeParts } from './player/Axe.js';
 import { loadRealAngler } from './player/RealAngler.js';
 import { loadRealSkiff } from './world/RealSkiff.js';
+import { loadRealFerry } from './world/Ferry.js';
 import { startUpdateCheck } from './core/UpdateCheck.js';
 import { Settings } from './core/Settings.js';
 import { applySettings } from './core/applySettings.js';
@@ -58,7 +59,7 @@ const stopProgress = onLoadProgress(({ fraction }) => showProgress(fraction * 10
 //    anything builds them
 // the shader step is registered up front so the bar never jumps back after the downloads finish
 const shaderTask = beginLoadTask('shaders');
-await Promise.all([loadFishParts(), loadCharacterParts(), loadBoatParts(), loadSceneryParts(), loadAxeParts(), loadTerrainTextures(), loadRealSkiff(),
+await Promise.all([loadFishParts(), loadCharacterParts(), loadBoatParts(), loadSceneryParts(), loadAxeParts(), loadTerrainTextures(), loadRealSkiff(), loadRealFerry(),
   Quality.get('character') !== 'simple' && loadRealAngler()]); // the Simple angler skips the rig download
 
 // 4) the game, on the renderer made above

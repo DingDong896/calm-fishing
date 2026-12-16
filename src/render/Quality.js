@@ -10,7 +10,7 @@
  *
  * Safe to import in Node: no DOM and no three.js at module level.
  */
-import { PRESETS } from '../core/Settings.js';
+import { PRESETS, EXTRA_OPTIONS } from '../core/Settings.js';
 
 export const TIERS = ['low', 'medium', 'high', 'ultra'];
 
@@ -21,16 +21,19 @@ export const TIERS = ['low', 'medium', 'high', 'ultra'];
  * the cozy one, so there is no Classic option.)
  */
 export const NEW_GRAPHICS_DEFAULTS = {
-  low:    { water: 'simple',   postfx: 'off',   ao: 'off',  foliage: 'low',    character: 'simple',      effects: 'low' },
+  low:    { water: 'simple',   postfx: 'off',   ao: 'off',  foliage: 'low',    character: 'realistic',   effects: 'low' },
   medium: { water: 'standard', postfx: 'low',   ao: 'off',  foliage: 'medium', character: 'realistic',   effects: 'medium' },
   high:   { water: 'high',     postfx: 'high',  ao: 'low',  foliage: 'high',   character: 'realistic2k', effects: 'high' },
   ultra:  { water: 'ultra',    postfx: 'ultra', ao: 'high', foliage: 'ultra',  character: 'realistic2k', effects: 'ultra' },
 };
 export const NEW_GRAPHICS_KEYS = Object.keys(NEW_GRAPHICS_DEFAULTS.low);
 
-/** Every allowed value of each new key (the union over the presets, in tier order). */
+/**
+ * Every allowed value of each new key: the choices no preset uses (Settings.js EXTRA_OPTIONS, e.g. the
+ * Simple angler, which sits below every preset), then the union over the presets, in tier order.
+ */
 export const GRAPHICS_OPTIONS = Object.fromEntries(NEW_GRAPHICS_KEYS.map((k) =>
-  [k, [...new Set(TIERS.map((t) => NEW_GRAPHICS_DEFAULTS[t][k]))]]));
+  [k, [...new Set([...(EXTRA_OPTIONS?.[k] || []), ...TIERS.map((t) => NEW_GRAPHICS_DEFAULTS[t][k])])]]));
 
 /**
  * Changing these between the given values cannot be done live:

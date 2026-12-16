@@ -8,6 +8,8 @@
  *
  * Without a composer (only when post-processing can't run), render(dt) = renderer.render(scene, camera).
  * While `hold` is set nothing is drawn, so the canvas keeps showing the last picture (see PostFX._settle).
+ * Size and pixel-ratio changes made meanwhile wait for the next drawn frame: resizing the canvas wipes it,
+ * which would show the page background instead of the held picture (e.g. switching to Low lowers the resolution).
  * Safe to import in Node (no DOM access at module top level).
  */
 import { Vector2 } from 'three';
@@ -23,7 +25,9 @@ export class RenderPipeline {
     this.scene = scene;
     this.camera = camera;
     this.composer = null;            // the post-processing chain (render/passes/PostStack.js) or null
-    this.hold = false;               // true while new shaders compile: keep the last picture
+    this._hold = false;              // true while new shaders compile: keep the last picture
+    this._pendingPr = null;          // a pixel ratio / size asked for while holding
+    this._pendingSize = null;
     this._targets = new Set();       // objects with setSize(w, h) in drawing-buffer pixels
     this._pr = renderer.getPixelRatio();
     this._updateStyle = true;
@@ -31,6 +35,10 @@ export class RenderPipeline {
     this._w = s.x || 1;
     this._h = s.y || 1;
   }
+
+  /** While true nothing is drawn and the canvas is not resized, so the last picture stays on screen. */
+  get hold() { return this._hold; }
+  set hold(v) { this._hold = !!v; }
 
   get pixelRatio() { return this._pr; }
   get width() { return this._w; }    // CSS pixels
@@ -42,6 +50,7 @@ export class RenderPipeline {
 
   /** Change the pixel ratio; no-op if unchanged. */
   setPixelRatio(pr) {
+    if (this._hold) { this._pendingPr = pr; return; }
     if (Math.abs(pr - this._pr) < 1e-6 && Math.abs(pr - this.renderer.getPixelRatio()) < 1e-6) return;
     this._pr = pr;
     this.renderer.setPixelRatio(pr);
@@ -53,6 +62,7 @@ export class RenderPipeline {
    * @param {boolean} [updateStyle=true] passed to renderer.setSize (false keeps the canvas CSS size)
    */
   setSize(w, h, updateStyle = true) {
+    if (this._hold) { this._pendingSize = [w, h, updateStyle]; return; }
     this._w = w; this._h = h; this._updateStyle = updateStyle;
     this.renderer.setSize(w, h, updateStyle);
     this._resizeTargets();
@@ -83,7 +93,10 @@ export class RenderPipeline {
 
   /** Draw one frame. dt (seconds) is passed on to the composer. */
   render(dt = 0) {
-    if (this.hold) return;
+    if (this._hold) return;
+    // changes that waited for the hold: applied right before drawing, so the canvas is never seen empty
+    if (this._pendingSize) { const [w, h, u] = this._pendingSize; this._pendingSize = null; this.setSize(w, h, u); }
+    if (this._pendingPr !== null) { const pr = this._pendingPr; this._pendingPr = null; this.setPixelRatio(pr); }
     if (this.composer) this.composer.render(dt);
     else this.renderer.render(this.scene, this.camera);
   }
@@ -115,6 +128,37 @@ export class RenderPipeline {
       }
     }
     await Promise.all(pending);
+    await this.uploadTextures(sliceMs);
+  }
+
+  /**
+   * Send the scene's textures to the graphics card ahead of time as well. three.js does it the first time
+   * a texture is drawn, which on integrated graphics stalls that frame by 10 to 60 ms per texture: the
+   * first look around after loading, or after a graphics change, would stutter.
+   */
+  async uploadTextures(sliceMs = 12) {
+    const r = this.renderer, found = new Set();
+    const visit = (v) => {
+      if (Array.isArray(v)) { for (const x of v) visit(x); return; }
+      if (v?.isTexture && !v.isRenderTargetTexture && v.version > 0 && v.image) found.add(v);
+    };
+    this.scene.traverse((o) => {
+      if (!o.material) return;
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+        for (const k in m) if (m[k]?.isTexture) visit(m[k]);
+        if (m.uniforms) for (const k in m.uniforms) visit(m.uniforms[k]?.value);
+      }
+    });
+    let start = performance.now();
+    for (const t of found) {
+      const p = r.properties.get(t);
+      if (p.__webglInit && p.__version === t.version) continue; // already there
+      try { r.initTexture(t); } catch { /* uploads on first use instead */ }
+      if (performance.now() - start > sliceMs) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        start = performance.now();
+      }
+    }
   }
 
   dispose() {

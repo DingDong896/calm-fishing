@@ -21,7 +21,7 @@ import { FilmPass } from './FilmPass.js';
  * even two samples cost more than everything else in the chain together.
  */
 const LEVELS = {
-  off:   { samples: 0, smaa: null, fxaa: true,  bloom: null,                    shafts: 0 },
+  off:   { samples: 0, smaa: null, fxaa: true,  bloom: null,                    shafts: 0, sharpen: 0.3 },
   low:   { samples: 0, smaa: null, fxaa: true,  bloom: { levels: 5, divide: 4 }, shafts: 0 },
   high:  { samples: 4, smaa: null,               bloom: { levels: 6, divide: 2 }, shafts: 12 },
   ultra: { samples: 4, smaa: SMAAPreset.HIGH,    bloom: { levels: 7, divide: 2 }, shafts: 18 },
@@ -93,7 +93,8 @@ export class PostStack {
       this.bloom = new BloomStage(level.bloom);
       composer.addPass(this.bloom);
     }
-    this.film = new FilmPass({ bloom: this.bloom || null, shafts: this.shafts || null });
+    // Low draws at 60 % resolution: a light, halo-free sharpen keeps leaves and edges crisp after upscaling
+    this.film = new FilmPass({ bloom: this.bloom || null, shafts: this.shafts || null, sharpen: level.sharpen || 0 });
     composer.addPass(this.film);
     if (level.fxaa) {
       // after the grade, like SMAA below: one cheap pass instead of multisampling

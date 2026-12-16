@@ -107,6 +107,16 @@ export function createVillage() {
   // that share a material (the crops keep changing)
   fitSurfaceUVs(group, { skip: plots.map((p) => p.plants) });
   mergeStatic(group, { skip: plots.map((p) => p.plants) });
+  // the crop materials are only used once something grows: hidden copies let the start-up shader
+  // compile prepare them, instead of a stall the first time a bed shows its plants
+  const warm = new THREE.Group(), tiny = new THREE.BoxGeometry(0.01, 0.01, 0.01);
+  warm.visible = false;
+  for (const k of ['leaf', 'leafDark', 'frond', 'stem', 'carrot', 'beet', 'potatoFlower']) {
+    const m = new THREE.Mesh(tiny, M[k]);
+    m.userData.noShadow = true;
+    warm.add(m);
+  }
+  group.add(warm);
 
   let lastT = 0;
   return {

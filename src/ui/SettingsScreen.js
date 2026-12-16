@@ -5,7 +5,7 @@ import { Quality, requiresReload } from '../render/Quality.js';
 
 const PRESET_NAMES = { low: 'Low', medium: 'Medium', high: 'High', ultra: 'Ultra' };
 const SHADOWS = [['off', 'Off'], ['static', 'Basic'], ['low', 'Soft'], ['high', 'Sharp'], ['ultra', 'Crisp']];
-const RESOLUTION = [['auto', 'Auto (keeps it smooth)'], [0.5, '50%'], [0.75, '75%'], [1, '100%'], ['native', 'Full screen detail']];
+const RESOLUTION = [['auto', 'Auto (keeps it smooth)'], [0.5, '50%'], [0.6, '60%'], [0.75, '75%'], [1, '100%'], ['native', 'Full screen detail']];
 const VIEW = [[300, 'Near'], [550, 'Medium'], [950, 'Far'], [1400, 'Very far']];
 // photoreal keys: a row appears only once a module listens to that key through Quality.on()
 const NEW_ROWS = [

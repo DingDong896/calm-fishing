@@ -19,7 +19,8 @@ const OLD_KEYS = ['shadows', 'resolution', 'plants', 'viewDistance'];
 ok(NEW_GRAPHICS_KEYS.join() === 'water,postfx,ao,foliage,character,effects', 'new graphics keys are the A.3 set (no "look": photoreal replaces cozy)');
 ok(TIERS.every((t) => NEW_GRAPHICS_KEYS.every((k) => GRAPHICS_OPTIONS[k].includes(NEW_GRAPHICS_DEFAULTS[t][k]))), 'every preset value is an allowed option');
 ok(NEW_GRAPHICS_DEFAULTS.low.ao === 'off' && NEW_GRAPHICS_DEFAULTS.medium.ao === 'off' && NEW_GRAPHICS_DEFAULTS.high.ao === 'low' && NEW_GRAPHICS_DEFAULTS.ultra.ao === 'high', 'ao: off/off/low/high');
-ok(NEW_GRAPHICS_DEFAULTS.ultra.character === 'realistic2k' && NEW_GRAPHICS_DEFAULTS.low.character === 'simple', 'character: simple .. realistic2k');
+ok(NEW_GRAPHICS_DEFAULTS.ultra.character === 'realistic2k' && NEW_GRAPHICS_DEFAULTS.low.character === 'realistic', 'character: realistic .. realistic2k (Low gets the realistic angler too)');
+ok(GRAPHICS_OPTIONS.character[0] === 'simple' && TIERS.every((t) => NEW_GRAPHICS_DEFAULTS[t].character !== 'simple'), 'Simple angler stays a menu choice although no preset uses it');
 ok(!requiresReload('postfx', 'off', 'low') && !requiresReload('postfx', 'high', 'off') && !requiresReload('postfx', 'low', 'ultra'), 'postfx never needs a reload (every preset draws through the same chain)');
 ok(requiresReload('character', 'simple', 'realistic') && !requiresReload('character', 'simple', 'simple') && !requiresReload('water', 'simple', 'ultra'), 'character needs a reload, water does not');
 
@@ -117,7 +118,13 @@ if (!patched) {
 
   // old Low and Ultra players
   s = fresh({ ...oldHigh, preset: 'low', shadows: 'off', resolution: 0.75, plants: 0.35, viewDistance: 300 });
-  ok(s.get('preset') === 'low' && NEW_GRAPHICS_KEYS.every((k) => s.get(k) === PRESETS.low[k]) && s.get('character') === 'simple', 'old Low save: new keys from Low (rig not downloaded)');
+  ok(s.get('preset') === 'low' && NEW_GRAPHICS_KEYS.every((k) => s.get(k) === PRESETS.low[k]) && s.get('character') === 'realistic', 'old Low save: new keys from Low (realistic angler)');
+  s = fresh({ ...oldHigh, preset: 'low', shadows: 'static', resolution: 0.75, plants: 0.35, viewDistance: 300, water: 'simple', postfx: 'off', ao: 'off', foliage: 'low', character: 'simple', effects: 'low' });
+  ok(s.get('preset') === 'low' && GRAPHICS_KEYS.every((k) => s.get(k) === PRESETS.low[k]), 'saved Low with the old Simple angler loads as today\'s Low');
+  s = fresh({ ...oldHigh, preset: 'custom', character: 'simple' });
+  ok(s.get('preset') === 'custom' && s.get('character') === 'simple', 'custom Simple angler is kept (still a valid choice)');
+  s.applyPreset('medium'); s.set('character', 'simple');
+  ok(s.get('preset') === 'custom' && new Settings().get('character') === 'simple', 'picking Simple by hand: custom, and it survives a reload');
   s = fresh({ ...oldHigh, preset: 'ultra', shadows: 'ultra', resolution: 'native', viewDistance: 1400 });
   ok(NEW_GRAPHICS_KEYS.every((k) => s.get(k) === PRESETS.ultra[k]), 'old Ultra save: new keys from Ultra');
 

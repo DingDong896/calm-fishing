@@ -11,8 +11,8 @@ const GAME_SAVE_KEY = 'island-fishing-save'; // read only, to spot returning pla
 
 // a preset sets every graphics option at once; touching any one of them makes it 'custom'
 export const PRESETS = {
-  low:    { shadows: 'static', resolution: 0.75,     plants: 0.35, viewDistance: 300,
-            water: 'simple',   postfx: 'off',   ao: 'off',  foliage: 'low',    character: 'simple',      effects: 'low' },
+  low:    { shadows: 'static', resolution: 0.6,      plants: 0.35, viewDistance: 300,
+            water: 'simple',   postfx: 'off',   ao: 'off',  foliage: 'low',    character: 'realistic',   effects: 'low' },
   medium: { shadows: 'low',   resolution: 'auto',   plants: 0.65, viewDistance: 550,
             water: 'standard', postfx: 'low',   ao: 'off',  foliage: 'medium', character: 'realistic',   effects: 'medium' },
   high:   { shadows: 'high',  resolution: 'auto',   plants: 1,    viewDistance: 950,
@@ -21,9 +21,11 @@ export const PRESETS = {
             water: 'ultra',    postfx: 'ultra', ao: 'high', foliage: 'ultra',  character: 'realistic2k', effects: 'ultra' },
 };
 export const GRAPHICS_KEYS = Object.keys(PRESETS.low);
-// keys added for the photoreal plan; their allowed values are exactly the preset values
+// keys added for the photoreal plan; their allowed values are the preset values plus the extra choices below
 export const NEW_GRAPHICS_KEYS = ['water', 'postfx', 'ao', 'foliage', 'character', 'effects'];
-const ALLOWED = Object.fromEntries(NEW_GRAPHICS_KEYS.map((k) => [k, new Set(Object.values(PRESETS).map((p) => p[k]))]));
+// choices only the Settings menu offers (no preset uses them): the old figure for the slowest machines
+export const EXTRA_OPTIONS = { character: ['simple'] };
+const ALLOWED = Object.fromEntries(NEW_GRAPHICS_KEYS.map((k) => [k, new Set([...Object.values(PRESETS).map((p) => p[k]), ...(EXTRA_OPTIONS[k] || [])])]));
 
 export const NEW_PLAYER_PRESET = 'medium';
 const LEGACY_DEFAULT_PRESET = 'high'; // what players got before presets were always saved

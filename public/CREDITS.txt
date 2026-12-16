@@ -25,6 +25,8 @@ All CC0, from Poly Haven (https://polyhaven.com/a/<name>), reworked in Blender:
   https://static.makehumancommunity.org/assets/assetpacks/ - built with MPFB (a Blender tool;
   none of its code ships). Clothes, rig and animations made in Blender for this game.
 - Aluminium skiff and outboard: made in Blender for this game
+- Supply ferry (steel work boat) and its delivery crate: made in Blender for this game
+  (tools/blender/ferrylab.py, procedural materials only, no third-party assets)
 
 Textures and materials
 ----------------------
