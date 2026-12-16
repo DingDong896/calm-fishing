@@ -1,0 +1,109 @@
+import * as THREE from 'three';
+import { heightAt } from '../world/terrain.js';
+
+const _dir = new THREE.Vector3(), _look = new THREE.Vector3();
+
+/** Drag-to-orbit third person camera; press V for first person. */
+export class CameraRig {
+  constructor(camera) {
+    this.camera = camera;
+    this.yaw = Math.PI;      // looking toward -z initially (water side set in ShoreMode)
+    this.pitch = 0.35;
+    this.distance = 6;
+    this.firstPerson = false;
+    this._target = new THREE.Vector3();
+    this._smooth = new THREE.Vector3();
+    this._shake = 0;
+    this.shoulder = 0.8; // over-the-shoulder offset so the angler never hides the float
+    this.bounds = null;  // { x0, x1, y0, y1, z0, z1 } world box to stay inside (e.g. indoors), or null
+    this._boom = 6;      // current (possibly shortened) camera distance
+    this._closeFP = false;
+  }
+
+  /** Longest boom (<= want) from the look point along dir that stays inside the bounds, with a margin. */
+  _fitBoom(from, dir, want) {
+    const b = this.bounds, m = 0.22;
+    let t = want;
+    const axis = (p, d, lo, hi) => {
+      if (d > 1e-6) t = Math.min(t, (hi - m - p) / d);
+      else if (d < -1e-6) t = Math.min(t, (lo + m - p) / d);
+    };
+    axis(from.x, dir.x, b.x0, b.x1); axis(from.y, dir.y, b.y0, b.y1); axis(from.z, dir.z, b.z0, b.z1);
+    return Math.max(0.35, t);
+  }
+
+  /** Brief camera shake (e.g. a fish strike); decays on its own. */
+  shake(amount) { this._shake = Math.max(this._shake, amount); }
+
+  _applyShake(dt) {
+    if (this._shake <= 0.001) return;
+    const s = this._shake;
+    this.camera.position.x += (Math.random() - 0.5) * s;
+    this.camera.position.y += (Math.random() - 0.5) * s;
+    this.camera.rotation.z += (Math.random() - 0.5) * s * 0.15;
+    this._shake *= Math.exp(-dt * 7);
+  }
+
+  toggleFirstPerson() { this.firstPerson = !this.firstPerson; this._wantLock = this.firstPerson; }
+
+  /** Indoors with no room behind the angler (backed against a wall): the view goes first person. */
+  get tooClose() { return this._closeFP; }
+
+  update(dt, input, focus, eyeHeight) {
+    // first person captures the mouse (pointer lock): straight after pressing V, or on a click;
+    // leaving first person (or Esc, handled by the browser) lets it go
+    if (this.firstPerson) {
+      if (!input.locked && (this._wantLock || input.clicked)) input.lock();
+      this._wantLock = false;
+    } else if (input.locked) input.unlock();
+    if (input.dragging || input.locked) {
+      this.yaw -= input.mouseDX * 0.005;
+      this.pitch = THREE.MathUtils.clamp(this.pitch + input.mouseDY * 0.005, -1.2, 1.3);
+    }
+    this.distance = THREE.MathUtils.clamp(this.distance + input.wheel * 0.005, 2.5, 14);
+
+    // third person: orbit around a look point beside the angler's right shoulder
+    const sh = this.bounds ? this.shoulder * 0.4 : this.shoulder; // tighter over the shoulder indoors
+    this._target.set(focus.x - Math.cos(this.yaw) * sh, focus.y + 1.3, focus.z + Math.sin(this.yaw) * sh);
+    if (this.bounds) { // keep the look point itself inside the room
+      const b = this.bounds, m = 0.3;
+      this._target.x = THREE.MathUtils.clamp(this._target.x, b.x0 + m, b.x1 - m);
+      this._target.z = THREE.MathUtils.clamp(this._target.z, b.z0 + m, b.z1 - m);
+      this._target.y = Math.min(this._target.y, b.y1 - 0.15);
+    }
+    this._smooth.lerp(this._target, 1 - Math.exp(-dt * 10));
+    const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+    const dir = _dir.set(-Math.sin(this.yaw) * cp, sp, -Math.cos(this.yaw) * cp);
+    // indoors the boom shortens so the camera never goes through a wall or the ceiling
+    const want = this.bounds ? this._fitBoom(this._smooth, dir, this.distance) : this.distance;
+    // no room for a proper over-the-shoulder view: look through the angler's eyes instead (with a
+    // little hysteresis so it doesn't flicker at the edge)
+    this._closeFP = !!this.bounds && !this.firstPerson && want < (this._closeFP ? 1.0 : 0.75);
+
+    if (this.firstPerson || this._closeFP) {
+      this.camera.position.set(focus.x, focus.y + eyeHeight, focus.z);
+      const look = _look.set(
+        Math.sin(this.yaw) * Math.cos(-this.pitch),
+        Math.sin(-this.pitch),
+        Math.cos(this.yaw) * Math.cos(-this.pitch));
+      this.camera.lookAt(look.add(this.camera.position));
+      this._boom = want;
+      this._applyShake(dt);
+      return;
+    }
+
+    // pulls in quickly and eases back out
+    this._boom = want < this._boom ? want : this._boom + (want - this._boom) * Math.min(1, dt * 5);
+    this.camera.position.copy(this._smooth).addScaledVector(dir, this._boom);
+    // keep the camera above the ground and the sea (it can't sink into a hillside)
+    const cp2 = this.camera.position;
+    const floor = Math.max(heightAt(cp2.x, cp2.z), 0) + 0.45;
+    if (cp2.y < floor) cp2.y = floor;
+    this.camera.lookAt(this._smooth);
+    this._applyShake(dt);
+  }
+
+  /** Flat forward vector on the ground plane (for WASD). */
+  forward(out = new THREE.Vector3()) { return out.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)); }
+  right(out = new THREE.Vector3()) { return out.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)); }
+}

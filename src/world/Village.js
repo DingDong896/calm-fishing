@@ -1,0 +1,390 @@
+import * as THREE from 'three';
+import { heightAt, VILLAGE } from './terrain.js';
+import { DOCK } from './Dock.js';
+
+/**
+ * The village on the terrace above the dock: a market stall, an open-air kitchen,
+ * six garden plots and a supply board at the foot of the dock.
+ *
+ * `stations` lists everything you can walk up to and press E at; ShoreMode reads
+ * it. Each has { id, x, z, r, label(economy), screen, opts }. Crops on the plots
+ * are redrawn from economy.farm.plotState() whenever they change.
+ */
+
+const V = VILLAGE;
+export const PLOTS = [];
+for (const z of [V.z - 5.5, V.z - 2.5]) for (const x of [V.x - 3, V.x, V.x + 3]) PLOTS.push({ x, z });
+const MARKET = { x: V.x + 4.2, z: V.z + 4.2, rot: 0 };
+const KITCHEN = { x: V.x - 4.6, z: V.z + 3.6 };
+const BOARD = { x: DOCK.x + 2.8, z: DOCK.z0 + 0.4 };
+export const TACKLE = { x: V.x + 6.2, z: V.z - 3.2 };
+
+const ground = (x, z) => heightAt(x, z);
+
+// ------------------------------------------------------------------ materials
+const M = {
+  wood: new THREE.MeshStandardMaterial({ color: '#a77b4f', roughness: 0.85 }),
+  woodDark: new THREE.MeshStandardMaterial({ color: '#6f4d2e', roughness: 0.9 }),
+  plank: new THREE.MeshStandardMaterial({ color: '#c49a68', roughness: 0.8 }),
+  stone: new THREE.MeshStandardMaterial({ color: '#9a958c', roughness: 1, flatShading: true }),
+  soil: new THREE.MeshStandardMaterial({ color: '#5a3f2a', roughness: 1 }),
+  soilDark: new THREE.MeshStandardMaterial({ color: '#46301f', roughness: 1 }),
+  metal: new THREE.MeshStandardMaterial({ color: '#3d3f44', roughness: 0.4, metalness: 0.7 }),
+  ice: new THREE.MeshStandardMaterial({ color: '#e8f6fb', roughness: 0.2, metalness: 0.05 }),
+  paper: new THREE.MeshStandardMaterial({ color: '#f6eedb', roughness: 0.9 }),
+  leaf: new THREE.MeshStandardMaterial({ color: '#5ea446', roughness: 0.8, side: THREE.DoubleSide }),
+  leafDark: new THREE.MeshStandardMaterial({ color: '#3f7d35', roughness: 0.8, side: THREE.DoubleSide }),
+  frond: new THREE.MeshStandardMaterial({ color: '#7cc257', roughness: 0.8 }),
+  stem: new THREE.MeshStandardMaterial({ color: '#b8324a', roughness: 0.7 }),
+  carrot: new THREE.MeshStandardMaterial({ color: '#f08a2c', roughness: 0.6 }),
+  beet: new THREE.MeshStandardMaterial({ color: '#7a1f4a', roughness: 0.5 }),
+  potatoFlower: new THREE.MeshStandardMaterial({ color: '#f1e7ff', roughness: 0.6 }),
+  readyGlow: new THREE.MeshBasicMaterial({ color: '#ffe27a', transparent: true, opacity: 0.5, depthWrite: false }),
+};
+
+function sign(text, w = 1.6, h = 0.5, bg = '#2f5d4a') {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = Math.round(512 * h / w);
+  const g = cv.getContext('2d');
+  g.fillStyle = bg; g.fillRect(0, 0, cv.width, cv.height);
+  g.strokeStyle = '#e9d9a6'; g.lineWidth = 10; g.strokeRect(8, 8, cv.width - 16, cv.height - 16);
+  g.fillStyle = '#fff7e6'; g.font = `700 ${Math.round(cv.height * 0.5)}px system-ui, sans-serif`;
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, cv.width / 2, cv.height / 2 + 4);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
+  return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.8, side: THREE.DoubleSide }));
+}
+
+const box = (w, h, d, mat) => new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+const cyl = (rt, rb, h, mat, seg = 10) => new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), mat);
+
+// ------------------------------------------------------------------ build
+export function createVillage() {
+  const group = new THREE.Group();
+  group.add(buildMarket(), buildKitchen(), buildBoard(), buildLectern(), buildTackleShop());
+
+  const plots = PLOTS.map((p) => {
+    const bed = buildBed();
+    bed.position.set(p.x, ground(p.x, p.z), p.z);
+    group.add(bed);
+    return { bed, plants: bed.userData.plants, glow: bed.userData.glow, key: '' };
+  });
+
+  const smoke = buildSmoke();
+  smoke.position.set(KITCHEN.x, ground(KITCHEN.x, KITCHEN.z) + 0.4, KITCHEN.z);
+  group.add(smoke);
+
+  const stations = [
+    { id: 'market', x: MARKET.x, z: MARKET.z + 1.4, r: 2.6, screen: 'market', label: () => '[E] Market · sell fish and food' },
+    { id: 'kitchen', x: KITCHEN.x, z: KITCHEN.z, r: 2.6, screen: 'kitchen', label: () => '[E] Cook' },
+    { id: 'tackle', x: TACKLE.x, z: TACKLE.z + 1.5, r: 2.6, screen: 'tackle', opts: { tab: 'rods' }, label: () => '[E] Tackle Shop · rods, upgrades, reels and bait' },
+    {
+      id: 'supplies', x: BOARD.x, z: BOARD.z, r: 2.2, screen: 'supplies',
+      label: (eco) => {
+        const d = eco?.supplies?.delivery?.();
+        if (d?.status === 'enRoute') return `[E] Supply board · ferry due in ${Math.ceil(d.etaMs / 1000)}s`;
+        if (d?.status === 'arrived') return '[E] Supply board · your delivery is at the end of the dock';
+        return '[E] Supply board · order seeds';
+      },
+    },
+    ...PLOTS.map((p, i) => ({
+      id: `plot${i}`, x: p.x, z: p.z, r: 1.7, screen: 'plant', opts: { plot: i },
+      label: (eco) => {
+        const s = eco?.farm?.plotState?.(i);
+        if (!s || !s.cropId) return '[E] Plant seeds';
+        if (s.ready) return `[E] Harvest the ${plural(s.cropId)}`;
+        return `[E] ${cap(plural(s.cropId))} growing · ${Math.round(s.progress * 100)}%`;
+      },
+    })),
+  ];
+
+  let lastT = 0;
+  return {
+    group,
+    stations,
+    /** Redraw crops from the farm state (cheap: only rebuilds a plot when its crop/stage changes). */
+    update(economy, t) {
+      const farm = economy?.farm;
+      plots.forEach((p, i) => {
+        const s = farm?.plotState?.(i) || { cropId: null, stage: 0, ready: false };
+        const key = `${s.cropId}:${s.stage}`;
+        if (key !== p.key) { p.key = key; growPlants(p.plants, s.cropId, s.stage, i); }
+        p.glow.visible = !!s.ready;
+        if (s.ready) {
+          p.glow.material.opacity = 0.3 + Math.sin(t * 3 + i) * 0.15;
+          p.plants.position.y = Math.sin(t * 2 + i) * 0.015;
+        }
+      });
+      smoke.userData.update(t - lastT);
+      lastT = t;
+    },
+  };
+}
+
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const PLURALS = { potato: 'potatoes', carrot: 'carrots', beet: 'beets' };
+const plural = (id) => PLURALS[id] || `${id}s`;
+
+function buildMarket() {
+  const g = new THREE.Group();
+  // counter with a plank top
+  const counter = box(2.8, 0.9, 0.9, M.wood); counter.position.set(0, 0.45, 0);
+  const top = box(3.0, 0.08, 1.05, M.plank); top.position.set(0, 0.94, 0);
+  // fish on ice in a tray
+  const tray = box(1.3, 0.08, 0.7, M.metal); tray.position.set(-0.55, 1.02, 0);
+  const ice = box(1.2, 0.05, 0.6, M.ice); ice.position.set(-0.55, 1.07, 0);
+  g.add(counter, top, tray, ice);
+  const fishMat = [new THREE.MeshStandardMaterial({ color: '#b9c7d0', metalness: 0.4, roughness: 0.3 }),
+    new THREE.MeshStandardMaterial({ color: '#e0a23c', metalness: 0.2, roughness: 0.4 })];
+  for (let k = 0; k < 4; k++) {
+    const f = new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 8), fishMat[k % 2]);
+    f.scale.set(0.45, 0.35, 1.6); f.position.set(-0.95 + k * 0.27, 1.13, (k % 2 ? 0.1 : -0.1)); f.rotation.y = 0.3;
+    g.add(f);
+  }
+  // a hanging scale and crates
+  const scalePost = cyl(0.03, 0.03, 0.8, M.metal); scalePost.position.set(0.9, 1.35, 0.1);
+  const pan = cyl(0.2, 0.18, 0.04, M.metal, 16); pan.position.set(0.9, 1.05, 0.1);
+  const crate1 = box(0.6, 0.45, 0.5, M.plank); crate1.position.set(1.8, 0.22, 0.3); crate1.rotation.y = 0.2;
+  const crate2 = box(0.5, 0.4, 0.5, M.wood); crate2.position.set(1.75, 0.65, 0.25); crate2.rotation.y = -0.15;
+  g.add(scalePost, pan, crate1, crate2);
+  // posts and a striped awning
+  for (const sx of [-1.45, 1.45]) for (const sz of [-0.5, 0.6]) {
+    const post = cyl(0.06, 0.07, sz < 0 ? 2.6 : 2.3, M.woodDark); post.position.set(sx, (sz < 0 ? 2.6 : 2.3) / 2, sz); g.add(post);
+  }
+  const stripes = 8;
+  for (let k = 0; k < stripes; k++) {
+    const st = box(3.2 / stripes, 0.04, 1.5, new THREE.MeshStandardMaterial({ color: k % 2 ? '#f6efdf' : '#3f8fa0', roughness: 0.8 }));
+    st.position.set(-1.6 + (k + 0.5) * (3.2 / stripes), 2.45, 0.05); st.rotation.x = 0.2;
+    g.add(st);
+  }
+  const s = sign('MARKET', 1.6, 0.42); s.position.set(0, 2.85, 0.15); s.rotation.x = -0.1;
+  g.add(s);
+  g.position.set(MARKET.x, ground(MARKET.x, MARKET.z), MARKET.z);
+  return g;
+}
+
+function buildKitchen() {
+  const g = new THREE.Group();
+  // stone fire ring with logs and embers
+  for (let k = 0; k < 10; k++) {
+    const a = (k / 10) * Math.PI * 2;
+    const st = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18, 0), M.stone);
+    st.position.set(Math.cos(a) * 0.55, 0.1, Math.sin(a) * 0.55); st.scale.y = 0.7; st.rotation.y = a;
+    g.add(st);
+  }
+  for (let k = 0; k < 3; k++) {
+    const log = cyl(0.06, 0.07, 0.7, M.woodDark, 7); log.rotation.set(Math.PI / 2, 0, (k / 3) * Math.PI); log.position.y = 0.1; g.add(log);
+  }
+  const embers = new THREE.Mesh(new THREE.CircleGeometry(0.35, 16).rotateX(-Math.PI / 2),
+    new THREE.MeshStandardMaterial({ color: '#ff8a3c', emissive: '#ff5a1c', emissiveIntensity: 1.2, roughness: 0.9 }));
+  embers.position.y = 0.06; g.add(embers);
+  const flame = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.45, 8),
+    new THREE.MeshBasicMaterial({ color: '#ffb347', transparent: true, opacity: 0.85 }));
+  flame.position.y = 0.3; g.add(flame);
+  // grill grate on legs, with a pot
+  const grate = box(0.9, 0.03, 0.6, M.metal); grate.position.y = 0.55; g.add(grate);
+  for (const sx of [-0.4, 0.4]) for (const sz of [-0.25, 0.25]) { const leg = cyl(0.015, 0.015, 0.55, M.metal, 6); leg.position.set(sx, 0.27, sz); g.add(leg); }
+  const pot = cyl(0.18, 0.15, 0.22, M.metal, 16); pot.position.set(0.2, 0.68, 0); g.add(pot);
+  // prep table and log seats
+  const table = box(1.2, 0.06, 0.6, M.plank); table.position.set(-1.4, 0.8, -0.2);
+  const tLeg = (x, z) => { const l = box(0.06, 0.8, 0.06, M.woodDark); l.position.set(x, 0.4, z); return l; };
+  g.add(table, tLeg(-1.9, -0.4), tLeg(-0.9, -0.4), tLeg(-1.9, 0), tLeg(-0.9, 0));
+  const board = box(0.4, 0.03, 0.28, M.wood); board.position.set(-1.3, 0.85, -0.2); g.add(board);
+  for (const [x, z] of [[1.3, 0.6], [0.2, 1.3], [-0.9, 1.0]]) { const seat = cyl(0.22, 0.24, 0.4, M.wood, 10); seat.position.set(x, 0.2, z); g.add(seat); }
+  const s = sign('KITCHEN', 1.0, 0.3); s.position.set(-1.4, 1.35, -0.45); g.add(s);
+  const sPost = cyl(0.03, 0.03, 0.55, M.woodDark); sPost.position.set(-1.4, 1.05, -0.47); g.add(sPost);
+  g.position.set(KITCHEN.x, ground(KITCHEN.x, KITCHEN.z), KITCHEN.z);
+  g.userData.flame = flame;
+  return g;
+}
+
+/** A lectern with an open furniture catalogue beside the market. */
+/** The tackle shop: a little blue stall with a rod rack, a bait fridge and a big hanging fish. */
+function buildTackleShop() {
+  const g = new THREE.Group();
+  const blue = new THREE.MeshStandardMaterial({ color: '#3f7fa8', roughness: 0.8 });
+  const white = new THREE.MeshStandardMaterial({ color: '#f4efe4', roughness: 0.8 });
+  // back wall and side walls (open front)
+  const back = box(3.2, 2.3, 0.12, blue); back.position.set(0, 1.15, -0.85);
+  const sideL = box(0.12, 2.3, 1.7, blue); sideL.position.set(-1.6, 1.15, 0);
+  const sideR = sideL.clone(); sideR.position.x = 1.6;
+  const floor = box(3.3, 0.1, 1.9, M.plank); floor.position.y = 0.05;
+  g.add(back, sideL, sideR, floor);
+  // counter across the front
+  const counter = box(2.6, 0.95, 0.5, M.wood); counter.position.set(0, 0.48, 0.55);
+  const top = box(2.8, 0.07, 0.62, M.plank); top.position.set(0, 0.98, 0.55);
+  g.add(counter, top);
+  // rod rack on the back wall: rods of every tier in their colours
+  const rodCols = ['#c9a36a', '#2f8fa8', '#2b2f4a', '#1f6f8b', '#5b3fa0', '#d08a3a', '#4f8f5a'];
+  rodCols.forEach((c, i) => {
+    const r = cyl(0.014, 0.024, 2.0, new THREE.MeshStandardMaterial({ color: c, roughness: 0.35 }), 6);
+    r.position.set(-1.25 + i * 0.32, 1.25, -0.74); r.rotation.z = 0.04 * (i % 2 ? 1 : -1);
+    const grip = cyl(0.03, 0.03, 0.3, M.woodDark, 6); grip.position.set(r.position.x, 0.4, -0.74);
+    g.add(r, grip);
+  });
+  const rail = box(2.6, 0.05, 0.08, M.woodDark); rail.position.set(0, 1.6, -0.72); g.add(rail);
+  // bait fridge and a tub of floats on the counter
+  const fridge = box(0.7, 0.9, 0.55, white); fridge.position.set(1.1, 0.45, -0.35);
+  const fridgeTop = box(0.72, 0.05, 0.57, blue); fridgeTop.position.set(1.1, 0.92, -0.35);
+  g.add(fridge, fridgeTop);
+  const tub = cyl(0.16, 0.13, 0.16, M.metal, 12); tub.position.set(-0.8, 1.09, 0.55); g.add(tub);
+  for (let k = 0; k < 6; k++) {
+    const f = new THREE.Mesh(new THREE.SphereGeometry(0.045, 8, 6), new THREE.MeshStandardMaterial({ color: k % 2 ? '#e8452f' : '#f6f2ea', roughness: 0.4 }));
+    f.position.set(-0.8 + Math.cos(k) * 0.08, 1.2, 0.55 + Math.sin(k) * 0.08); g.add(f);
+  }
+  // reel display
+  for (let k = 0; k < 3; k++) {
+    const reel = cyl(0.08, 0.08, 0.06, new THREE.MeshStandardMaterial({ color: ['#c9a04a', '#2f9e8f', '#e5483d'][k], metalness: 0.5, roughness: 0.3 }), 14);
+    reel.rotation.x = Math.PI / 2; reel.position.set(0.2 + k * 0.24, 1.1, 0.5); g.add(reel);
+  }
+  // striped awning and roof
+  const roof = box(3.5, 0.08, 2.1, blue); roof.position.set(0, 2.35, 0); roof.rotation.x = 0.08; g.add(roof);
+  for (let k = 0; k < 8; k++) {
+    const st = box(3.4 / 8, 0.04, 0.8, k % 2 ? white : blue); st.position.set(-1.7 + (k + 0.5) * (3.4 / 8), 2.15, 1.25); st.rotation.x = 0.35; g.add(st);
+  }
+  // the big wooden fish sign hanging out front
+  const fish = new THREE.Mesh(new THREE.SphereGeometry(0.3, 14, 10), new THREE.MeshStandardMaterial({ color: '#e6a43c', roughness: 0.5 }));
+  fish.scale.set(1.7, 0.75, 0.25); fish.position.set(1.95, 2.0, 1.0);
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.32, 4), fish.material); tail.rotation.z = Math.PI / 2; tail.scale.z = 0.25; tail.position.set(2.55, 2.0, 1.0);
+  const chain = cyl(0.01, 0.01, 0.3, M.metal, 4); chain.position.set(1.95, 2.35, 1.0);
+  g.add(fish, tail, chain);
+  const s = sign('TACKLE SHOP', 2.0, 0.42, '#2a5878'); s.position.set(0, 2.75, 0.3); s.rotation.x = -0.1;
+  g.add(s);
+  g.position.set(TACKLE.x, ground(TACKLE.x, TACKLE.z), TACKLE.z);
+  return g;
+}
+
+function buildLectern() {
+  const g = new THREE.Group();
+  const post = cyl(0.06, 0.08, 1.0, M.woodDark); post.position.y = 0.5;
+  const top = box(0.6, 0.04, 0.45, M.wood); top.position.y = 1.05; top.rotation.x = -0.35;
+  const page = (x, rz) => { const p = box(0.26, 0.012, 0.36, M.paper); p.position.set(x, 1.09, 0.0); p.rotation.set(-0.35, 0, rz); return p; };
+  const s = sign('FURNITURE', 0.9, 0.24, '#8a5f3a'); s.position.set(0, 1.45, -0.15);
+  const sPost = cyl(0.025, 0.025, 0.4, M.woodDark); sPost.position.set(0, 1.25, -0.17);
+  g.add(post, top, page(-0.13, 0.05), page(0.13, -0.05), s, sPost);
+  const x = MARKET.x + 2.4, z = MARKET.z + 0.2;
+  g.position.set(x, ground(x, z), z);
+  g.rotation.y = -0.3;
+  return g;
+}
+
+function buildBoard() {
+  const g = new THREE.Group();
+  for (const sx of [-0.6, 0.6]) { const p = cyl(0.06, 0.07, 2, M.woodDark); p.position.set(sx, 1, 0); g.add(p); }
+  const panel = box(1.4, 0.9, 0.06, M.plank); panel.position.set(0, 1.35, 0); g.add(panel);
+  const roof = box(1.6, 0.06, 0.4, M.woodDark); roof.position.set(0, 1.86, 0.05); roof.rotation.x = 0.25; g.add(roof);
+  const notes = [[-0.4, 1.45, 0.3], [0.05, 1.5, -0.1], [0.42, 1.3, 0.2], [-0.2, 1.15, -0.2], [0.3, 1.6, 0.15]];
+  for (const [x, y, r] of notes) { const n = box(0.28, 0.32, 0.01, M.paper); n.position.set(x, y, 0.04); n.rotation.z = r * 0.3; g.add(n); }
+  const s = sign('SUPPLIES', 1.2, 0.3, '#3f6f8f'); s.position.set(0, 2.05, 0.1); g.add(s);
+  g.position.set(BOARD.x, ground(BOARD.x, BOARD.z), BOARD.z);
+  g.rotation.y = -0.4;
+  return g;
+}
+
+function buildBed() {
+  const g = new THREE.Group();
+  const W = 2.3;
+  const soil = box(W - 0.15, 0.22, W - 0.15, M.soil); soil.position.y = 0.11; g.add(soil);
+  // furrows
+  for (let k = 0; k < 3; k++) { const f = box(W - 0.3, 0.04, 0.18, M.soilDark); f.position.set(0, 0.23, -0.65 + k * 0.65); g.add(f); }
+  // timber frame
+  for (const [x, z, w, d] of [[0, W / 2, W, 0.12], [0, -W / 2, W, 0.12], [W / 2, 0, 0.12, W], [-W / 2, 0, 0.12, W]]) {
+    const b = box(w, 0.3, d, M.wood); b.position.set(x, 0.15, z); g.add(b);
+  }
+  const glow = new THREE.Mesh(new THREE.RingGeometry(W * 0.62, W * 0.72, 32).rotateX(-Math.PI / 2), M.readyGlow.clone());
+  glow.position.y = 0.32; glow.visible = false; g.add(glow);
+  const plants = new THREE.Group(); plants.position.y = 0.24; g.add(plants);
+  g.userData = { plants, glow };
+  return g;
+}
+
+/** Six plants per bed, drawn by crop and growth stage (0 sprout .. 3 ready). */
+function growPlants(group, cropId, stage, seed) {
+  group.clear();
+  if (!cropId) return;
+  const grow = [0.3, 0.55, 0.8, 1][Math.max(0, Math.min(3, stage))];
+  let r = seed * 97 + 13;
+  const rand = () => ((r = (r * 16807) % 2147483647) / 2147483647);
+  for (let row = 0; row < 3; row++) {
+    for (let col = 0; col < 2; col++) {
+      const p = new THREE.Group();
+      p.position.set(-0.45 + col * 0.9 + (rand() - 0.5) * 0.1, 0, -0.65 + row * 0.65);
+      p.rotation.y = rand() * Math.PI * 2;
+      p.scale.setScalar(grow * (0.9 + rand() * 0.2));
+      if (stage === 0) sprout(p);
+      else if (cropId === 'potato') potato(p, stage, rand);
+      else if (cropId === 'carrot') carrot(p, stage, rand);
+      else if (cropId === 'beet') beet(p, stage, rand);
+      else sprout(p);
+      group.add(p);
+    }
+  }
+}
+
+function sprout(p) {
+  for (const s of [-1, 1]) {
+    const l = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), M.leaf);
+    l.scale.set(1, 0.3, 1.6); l.position.set(s * 0.05, 0.1, 0); l.rotation.z = s * 0.5; p.add(l);
+  }
+  const st = cyl(0.008, 0.01, 0.12, M.leafDark, 5); st.position.y = 0.05; p.add(st);
+}
+
+function potato(p, stage, rand) {
+  // a bushy mound of round leaves; white flowers when ready
+  const n = 9;
+  for (let k = 0; k < n; k++) {
+    const a = (k / n) * Math.PI * 2, rr = 0.12 + rand() * 0.1;
+    const l = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 6), k % 3 ? M.leaf : M.leafDark);
+    l.scale.set(1, 0.6, 1); l.position.set(Math.cos(a) * rr, 0.18 + rand() * 0.15, Math.sin(a) * rr); p.add(l);
+  }
+  const crown = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 6), M.leaf); crown.position.y = 0.32; p.add(crown);
+  if (stage >= 3) for (let k = 0; k < 4; k++) {
+    const f = new THREE.Mesh(new THREE.SphereGeometry(0.035, 6, 5), M.potatoFlower);
+    f.position.set((rand() - 0.5) * 0.3, 0.42 + rand() * 0.05, (rand() - 0.5) * 0.3); p.add(f);
+  }
+}
+
+function carrot(p, stage, rand) {
+  // feathery fronds; orange shoulders show above the soil when ready
+  const n = 7;
+  for (let k = 0; k < n; k++) {
+    const fr = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.5, 5), M.frond);
+    fr.position.y = 0.25; fr.rotation.set((rand() - 0.5) * 0.7, 0, (rand() - 0.5) * 0.7);
+    fr.position.x = Math.sin(fr.rotation.z) * -0.15; fr.position.z = Math.sin(fr.rotation.x) * 0.15;
+    p.add(fr);
+  }
+  if (stage >= 3) { const top = cyl(0.06, 0.045, 0.08, M.carrot, 10); top.position.y = 0.02; p.add(top); }
+}
+
+function beet(p, stage, rand) {
+  // broad dark leaves on red stems; a purple bulb shows when ready
+  const n = 5;
+  for (let k = 0; k < n; k++) {
+    const a = (k / n) * Math.PI * 2 + rand() * 0.3;
+    const stem = cyl(0.012, 0.015, 0.3, M.stem, 5);
+    stem.position.set(Math.cos(a) * 0.06, 0.15, Math.sin(a) * 0.06); stem.rotation.set(Math.sin(a) * 0.4, 0, -Math.cos(a) * 0.4); p.add(stem);
+    const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 6), M.leafDark);
+    leaf.scale.set(0.6, 0.15, 1.3); leaf.position.set(Math.cos(a) * 0.16, 0.32, Math.sin(a) * 0.16); leaf.rotation.y = -a + Math.PI / 2; p.add(leaf);
+  }
+  if (stage >= 3) { const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.08, 10, 8), M.beet); bulb.position.y = 0.02; bulb.scale.y = 0.8; p.add(bulb); }
+}
+
+/** Soft smoke puffs drifting up from the kitchen fire. */
+function buildSmoke() {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshBasicMaterial({ color: '#e9e4dc', transparent: true, opacity: 0.35, depthWrite: false });
+  const puffs = Array.from({ length: 10 }, (_, i) => {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(0.18, 8, 6), mat.clone());
+    m.userData.t = i / 10;
+    g.add(m);
+    return m;
+  });
+  g.userData.update = (dt) => {
+    for (const m of puffs) {
+      m.userData.t = (m.userData.t + dt * 0.18) % 1;
+      const k = m.userData.t;
+      m.position.set(Math.sin(k * 6 + m.id) * 0.25 * k, 0.4 + k * 3.2, Math.cos(k * 5 + m.id) * 0.2 * k);
+      m.scale.setScalar(0.5 + k * 2.2);
+      m.material.opacity = 0.32 * Math.sin(k * Math.PI);
+    }
+  };
+  return g;
+}

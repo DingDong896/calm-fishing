@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Calm Fishing</title>
+  <meta name="description" content="A cozy island fishing game. Play free in your browser, no download!" />
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #8fd0dc; font-family: system-ui, sans-serif; }
+    canvas { display: block; }
+    /* loading screen: shown until the island is built, then fades away (src/main.js) */
+    #loading {
+      position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      background: linear-gradient(180deg, #bfe8ef 0%, #8fd0dc 55%, #f3e2b8 100%); color: #24515a;
+      transition: opacity .8s ease;
+    }
+    #loading.done { opacity: 0; pointer-events: none; }
+    #loading h1 { margin: 0 0 6px; font-size: 40px; font-weight: 700; letter-spacing: .02em; color: #2f5d4a; }
+    #loading p { margin: 0; font-size: 15px; opacity: .8; }
+    #loading .bob {
+      width: 26px; height: 26px; border-radius: 50%; margin-bottom: 22px;
+      background: linear-gradient(180deg, #e5483d 0 50%, #ffffff 50% 100%); box-shadow: 0 6px 0 -2px rgba(36, 81, 90, .25);
+      animation: bob 1.6s ease-in-out infinite;
+    }
+    @keyframes bob { 0%, 100% { transform: translateY(0) rotate(-6deg); } 50% { transform: translateY(8px) rotate(6deg); } }
+  </style>
+</head>
+<body>
+  <div id="loading"><div class="bob"></div><h1>Calm Fishing</h1><p>Getting the island ready…</p></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

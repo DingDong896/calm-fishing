@@ -1,0 +1,49 @@
+// node fishcheck.mjs "file:///C:/Users/brand/Desktop/Fishing Three.js"
+const root = process.argv[2];
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+const { FISH, RARITY } = await import(root + '/src/data/fish.js');
+const { createFishModel, setFishOpacity, animateFish } = await import(root + '/src/fishing/fishModel.js');
+const { SaveGame } = await import(root + '/src/save/SaveGame.js');
+const { Catalog } = await import(root + '/src/catalog/Catalog.js');
+const { Progression } = await import(root + '/src/progression/Progression.js');
+let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++; };
+const ZONES = ['shallows', 'sea', 'cove', 'reef'];
+ok(new Set(FISH.map((f) => f.id)).size === FISH.length, `unique ids (${FISH.length} species)`);
+const orig = ['minnow', 'perch', 'bass', 'moonfin', 'cove_trout', 'sunset_snapper', 'dusk_eel', 'clownfish', 'azure_tang', 'parrotfish', 'lionfish'];
+ok(orig.every((id) => FISH.some((f) => f.id === id)), 'original 11 ids kept');
+const bad = FISH.filter((f) => !(f.zones.length && f.zones.every((z) => ZONES.includes(z)) && RARITY[f.rarity] && f.size[0] > 0 && f.size[1] > f.size[0]
+  && f.minRodLevel >= 1 && f.minRodLevel <= 8 && f.look && f.habitat && f.blurb && f.weight > 0));
+ok(bad.length === 0, 'valid zones/rarity/sizes/rod level/look/habitat/blurb ' + bad.map((f) => f.id));
+ok(FISH.filter((f) => f.zones.includes('reef')).every((f) => f.minRodLevel >= 3), 'reef fish need rod level 3+');
+let built = 0;
+for (const f of FISH) {
+  try { const m = createFishModel(f); const t = createFishModel(f, { transparent: true }); animateFish(m, 1, 1); setFishOpacity(t, 0.5);
+    if (m.userData.tail && m.userData.body && m.userData.mats.length >= 4) built++; else console.log('bad userData', f.id);
+  } catch (e) { console.log('THROW', f.id, e.message); }
+}
+ok(built === FISH.length, `every model builds (${built}/${FISH.length})`);
+console.log('by rarity:', Object.keys(RARITY).map((r) => r + ' ' + FISH.filter((f) => f.rarity === r).length).join(', '));
+
+// balance: % mix per zone at rod levels 1,3,5,8 (all zones open)
+const depthFor = { shallows: [0.3, 2.4], sea: [2.6, 3.8], cove: [0.5, 3.5], reef: [0.5, 3.5] };
+const rodFor = (lv) => (lv <= 3 ? 'willow' : lv <= 5 ? 'reef' : 'midnight');
+let rng = 7; const rand = () => (rng = (rng * 16807) % 2147483647) / 2147483647;
+const { setFishingFromBoat } = await import(root + '/src/data/fish.js');
+for (const boat of [false, true]) {
+  setFishingFromBoat(boat);
+  for (const zone of boat ? ['sea'] : ZONES) for (const lv of [1, 3, 5, 8]) {
+    store.clear(); const s = SaveGame.load(); s.data.progression.unlockedZones.push('cove', 'reef');
+    const id = rodFor(lv); if (!s.data.progression.unlockedRods.includes(id)) s.data.progression.unlockedRods.push(id);
+    s.data.progression.rods[id] = { level: lv, xp: 0, catches: 0 }; s.data.loadout.rod = id;
+    const p = new Progression(s, new Catalog(s));
+    const N = 20000, cnt = {}; let leg = 0;
+    for (let i = 0; i < N; i++) { const [a, b] = depthFor[zone]; const f = p.rollFish({ zone, depth: a + (b - a) * rand() }, rand); cnt[f.id] = (cnt[f.id] || 0) + 1; if (f.rarity === 'legendary') leg++; }
+    const list = Object.entries(cnt).sort((x, y) => y[1] - x[1]);
+    const top = list[0][1] / N * 100;
+    console.log(`${zone}${boat ? ' (boat)' : ''} lv${lv}: ${list.length} species, top ${top.toFixed(1)}%, legendary ${(leg / N * 100).toFixed(2)}% | ` + list.map(([k, v]) => `${k} ${(v / N * 100).toFixed(1)}`).join(', '));
+    if (top > 45) { console.log('  ^ FAIL top > 45%'); fails++; }
+  }
+}
+setFishingFromBoat(false);
+console.log(fails ? `${fails} FAILED` : 'ALL PASSED');

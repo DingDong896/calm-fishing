@@ -1,0 +1,155 @@
+import * as THREE from 'three';
+import { groundAt, isWalkable } from '../world/walk.js';
+import { Rod } from '../fishing/Rod.js';
+import { resolveLoadout } from '../data/gear.js';
+import { Character } from './Character.js';
+
+const _force = new THREE.Vector3(), _dir = new THREE.Vector3(), _tipW = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+const _hr = new THREE.Vector3(), _hl = new THREE.Vector3();
+
+const WALK = 4, RUN = 8;
+
+/** The on-foot character: a simple body, walks on the terrain, wades in shallows. */
+export class Player {
+  constructor(gear = resolveLoadout()) {
+    this.object = new THREE.Group();
+    this.character = new Character();
+    this.object.add(this.character.root);
+    // Physics rod held at the hand (see Rod.js). rodTip is where the line starts.
+    this.rod = new Rod(gear);
+    this.rodPivot = this.rod.group;
+    this.rodPivot.position.set(0.3, 1.05, 0.2);
+    this.rodTip = this.rod.tip;
+    this._pitch = -0.6; this._swing = 0;
+    this._pitchVel = 0; this._swingVel = 0;
+    this.rodPivot.rotation.set(this._pitch, 0, 0);
+
+    this.object.add(this.rodPivot);
+    this.speed = 0;
+    this.rodOut = true;          // Q puts the rod away (slung across the back)
+    this.fishingActive = false;  // set each frame: casting / waiting / fighting -> both hands on the rod
+    this._stow = 0;              // 0 rod in hand .. 1 slung on the back (animated)
+    this._active = 0;            // 0 relaxed carry .. 1 rod held out in front (animated)
+
+    this.object.position.set(0, 0, 14); // start somewhere on the south side, resolved in ShoreMode
+    this.heading = 0;
+    this.eyeHeight = 1.58;
+  }
+
+  /**
+   * pitch: <0 raises the rod. swing: turns it sideways (+ = angler's left).
+   * load: how hard the line pulls (0 slack .. ~1.3 straining).
+   * target: world point the line runs to (bobber/fish), or null when no line is out.
+   */
+  setRodOut(v) { this.rodOut = v; }
+
+  setRodPose(pitch, load, dt, swing = 0, target = null) {
+    if (dt <= 0) return;
+    // blend between: relaxed carry (one hand), held out in front (fishing), and slung on the back
+    this._stow += ((this.rodOut ? 0 : 1) - this._stow) * Math.min(1, dt * 6);
+    this._active += ((this.fishingActive ? 1 : 0) - this._active) * Math.min(1, dt * 5);
+    const st = this._stow * this._stow * (3 - 2 * this._stow), ac = this._active;
+    const px = 0.28 + (0.13 - 0.28) * ac, pz = 0.24 + (0.36 - 0.24) * ac;
+    this.rodPivot.position.set(px + (0.16 - px) * st, 1.0 + (0.98 - 1.0) * st, pz + (-0.21 - pz) * st);
+    pitch = pitch + (-1.92 - pitch) * st;   // past vertical: leaning back over the shoulder
+    swing = swing + (0.62 - swing) * st;    // diagonal across the back
+    if (st > 0.02) { load *= 1 - st; target = st > 0.5 ? null : target; }
+    // hands move the butt smoothly; track their angular acceleration for inertia
+    const k = 1 - Math.exp(-dt * 14);
+    const prevPV = this._pitchVel, prevSV = this._swingVel;
+    const dp = (pitch - this._pitch) * k, dsw = (swing - this._swing) * (1 - Math.exp(-dt * 6));
+    this._pitch += dp; this._swing += dsw;
+    this._pitchVel = dp / dt; this._swingVel = dsw / dt;
+    const pitchAcc = (this._pitchVel - prevPV) / dt, swingAcc = (this._swingVel - prevSV) / dt;
+    this.rodPivot.rotation.set(this._pitch, this._swing, 0);
+    this.rodPivot.updateMatrixWorld(true);
+
+    // world force on the tip: line pull toward the target + the blank's own weight
+    _force.set(0, -0.05, 0);
+    if (target && load > 0) {
+      this.rodTip.getWorldPosition(_tipW);
+      _dir.copy(target).sub(_tipW);
+      if (_dir.lengthSq() > 1e-6) _force.addScaledVector(_dir.normalize(), load);
+    }
+    // into rod-local space
+    this.rodPivot.getWorldQuaternion(_q).invert();
+    _force.applyQuaternion(_q);
+    // inertia: the tip lags behind fast hand movement, which makes the cast whip
+    const clamp = (v) => Math.max(-1.2, Math.min(1.2, v));
+    _force.y += clamp(pitchAcc * 0.0045);
+    _force.x -= clamp(swingAcc * 0.0045);
+    this.rod.update(dt, _force);
+    this._holdRod();
+  }
+
+  /**
+   * Hands: with the rod slung, both arms are free. Carrying it, the right hand holds the reel seat
+   * and the left arm hangs. Fishing, the left hand holds the rear grip, or turns the handle when reeling.
+   */
+  _holdRod() {
+    const rp = this.rodPivot;
+    if (this._stow > 0.5) { this.character.reach({ right: null, left: null }); return; }
+    _hr.set(0, -0.03, 0.03);                 // reel seat (rod space)
+    rp.localToWorld(_hr); this.object.worldToLocal(_hr);
+    if (this.rod.reelSpin > 0.05 && this.rod.handle) {
+      const knob = this.rod.handle.children[this.rod.handle.children.length - 1];
+      knob.getWorldPosition(_hl); this.object.worldToLocal(_hl);
+    } else if (this._active > 0.5) {
+      _hl.set(0, 0, -0.3);                   // rear grip
+      rp.localToWorld(_hl); this.object.worldToLocal(_hl);
+    } else {
+      this.character.reach({ right: _hr, left: null });
+      return;
+    }
+    this.character.reach({ right: _hr, left: _hl });
+  }
+
+  /** Sitting (in the boat): legs fold forward; the model is lowered by the caller. */
+  setSeated(v) { this.character.seated = v; }
+
+  /** In first person hide the body but keep the rod in view. */
+  setFirstPerson(fp) { this.character.setBodyVisible(!fp); }
+
+  /** moveDir: world-space unit-ish vector (x,z). */
+  update(dt, moveDir, running) {
+    const speed = running ? RUN : WALK;
+    const p = this.object.position;
+    const px = p.x, pz = p.z;
+    if (moveDir.lengthSq() > 0) {
+      const nx = p.x + moveDir.x * speed * dt;
+      const nz = p.z + moveDir.z * speed * dt;
+      // slide along the shoreline instead of stopping dead
+      if (isWalkable(nx, nz)) { p.x = nx; p.z = nz; }
+      else if (isWalkable(nx, p.z)) p.x = nx;
+      else if (isWalkable(p.x, nz)) p.z = nz;
+
+      const target = Math.atan2(moveDir.x, moveDir.z);
+      let diff = target - this.heading;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+      this.heading += diff * Math.min(1, dt * 12);
+      this.object.rotation.y = this.heading;
+    }
+    // jumping: a simple hop under gravity, on top of whatever ground is below
+    if (this._jumpY > 0 || this._vy > 0) {
+      this._vy -= 13 * dt;
+      this._jumpY = Math.max(0, this._jumpY + this._vy * dt);
+      if (this._jumpY === 0) { this._vy = 0; this.onLand?.(); }
+    }
+    p.y = groundAt(p.x, p.z) + (this._jumpY || 0); // terrain (wading in the shallows) or the dock deck
+    this.speed = dt > 0 ? Math.hypot(p.x - px, p.z - pz) / dt : 0;
+    this.character.animate(dt, this.speed);
+  }
+
+  /** Hop! Only from the ground. Returns true if it jumped. */
+  jump() {
+    if (this._jumpY > 0 || this._vy > 0) return false;
+    this._vy = 4.6; this._jumpY = 0.0001;
+    return true;
+  }
+
+  get airborne() { return (this._jumpY || 0) > 0; }
+
+  /** Animate without walking (e.g. seated in the boat). */
+  idle(dt) { this.speed = 0; this.character.animate(dt, 0); }
+}

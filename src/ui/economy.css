@@ -1,0 +1,80 @@
+/* Economy screens (bag, market, kitchen, supply board, garden plot): the catalog's journal look. */
+.eco-overlay .cat-book.eco-narrow { width: min(760px, 94vw); }
+.eco-body { flex: 1; overflow-y: auto; padding: 14px 22px 20px; display: flex; flex-direction: column; gap: 14px; }
+.eco-body h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .1em; color: #9a8462; }
+.eco-h-note { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 6px; color: #7a6548; }
+
+.eco-wallet { font-size: 16px; font-weight: 700; color: #5a4a35; }
+.eco-coin { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: #6b5220; }
+.eco-coin i { width: 14px; height: 14px; border-radius: 50%; display: inline-block;
+  background: radial-gradient(circle at 35% 35%, #fff3b0, #f2c84b 45%, #b8862a); box-shadow: inset 0 0 0 1.5px #a0721f; }
+
+.eco-list { display: flex; flex-direction: column; gap: 6px; }
+.eco-row {
+  display: flex; align-items: center; gap: 12px;
+  background: #fffaf0; border-radius: 12px; padding: 8px 12px; box-shadow: 0 2px 0 #e6d2a8;
+}
+.eco-swatch { width: 26px; height: 26px; border-radius: 50%; flex-shrink: 0; box-shadow: inset 0 -4px 0 rgba(0,0,0,.15); }
+.eco-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.eco-main b { font-size: 15px; color: #2f3a2a; }
+.eco-qty { font-weight: 400; color: #7a6548; }
+.eco-meta { font-size: 12px; color: #8a7556; }
+.eco-meta .rar { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+.eco-price { min-width: 56px; text-align: right; display: flex; flex-direction: column; align-items: flex-end; }
+.eco-price small { font-size: 11px; color: #9a8462; }
+.eco-empty { font-size: 13px; color: #8a7556; font-style: italic; padding: 6px 2px; }
+.eco-msg { background: #eaf4e6; color: #2f5d4a; border-radius: 12px; padding: 10px 14px; font-size: 14px; }
+
+.tk-btn.small { padding: 6px 14px; font-size: 13px; }
+.tk-btn.alt { background: #8a6d3b; }
+.tk-btn.alt:hover { background: #a0824d; }
+.tk-btn:disabled { background: #d9c9a6; color: #8a7556; cursor: default; }
+
+.eco-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  font-size: 13px; color: #7a6548; margin-bottom: 8px; flex-wrap: wrap; }
+.eco-bar.cart { position: sticky; bottom: -20px; background: #f3e5c8; padding: 10px 0 4px; margin: 0;
+  border-top: 2px dashed #e0c99a; }
+.eco-why { font-size: 12px; color: #a0703a; margin-right: 10px; }
+
+.eco-stepper { display: flex; align-items: center; gap: 6px; }
+.eco-stepper button { width: 28px; height: 28px; border-radius: 50%; border: none; background: #2f5d4a; color: #fff;
+  font-size: 16px; cursor: pointer; line-height: 1; }
+.eco-stepper button:disabled { background: #e0d0ad; cursor: default; }
+.eco-stepper span { min-width: 20px; text-align: center; font-weight: 600; }
+
+.eco-status { background: #fffaf0; border-radius: 12px; padding: 10px 14px; font-size: 14px; color: #5a4a35; box-shadow: 0 2px 0 #e6d2a8; }
+.eco-status.ferry { background: #e7f1f6; }
+.eco-status.arrived { background: #eaf4e6; color: #2f5d4a; }
+.eco-prog { height: 6px; border-radius: 3px; background: #e8d7b3; overflow: hidden; margin: 6px 0 4px; }
+.eco-prog div { height: 100%; width: 0; border-radius: 3px; background: linear-gradient(90deg, #6fbf8f, #4fb3cf); transition: width 1s linear; }
+
+.eco-recipes { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.eco-recipe { background: #fffaf0; border-radius: 14px; padding: 12px 14px; box-shadow: 0 2px 0 #e6d2a8;
+  border: 2px solid transparent; display: flex; flex-direction: column; gap: 8px; }
+.eco-recipe.ok { border-color: #6fbf8f; }
+.eco-recipe-head { display: flex; gap: 10px; align-items: flex-start; }
+.eco-recipe-head > div:nth-child(2) { flex: 1; }
+.eco-recipe-head b { font-size: 16px; color: #2f3a2a; }
+.eco-dish { width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0; box-shadow: inset 0 0 0 4px #fff, 0 0 0 2px #e6d2a8; }
+.eco-ings { list-style: none; margin: 0; padding: 0; font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
+.eco-ings li { display: flex; gap: 6px; align-items: baseline; }
+.eco-ings li span { width: 12px; font-weight: 700; }
+.eco-ings li em { margin-left: auto; font-style: normal; font-size: 12px; }
+.eco-ings li.have { color: #2f5d4a; }
+.eco-ings li.miss { color: #a0703a; }
+.eco-uses { font-size: 12px; color: #8a7556; font-style: italic; }
+.eco-recipe .tk-btn { align-self: flex-start; }
+
+.eco-plot { display: flex; align-items: center; gap: 14px; background: #fffaf0; border-radius: 14px;
+  padding: 16px 18px; box-shadow: 0 2px 0 #e6d2a8; }
+.eco-plot.ready { border: 2px solid #6fbf8f; }
+.eco-plot > div:nth-child(2) { flex: 1; }
+.eco-plot b { font-size: 17px; color: #2f3a2a; }
+.eco-plot .eco-swatch { width: 40px; height: 40px; }
+
+@media (max-width: 720px) {
+  .eco-row { flex-wrap: wrap; }
+}
+.eco-cookrow { display: flex; gap: 6px; flex-wrap: wrap; }
+.eco-cookrow .tk-btn small { opacity: .8; font-size: 11px; }
+.eco-wood { font-size: 13px; color: #7a6548; margin-bottom: 8px; }
