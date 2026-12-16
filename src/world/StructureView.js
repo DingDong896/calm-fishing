@@ -7,12 +7,16 @@ import { Home } from '../home/Home.js';
 import { heightAt } from './terrain.js';
 import { setBuiltHooks } from './walk.js';
 import { PostFX } from '../core/PostFX.js';
+import { surface, boxMapped, fitSurfaceUVs } from './surfaces.js';
 
 /**
  * Draws everything built with home/Structure.js and keeps it in sync.
- * Floors, walls, fences and roofs become a handful of InstancedMeshes (one per shape),
- * coloured per instance, rebuilt whenever the structure changes. Even a mansion is only
- * a few draw calls. Decor and furniture are ordinary little models.
+ * Floors, walls, fences and roofs become a handful of InstancedMeshes (one per shape and surface:
+ * painted boards, plaster, stone, timber, floorboards, roof tiles), coloured per instance, rebuilt
+ * whenever the structure changes. Even a mansion is only a few draw calls. The textures are placed
+ * in the shader from each instance's size (surfaces.js boxMapped), so a 1 m floor tile and a 2.6 m
+ * wall show the same grain size and boards line up from piece to piece.
+ * Decor and furniture are ordinary little models.
  * Also tells walk.js where the floors and walls are, gives the camera a box for the room
  * you're standing in, and lists speakers for the music.
  */
@@ -44,6 +48,7 @@ function prism(pts, bright) {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(pos.length / 3 * 2), 2)); // worked out in the shader
   g.computeVertexNormals();
   // make sure faces point outwards: flip if the first end triangle faces +x
   return g;
@@ -67,17 +72,28 @@ export class StructureView {
     game.scene.add(this.group);
     this.models = new Map();           // piece id -> { model, key }
 
-    const solid = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.82 });
-    const roofMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.75, vertexColors: true, side: THREE.DoubleSide });
+    // one material per surface, never shared with the village (the shader places their textures)
+    // the photos are darker on average than white: lift them so each style keeps its own colour
+    const LIFT = { siding: 1.3, plaster: 1.3, stone: 2.1, wood: 1.9, floor: 1.7, tiles: 1.5 };
+    const mat = (kind, mode, opts = {}) => boxMapped(surface(kind, new THREE.Color(1, 1, 1).multiplyScalar(LIFT[kind]), { name: `built ${kind} ${mode}`, mode, ...opts }), mode);
+    const plain = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.85 });
     const glass = new THREE.MeshPhysicalMaterial({ color: '#cfeef5', roughness: 0.05, transparent: true, opacity: 0.35, depthWrite: false, clearcoat: 1 });
+    const tiles = mat('tiles', 'level'), tilesV = mat('tiles', 'level', { vertexColors: true, side: THREE.DoubleSide });
     const unit = new THREE.BoxGeometry(1, 1, 1);
+    const solid = (m) => ({ geo: unit, mat: m, group: this.group, shadow: true });
     this.kinds = {
-      box: { geo: unit, mat: solid, group: this.group, shadow: true },
+      siding: solid(mat('siding', 'level')),   // painted boards
+      plaster: solid(mat('plaster', 'level')),
+      stone: solid(mat('stone', 'level')),     // stone walls, flagstones, foundations
+      logs: solid(mat('wood', 'level')),       // log cabin: the grain runs along the logs
+      trim: solid(mat('wood', 'grain')),       // posts, frames, sills, fences
+      floor: solid(mat('floor', 'level')),     // floorboards, continuous from tile to tile
+      box: solid(plain),                       // hedges
       glass: { geo: unit, mat: glass, group: this.group, shadow: false },
-      roofbox: { geo: unit, mat: solid, group: this.roofs, shadow: true },
-      wedge: { geo: WEDGE(), mat: roofMat, group: this.roofs, shadow: true },
-      peak: { geo: PEAK(), mat: roofMat, group: this.roofs, shadow: true },
-      pyramid: { geo: PYRAMID(), mat: solid, group: this.roofs, shadow: true },
+      roofbox: { geo: unit, mat: tiles, group: this.roofs, shadow: true },
+      wedge: { geo: WEDGE(), mat: tilesV, group: this.roofs, shadow: true },
+      peak: { geo: PEAK(), mat: tilesV, group: this.roofs, shadow: true },
+      pyramid: { geo: PYRAMID(), mat: tiles, group: this.roofs, shadow: true },
     };
     this.meshes = {};
     this.hidden = new Set();     // piece ids drawn as a ghost elsewhere (not used yet)
@@ -102,13 +118,14 @@ export class StructureView {
       else if (def.kind === 'fence') this._fence(add, p);
       else if (def.kind === 'roof') this._roof(add, p, def);
     }
-    for (const [, v] of posts) add('box', v.x, v.y0 + (v.y1 - v.y0) / 2, v.z, T + 0.04, v.y1 - v.y0, T + 0.04, v.color);
+    for (const [, v] of posts) add('trim', v.x, v.y0 + (v.y1 - v.y0) / 2, v.z, T + 0.04, v.y1 - v.y0, T + 0.04, v.color);
 
     for (const [kind, list] of Object.entries(lists)) {
       const old = this.meshes[kind];
       const k = this.kinds[kind];
       if (old && old.instanceMatrix.count >= list.length) {
         old.count = list.length;
+        old.visible = list.length > 0;
         this._fill(old, list);
         continue;
       }
@@ -118,6 +135,7 @@ export class StructureView {
       mesh.count = list.length;
       mesh.castShadow = k.shadow; mesh.receiveShadow = true;
       mesh.frustumCulled = false;
+      mesh.visible = list.length > 0;
       this._fill(mesh, list);
       k.group.add(mesh);
       this.meshes[kind] = mesh;
@@ -151,14 +169,12 @@ export class StructureView {
     // a little colour variation per tile so big floors don't look flat
     const j = ((p.x * 73856093) ^ (p.z * 19349663)) >>> 0;
     const col = new THREE.Color(st.color).offsetHSL(0, 0, ((j % 7) - 3) * 0.012);
-    add('box', c.x, PLOT.y - FLOOR_T / 2, c.z, 1.001, FLOOR_T, 1.001, col.getHex());
-    if (st.id === 'plank' || st.id === 'dark') { // plank seams
-      for (let k = -1; k <= 1; k++) add('box', c.x, PLOT.y + 0.001, c.z + k * 0.25 + 0.125, 0.98, 0.004, 0.012, new THREE.Color(st.color).multiplyScalar(0.7).getHex());
-    }
+    // plank floors show real floorboards (seams and all); flagstones, tiles and terracotta are stone
+    add(st.id === 'plank' || st.id === 'dark' ? 'floor' : 'stone', c.x, PLOT.y - FLOOR_T / 2, c.z, 1.001, FLOOR_T, 1.001, col.getHex());
     // foundation down to the ground
     const g = Math.min(heightAt(c.x - 0.5, c.z - 0.5), heightAt(c.x + 0.5, c.z + 0.5), heightAt(c.x - 0.5, c.z + 0.5), heightAt(c.x + 0.5, c.z - 0.5), heightAt(c.x, c.z));
     const top = PLOT.y - FLOOR_T, bot = g - 0.3;
-    if (top > bot) add('box', c.x, (top + bot) / 2, c.z, 0.98, top - bot, 0.98, 0x8e8a82);
+    if (top > bot) add('stone', c.x, (top + bot) / 2, c.z, 0.98, top - bot, 0.98, 0x9a958c);
   }
 
   _wall(add, p, def, posts) {
@@ -166,14 +182,15 @@ export class StructureView {
     const [ax, az, bx, bz] = Structure.edgeEnds(p);
     const cx = (ax + bx) / 2, cz = (az + bz) / 2;
     const ry = p.d === 'h' ? 0 : Math.PI / 2;
-    const along = (u, y, h, len, col, thick = T, kind = 'box') => {
+    const face = { wood: 'siding', blue: 'siding', coral: 'siding', log: 'logs', stone: 'stone', plaster: 'plaster' }[st.id] || 'siding';
+    const along = (u, y, h, len, col, thick = T, kind = col === st.trim ? 'trim' : face) => {
       // u: offset along the wall from its middle (-0.5..0.5)
       const x = cx + (p.d === 'h' ? u : 0), z = cz + (p.d === 'v' ? u : 0);
       add(kind, x, y + h / 2, z, len, h, thick, col, ry);
     };
     const y0 = PLOT.y, H = def.shape === 'half' ? 1.05 : WALL_H;
     const g = Math.min(heightAt(ax, az), heightAt(bx, bz), heightAt(cx, cz));
-    if (g - 0.3 < y0) along(0, g - 0.3, y0 - (g - 0.3), 1, 0x8e8a82, T + 0.02); // foundation
+    if (g - 0.3 < y0) along(0, g - 0.3, y0 - (g - 0.3), 1, 0x9a958c, T + 0.02, 'stone'); // foundation
     const wall = st.color, trim = st.trim;
     if (def.shape === 'solid' || def.shape === 'half') {
       along(0, y0, H, 1, wall);
@@ -212,7 +229,7 @@ export class StructureView {
     const cx = (ax + bx) / 2, cz = (az + bz) / 2, ry = p.d === 'h' ? 0 : Math.PI / 2;
     const gy = (x, z) => Math.max(heightAt(x, z), PLOT.y - 1.2);
     const base = Structure.worldToCell(cx, cz) && this.structure.hasFloor(...Object.values(Structure.worldToCell(cx, cz))) ? PLOT.y : gy(cx, cz);
-    const at = (u, y, h, len, thick) => add('box', cx + (p.d === 'h' ? u : 0), y + h / 2, cz + (p.d === 'v' ? u : 0), len, h, thick, st.color, ry);
+    const at = (u, y, h, len, thick) => add(st.id === 'hedge' ? 'box' : 'trim', cx + (p.d === 'h' ? u : 0), y + h / 2, cz + (p.d === 'v' ? u : 0), len, h, thick, st.color, ry);
     if (st.id === 'hedge') { at(0, base - 0.2, 1.1, 1.02, 0.45); return; }
     at(-0.5, base - 0.3, 1.25, 0.08, 0.08); at(0.5, base - 0.3, 1.25, 0.08, 0.08);
     if (st.id === 'picket') {
@@ -233,7 +250,7 @@ export class StructureView {
     else if (def.shape === 'peak') add('peak', c.x, y, c.z, 1.02, 1, 1.02, st.color, ry);
     else add('pyramid', c.x, y, c.z, 1.04, 1.1, 1.04, st.color);
     // a ceiling board underneath (what you see from inside)
-    add('box', c.x, y - 0.02, c.z, 1, 0.04, 1, 0xf3ead8);
+    add('plaster', c.x, y - 0.02, c.z, 1, 0.04, 1, 0xf3ead8);
   }
 
   // ------------------------------------------------------------------ decor + furniture models
@@ -261,6 +278,7 @@ export class StructureView {
         model.rotation.y = (p.rot || 0) * Math.PI / 2;
         if (p.type === 'steps') model.userData.fitTo?.(PLOT.y - model.position.y);
       }
+      fitSurfaceUVs(model); // real wood, stone and iron at their true size
       PostFX.shadows(model);
       this.extras.add(model);
       this.models.set(p.id, { model, key, piece: p });
@@ -352,14 +370,20 @@ function decorModel(type) {
   const box = (w, h, d, m, x = 0, y = 0, z = 0) => { const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); o.position.set(x, y, z); g.add(o); return o; };
   const cyl = (r1, r2, h, m, x = 0, y = 0, z = 0, seg = 12) => { const o = new THREE.Mesh(new THREE.CylinderGeometry(r1, r2, h, seg), m); o.position.set(x, y, z); g.add(o); return o; };
   if (type === 'lamp_post') {
-    cyl(0.12, 0.16, 0.15, M('#3a3a3d'), 0, 0.075);
-    cyl(0.045, 0.05, 2.2, M('#2f3a3a', { metalness: 0.5 }), 0, 1.2);
-    box(0.26, 0.32, 0.26, M('#fff1c4', { emissive: '#ffd27a', emissiveIntensity: 1.6 }), 0, 2.45);
-    cyl(0.01, 0.22, 0.14, M('#2f3a3a'), 0, 2.68, 0, 4).rotation.y = Math.PI / 4;
+    const iron = surface('metal', '#34393a', { rough: 0.5, metal: 0.6 });
+    cyl(0.12, 0.16, 0.15, iron, 0, 0.075);
+    cyl(0.045, 0.05, 2.2, iron, 0, 1.2);
+    box(0.24, 0.3, 0.24, M('#fff1c4', { emissive: '#ffd27a', emissiveIntensity: 1.6 }), 0, 2.45);
+    for (const [x, z] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) box(0.02, 0.32, 0.02, iron, x * 0.125, 2.45, z * 0.125);
+    box(0.3, 0.03, 0.3, iron, 0, 2.29);
+    cyl(0.01, 0.22, 0.14, iron, 0, 2.68, 0, 4).rotation.y = Math.PI / 4;
     const l = new THREE.PointLight('#ffd9a0', 1.2, 7, 1.6); l.position.set(0, 2.4, 0); g.add(l);
   } else if (type === 'planter') {
-    box(0.8, 0.4, 0.4, M('#8a5a36'), 0, 0.2);
-    box(0.74, 0.06, 0.34, M('#4a3322'), 0, 0.39);
+    const wood = surface('wood', '#8a6a4e');
+    for (const z of [-0.19, 0.19]) for (let k = 0; k < 3; k++) box(0.8, 0.125, 0.02, wood, 0, 0.07 + k * 0.13, z);
+    for (const x of [-0.39, 0.39]) box(0.02, 0.4, 0.36, wood, x, 0.2, 0);
+    for (const x of [-0.37, 0.37]) for (const z of [-0.17, 0.17]) box(0.05, 0.42, 0.05, surface('wood', '#6e5947'), x, 0.21, z);
+    box(0.74, 0.06, 0.34, M('#3f2e20'), 0, 0.37);
     const cols = ['#ff7aa2', '#ffd25f', '#ffffff', '#b48cff', '#ff9a5f'];
     for (let i = 0; i < 9; i++) {
       const s = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), M(cols[i % 5]));
@@ -367,15 +391,15 @@ function decorModel(type) {
     }
     box(0.72, 0.12, 0.3, M('#4f8a3a'), 0, 0.45);
   } else if (type === 'steps') {
-    const m = M('#a87b4f');
+    const m = surface('wood', '#a48b72');
     const steps = [];
     for (let i = 0; i < 4; i++) steps.push(box(0.9, 0.1, 0.25, m, 0, 0, 0.375 - i * 0.25));
     g.userData.fitTo = (rise) => { const r = Math.max(0.1, rise); steps.forEach((s, i) => { s.scale.y = ((i + 1) / 4) * r / 0.1; s.position.y = ((i + 1) / 4) * r / 2; }); };
     g.userData.fitTo(0.6);
   } else if (type === 'chimney') {
-    box(0.7, 4.6, 0.7, M('#a9a59c'), 0, 2.3);
-    box(0.8, 0.15, 0.8, M('#7d786f'), 0, 4.6);
-    cyl(0.12, 0.12, 0.3, M('#5a5a5a'), 0.1, 4.8);
+    box(0.7, 4.6, 0.7, surface('stone', new THREE.Color('#c4bcae').multiplyScalar(1.6)), 0, 2.3);
+    box(0.8, 0.15, 0.8, surface('stone', new THREE.Color('#9a948a').multiplyScalar(1.6)), 0, 4.6);
+    cyl(0.12, 0.12, 0.3, surface('plaster', '#a8583a'), 0.1, 4.8);
     const smoke = new THREE.Group(); g.add(smoke);
     const sm = new THREE.MeshStandardMaterial({ color: '#eeeeee', transparent: true, opacity: 0.35, depthWrite: false });
     const puffs = Array.from({ length: 5 }, () => { const s = new THREE.Mesh(new THREE.SphereGeometry(0.18, 8, 6), sm); smoke.add(s); return s; });
@@ -385,10 +409,10 @@ function decorModel(type) {
       s.scale.setScalar(0.6 + u * 1.6);
     });
   } else if (type === 'path') {
-    const m = M('#bdb8ad');
+    const m = surface('stone', new THREE.Color('#c9c2b4').multiplyScalar(1.6));
     for (const [x, z, r] of [[-0.2, -0.22, 0.2], [0.18, 0.05, 0.22], [-0.12, 0.3, 0.17]]) cyl(r, r * 1.05, 0.06, m, x, 0.03, z, 9);
   } else if (type === 'bench') {
-    const w = M('#a87b4f'), iron = M('#2f3a3a', { metalness: 0.4 });
+    const w = surface('wood', '#a48b72'), iron = surface('metal', '#2f3536', { rough: 0.5, metal: 0.6 });
     for (let i = 0; i < 3; i++) box(0.95, 0.04, 0.1, w, 0, 0.45, -0.12 + i * 0.12);
     for (let i = 0; i < 2; i++) box(0.95, 0.09, 0.03, w, 0, 0.62 + i * 0.12, -0.2);
     for (const x of [-0.42, 0.42]) { box(0.05, 0.45, 0.4, iron, x, 0.22, -0.02); box(0.05, 0.4, 0.04, iron, x, 0.65, -0.2); }

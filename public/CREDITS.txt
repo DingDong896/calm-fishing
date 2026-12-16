@@ -34,6 +34,10 @@ All CC0.
 - Bark and lighthouse, from Poly Haven: japanese_camphor_bark, pine_bark, sakura_bark,
   palm_tree_bark, painted_brick, roof_09
 - Angler clothing, from Poly Haven: caban, denim_fabric
+- Cottage, village, dock, built pieces and furniture, from ambientCG (https://ambientcg.com/a/<name>):
+  Wood062, WoodSiding009, Plaster002, WoodFloor051, PaintedMetal012, Bricks099, Rope001;
+  and from Poly Haven: rough_linen (canvas, awnings, upholstery), roof_09 (cottage and built roofs)
+- Pine Isle forest floor, from ambientCG: Moss002
 
 Skies and lighting (HDRI)
 -------------------------

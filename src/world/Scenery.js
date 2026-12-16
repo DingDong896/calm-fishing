@@ -5,6 +5,7 @@ import { loadGLTF } from '../core/loadModel.js';
 import { Settings } from '../core/Settings.js';
 import { VegetationLOD, loadFoliage, bakedGeometry, composeItem } from './vegetationLOD.js';
 import LAYOUT from '../data/sceneryLayout.json' with { type: 'json' };
+import { loadSurfaces } from './surfaces.js';
 
 /**
  * Island scenery: broadleaf trees (the ones nearest the sea are willows), firs, blossom trees,
@@ -39,7 +40,7 @@ export async function loadSceneryParts() {
     gltf.scene.traverse((o) => { if (o.isMesh) ROCKS.set(o.name, bakedGeometry(o)); });
   };
   const all = await Promise.allSettled([
-    loadFoliage({ size: low ? 512 : 1024 }), rocks(),
+    loadFoliage({ size: low ? 512 : 1024 }), rocks(), loadSurfaces(), // the village, cottage and dock are built after this
     tex('rockC', 'rocks_c.webp', true), tex('rockN', 'rocks_n.jpg'), tex('moss', 'moss.webp', true), tex('stone', 'stone.jpg'),
     tex('masonryC', 'masonry_c.webp', true), tex('masonryN', 'masonry_n.jpg'), tex('roofC', 'roof_c.webp', true), tex('roofN', 'roof_n.jpg'),
   ]);

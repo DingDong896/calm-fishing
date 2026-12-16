@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { createFishModel, animateFish } from '../fishing/fishModel.js';
 import { FURNITURE, furnitureById } from '../data/furniture.js';
+import { surface, surfacesReady, fitSurfaceUVs } from '../world/surfaces.js';
 
 /**
  * Procedural furniture models (all original designs, no external assets).
@@ -21,6 +22,8 @@ import { FURNITURE, furnitureById } from '../data/furniture.js';
  *
  * ctx: { caughtFish: [fish data], heaviest: { fish, kg } | null }  (see Home.modelContext())
  * Canvas textures are skipped when there's no DOM (Node tests), so models still build.
+ * Wood, upholstery, iron and terracotta wear the shared photo surfaces (world/surfaces.js) once they
+ * have loaded, with texture coordinates in metres; the colours stay the designs' own.
  */
 
 const HAS_DOM = typeof document !== 'undefined';
@@ -300,15 +303,21 @@ function sandTex() {
 
 // ---- materials
 
+// the photo surfaces are darker on average than the old drawn ones: lift the tint so the colours stay the same
+const lift = (color, k) => new THREE.Color(color).multiplyScalar(k);
 const M = {
-  wood: (color, rough = 0.62) => cached(`wood${color}${rough}`, () => new THREE.MeshStandardMaterial({ color, roughness: rough, map: woodGrainTex() })),
+  wood: (color, rough = 0.62) => (surfacesReady() ? surface('wood', lift(color, 1.7), { rough, normal: 0.6, name: 'furniture wood' })
+    : cached(`wood${color}${rough}`, () => new THREE.MeshStandardMaterial({ color, roughness: rough, map: woodGrainTex() }))),
   paint: (color, rough = 0.55) => cached(`paint${color}`, () => new THREE.MeshStandardMaterial({ color, roughness: rough })),
-  fabric: (color) => cached(`fab${color}`, () => new THREE.MeshStandardMaterial({ color, roughness: 0.95, map: weaveTex() })),
+  fabric: (color) => (surfacesReady() ? surface('canvas', lift(color, 1.2), { rough: 0.95, name: 'furniture fabric' })
+    : cached(`fab${color}`, () => new THREE.MeshStandardMaterial({ color, roughness: 0.95, map: weaveTex() }))),
   knit: (color) => cached(`knit${color}`, () => new THREE.MeshStandardMaterial({ color, roughness: 1, map: knitTex() })),
   metal: (color, rough = 0.35) => cached(`met${color}${rough}`, () => new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: 1 })),
-  iron: () => cached('iron', () => new THREE.MeshStandardMaterial({ color: '#2a2a2d', roughness: 0.7, metalness: 0.55 })),
+  iron: () => (surfacesReady() ? surface('metal', '#303033', { rough: 0.6, metal: 0.55, name: 'furniture iron' })
+    : cached('iron', () => new THREE.MeshStandardMaterial({ color: '#2a2a2d', roughness: 0.7, metalness: 0.55 }))),
   ceramic: (color) => cached(`cer${color}`, () => new THREE.MeshPhysicalMaterial({ color, roughness: 0.28, clearcoat: 0.8, clearcoatRoughness: 0.2 })),
-  terracotta: () => cached('terra', () => new THREE.MeshStandardMaterial({ color: '#c46a44', roughness: 0.85 })),
+  terracotta: () => (surfacesReady() ? surface('plaster', '#c97048', { rough: 0.9, name: 'furniture terracotta' })
+    : cached('terra', () => new THREE.MeshStandardMaterial({ color: '#c46a44', roughness: 0.85 }))),
   leaf: (color) => cached(`leaf${color}`, () => new THREE.MeshStandardMaterial({ color, roughness: 0.6, side: THREE.DoubleSide })),
   glow: (color, i = 1.4) => cached(`glow${color}${i}`, () => new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: i, roughness: 0.6 })),
   shade: (color) => cached(`shade${color}`, () => new THREE.MeshStandardMaterial({ color, roughness: 0.9, side: THREE.DoubleSide, emissive: '#ffcf8a', emissiveIntensity: 0.35, map: weaveTex() })),
@@ -1310,6 +1319,7 @@ export function createFurnitureModel(id, ctx = {}) {
   const g = make ? make(ctx || {}) : placeholder(id);
   g.name = `furniture:${id}`;
   g.userData.furnitureId = id;
+  fitSurfaceUVs(g);
   const isRug = furnitureById(id)?.layer === 'rug';
   g.traverse((o) => {
     if (!o.isMesh) return;
