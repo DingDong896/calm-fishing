@@ -1,4 +1,4 @@
-// node scenerytest.mjs "file:///C:/Users/brand/Desktop/Fishing Three.js"
+// node scenerytest.mjs "file:///<path to the project>"
 // The island layout is frozen in src/data/sceneryLayout.json (stream 0A): Scenery.js must place
 // exactly what is stored there, and the stored layout must stay the one saves were made against.
 import { readFileSync } from 'node:fs';

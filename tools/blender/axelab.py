@@ -7,10 +7,10 @@ edge facing +z. Exported to public/models/axe_parts.glb; src/player/Player.js sw
 
 Run inside Blender:  exec(open(r'<project>/tools/blender/axelab.py').read()); build()
 """
-import bpy, bmesh, math
+import bpy, bmesh, math, os
 from mathutils import Vector
 
-OUT = r"C:/Users/brand/Desktop/Fishing Three.js/public/models/axe_parts.glb"
+OUT = os.path.join(os.getcwd(), "public", "models", "axe_parts.glb")  # run from the project folder
 
 
 def B(v):

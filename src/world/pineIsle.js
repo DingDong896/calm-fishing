@@ -80,6 +80,13 @@ function jettyLocal(x, z) {
   return { along: dx * JETTY.dir.x + dz * JETTY.dir.z, across: -dx * JETTY.dir.z + dz * JETTY.dir.x };
 }
 
+/** Under or right beside the jetty (boats must not sail through its deck and posts). */
+export function inJettyFootprint(x, z, pad = 0.7) {
+  if (!inPineReach(x, z)) return false;
+  const { along, across } = jettyLocal(x, z);
+  return along > -2.5 && along < JETTY.length + pad && Math.abs(across) < JETTY.width / 2 + pad;
+}
+
 /** On the jetty's deck (walkable)? */
 export function onJetty(x, z) {
   if (!inPineReach(x, z)) return false;

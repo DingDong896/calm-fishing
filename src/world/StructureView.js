@@ -297,7 +297,7 @@ export class StructureView {
         model.rotation.y = (p.rot || 0) * Math.PI / 2;
         if (p.type === 'steps') model.userData.fitTo?.(PLOT.y - model.position.y);
       }
-      fitSurfaceUVs(model); // real wood, stone and iron at their true size
+      if (p.type !== 'furn') fitSurfaceUVs(model); // real wood, stone and iron at their true size (furniture comes fitted)
       PostFX.shadows(model);
       this.extras.add(model);
       this.models.set(p.id, { model, key, piece: p });

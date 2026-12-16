@@ -1,5 +1,6 @@
 """Builds the three boat hulls with boatlab.py (run inside Blender via exec)."""
-exec(open(r'C:\Users\brand\Desktop\Fishing Three.js\tools\blender\boatlab.py').read())
+import os
+exec(open(os.path.join(os.getcwd(), 'tools', 'blender', 'boatlab.py')).read())  # run from the project folder
 
 SPECS = {
   'skiff':   dict(L=4.0, W=1.6,  top=0.36, keel=-0.40, rise=0.13, deck=0.05, flare=0.8,  chine=0.6,  bands=[(0.22, 0.30)], thick=0.035),

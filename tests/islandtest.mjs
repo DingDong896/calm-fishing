@@ -1,4 +1,4 @@
-// node islandtest.mjs "file:///C:/Users/brand/Desktop/Fishing Three.js"
+// node islandtest.mjs "file:///<path to the project>"
 // Pine Isle, the second island: it must leave every height of the home island exactly as it was,
 // meet the open sea floor without a seam, lie where the swell has died away, and be reachable,
 // walkable and beachable.

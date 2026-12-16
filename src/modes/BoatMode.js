@@ -11,6 +11,7 @@ import { setFishingFromBoat } from '../data/fish.js';
 import { HullFloat, trimAt, steer } from '../physics/BoatPhysics.js';
 import { Wake } from '../fx/Wake.js';
 import { Spray } from '../fx/Spray.js';
+import { inJettyFootprint } from '../world/pineIsle.js';
 
 const DEFAULT_STATS = { speed: 6.5, turn: 1, reverse: 2.2 }; // the starter skiff
 const BOARD_RANGE = 3.2;   // how close you must stand to climb in
@@ -315,8 +316,10 @@ export class BoatMode {
     const bx = nx + fx * ahead, bz = nz + fz * ahead;
     const blocked = heightAt(bx, bz) > -HULL_CLEARANCE || heightAt(nx, nz) > -HULL_CLEARANCE ||
       inDockFootprint(bx, bz) || inDockFootprint(nx, nz) || nearBuoy(bx, bz) || nearBuoy(nx, nz) ||
+      inJettyFootprint(bx, bz) || inJettyFootprint(nx, nz) ||
       Math.abs(nx) > WORLD_HALF - 8 || Math.abs(nz) > WORLD_HALF - 8;
     const hardStop = inDockFootprint(bx, bz) || inDockFootprint(nx, nz) || nearBuoy(bx, bz) || nearBuoy(nx, nz) ||
+      inJettyFootprint(bx, bz) || inJettyFootprint(nx, nz) ||
       Math.abs(nx) > WORLD_HALF - 8 || Math.abs(nz) > WORLD_HALF - 8;
     // running onto a beach at speed: skid up the sand instead of bouncing off
     if (!hardStop && (this.sliding || (blocked && this.speed > 2.2 && heightAt(bx, bz) < 1.2))) {

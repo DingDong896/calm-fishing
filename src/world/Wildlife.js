@@ -67,6 +67,10 @@ class School {
     }));
     const c = new THREE.Color();
     for (let i = 0; i < count; i++) mesh.setColorAt(start + i, c.set(colours[i % colours.length]).offsetHSL(0, 0, (this.rnd() - 0.5) * 0.08));
+    // start each fish at its school instead of the world origin, until its first update
+    const m = new THREE.Matrix4();
+    for (let i = 0; i < count; i++) mesh.setMatrixAt(start + i, m.makeTranslation(this.fish[i].p.x, -1, this.fish[i].p.z));
+    mesh.instanceMatrix.needsUpdate = true;
     this.pickTarget();
   }
   okWater(x, z) { return heightAt(x, z) < -this.depthMin; }
@@ -189,7 +193,7 @@ export function createWildlife(scene) {
   const PINE_N = 11;
   const pineMesh = new THREE.InstancedMesh(fishGeo(0.8), fishMat(), Math.max(1, pineHomes.length * PINE_N));
   pineHomes.forEach((h, i) => schools.push(new School(pineMesh, i * PINE_N, PINE_N, h, 9, ['#7d7c55', '#8f8a60', '#646b48'], 0.6, pineRand)));
-  for (const m of [shoreMesh, reefMesh, pineMesh]) { m.frustumCulled = false; group.add(m); m.instanceColor.needsUpdate = true; }
+  for (const m of [shoreMesh, reefMesh, pineMesh]) { m.frustumCulled = false; group.add(m); if (m.instanceColor) m.instanceColor.needsUpdate = true; }
 
   // ---- sea turtle gliding around the reef, surfacing now and then
   const turtle = makeTurtle(); group.add(turtle);
