@@ -3,11 +3,12 @@ import { groundAt, isWalkable } from '../world/walk.js';
 import { Rod } from '../fishing/Rod.js';
 import { resolveLoadout } from '../data/gear.js';
 import { Character } from './Character.js';
+import { createRealAngler } from './RealAngler.js';
 import { createAxe } from './Axe.js';
 
 const _force = new THREE.Vector3(), _dir = new THREE.Vector3(), _tipW = new THREE.Vector3();
 const _q = new THREE.Quaternion();
-const _hr = new THREE.Vector3(), _hl = new THREE.Vector3();
+const _hr = new THREE.Vector3(), _hl = new THREE.Vector3(), _hd = new THREE.Vector3(), _ht = new THREE.Vector3();
 
 const WALK = 4, RUN = 8;
 
@@ -15,7 +16,11 @@ const WALK = 4, RUN = 8;
 export class Player {
   constructor(gear = resolveLoadout()) {
     this.object = new THREE.Group();
-    this.character = new Character();
+    // the photoreal angler (RealAngler.js) when it loaded, else the simple one; both offer
+    // root / seated / animate / reach / setBodyVisible. 'game' keeps Character.js's +x "right" hand.
+    const real = createRealAngler({ hands: 'game' });
+    this.real = !!real;
+    this.character = real || new Character();
     this.object.add(this.character.root);
     // Physics rod held at the hand (see Rod.js). rodTip is where the line starts.
     this.rod = new Rod(gear);
@@ -38,6 +43,14 @@ export class Player {
     this.axe = createAxe(); this.axe.position.set(0, 0, 0.4); this.axe.rotation.x = Math.PI / 2; // handle along the arm, edge leading
     this.axePivot.add(this.axe); this.axePivot.visible = false;
     this.object.add(this.axePivot);
+    if (this.real) { // the photoreal angler swings the hatchet itself (its 'chop' clip): it sits in the fist
+      this.axeHeld = createAxe();
+      this.character.bones.RightHandGrip.add(this.axeHeld);
+      orientInFist(this.axeHeld, this.character.bones, 'Right');
+      this._axeQ = this.axeHeld.quaternion.clone();
+      this.axeHeld.visible = false;
+    }
+    this.tiller = null;        // world point of the tiller grip while steering (BoatMode), or null
     this._axeT = -1;           // seconds into a swing, or -1
     this._onAxeHit = null;
 
@@ -56,7 +69,9 @@ export class Player {
   /** Chop: sling the rod, swing the hatchet; onHit runs as the blade strikes. False if mid-swing. */
   swingAxe(onHit) {
     if (this._axeT >= 0) return false;
-    this._axeT = 0; this._onAxeHit = onHit; this.axePivot.visible = true;
+    this._axeT = 0; this._onAxeHit = onHit;
+    if (this.real) { this.character.play('chop'); this.axeHeld.visible = true; }
+    else this.axePivot.visible = true;
     return true;
   }
 
@@ -74,7 +89,12 @@ export class Player {
     else a = 0.45 + (-0.2 - 0.45) * ease(Math.min(1, (t - HIT) / (END - HIT))); // recover
     if (t >= HIT && this._onAxeHit) { const f = this._onAxeHit; this._onAxeHit = null; f(); }
     this.axePivot.rotation.set(a, -0.18, 0);
-    if (t >= END) { this._axeT = -1; this.axePivot.visible = false; }
+    if (this.axeHeld) {
+      // the wrist: cocked back on the wind-up, snapping through so the blade leads into the strike
+      const w = t < UP ? 0.15 : t < HIT ? 0.15 + 1.05 * ((t - UP) / (HIT - UP)) : 1.2 - 0.6 * ease(Math.min(1, (t - HIT) / (END - HIT)));
+      this.axeHeld.quaternion.copy(this._axeQ).multiply(_qa.setFromAxisAngle(_X, w));
+    }
+    if (t >= END) { this._axeT = -1; this.axePivot.visible = false; if (this.axeHeld) this.axeHeld.visible = false; }
   }
 
   setRodPose(pitch, load, dt, swing = 0, target = null) {
@@ -122,6 +142,7 @@ export class Player {
    * and the left arm hangs. Fishing, the left hand holds the rear grip, or turns the handle when reeling.
    */
   _holdRod() {
+    if (this.real) { this._holdRodReal(); return; }
     const rp = this.rodPivot;
     if (this._axeT >= 0) { // right hand on the hatchet's grip
       this.axePivot.updateMatrixWorld(true);
@@ -144,6 +165,32 @@ export class Player {
     }
     this.character.reach({ right: _hr, left: _hl });
   }
+
+  /**
+   * The photoreal angler: the fist closes round the rod (the grip runs along the blank), the other
+   * hand takes the rear grip or the reel handle when fishing, or the tiller while steering.
+   * While chopping the clip moves both arms and the hatchet sits in the fist.
+   */
+  _holdRodReal() {
+    const rp = this.rodPivot, c = this.character;
+    let right = null, left = null, rightDir = null, leftDir = null;
+    if (this._axeT < 0 && this._stow <= 0.5) {
+      right = _hr.set(0, -0.012, 0.0); rp.localToWorld(right); this.object.worldToLocal(right);   // fist on the reel seat
+      rightDir = _hd.set(0, 0, 1).transformDirection(rp.matrixWorld).transformDirection(_m4.copy(this.object.matrixWorld).invert());
+      if (this.rod.reelSpin > 0.05 && this.rod.handle) {
+        const knob = this.rod.handle.children[this.rod.handle.children.length - 1];
+        left = knob.getWorldPosition(_hl); this.object.worldToLocal(left);
+      } else if (this._active > 0.5) {
+        left = _hl.set(0, 0, -0.3); rp.localToWorld(left); this.object.worldToLocal(left);      // rear grip
+        leftDir = rightDir;
+      }
+    }
+    if (!left && this.tiller && this._axeT < 0) left = this.object.worldToLocal(_ht.copy(this.tiller));
+    c.reach({ right, left, rightDir, leftDir });
+  }
+
+  /** Seated at the stern with a free hand on the tiller (the photoreal angler; ignored by the simple one). */
+  setSteering(v) { this.character.steering = v; if (!v) this.tiller = null; }
 
   /** Sitting (in the boat): legs fold forward; the model is lowered by the caller. */
   setSeated(v) { this.character.seated = v; }
@@ -192,4 +239,22 @@ export class Player {
 
   /** Animate without walking (e.g. seated in the boat). */
   idle(dt) { this.speed = 0; this.character.animate(dt, 0); }
+}
+
+const _m4 = new THREE.Matrix4(), _qa = new THREE.Quaternion(), _X = new THREE.Vector3(1, 0, 0);
+
+/** Hatchet in the fist: handle along the grip (head on the thumb side), edge toward the knuckles. */
+function orientInFist(axe, bones, side) {
+  const grip = bones[`${side}HandGrip`], hand = bones[`${side}Hand`], mid = bones[`${side}HandMiddle1`];
+  grip.updateWorldMatrix(true, false);
+  const inv = new THREE.Matrix4().copy(grip.matrixWorld).invert();
+  const a = hand.getWorldPosition(new THREE.Vector3()).applyMatrix4(inv);
+  const b = (mid || hand).getWorldPosition(new THREE.Vector3()).applyMatrix4(inv);
+  const y = new THREE.Vector3(0, 1, 0);
+  const z = b.sub(a); z.addScaledVector(y, -z.dot(y));
+  if (z.lengthSq() < 1e-8) z.set(0, 0, 1);
+  z.normalize();
+  const x = new THREE.Vector3().crossVectors(y, z);
+  axe.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+  axe.scale.setScalar(1 / grip.getWorldScale(new THREE.Vector3()).x);
 }

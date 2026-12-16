@@ -13,6 +13,7 @@ const DEFAULT_STATS = { speed: 6.5, turn: 1, reverse: 2.2 }; // the starter skif
 const BOARD_RANGE = 3.2;   // how close you must stand to climb in
 const ASHORE_RANGE = 5;    // how far you can step off to the dock / a beach
 const HULL_CLEARANCE = 0.6; // water this shallow under the bow stops the boat
+const SEAT_HEIGHT = 0.78;   // seat contact above the angler's feet when sitting (both anglers' sit poses)
 
 const _v = new THREE.Vector3(), _seat = new THREE.Vector3();
 
@@ -86,6 +87,7 @@ export class BoatMode {
   exit() {
     this.game.scene.remove(this.shore.player.object);
     this.shore.player.setSeated(false);
+    this.shore.player.setSteering(false);
     setFishingFromBoat(false);
     this.shore.prompt.hide();
   }
@@ -134,16 +136,25 @@ export class BoatMode {
     this._sail(dt, throttle, turn);
     this._pose(dt, t);
     this._spray(dt);
+    const u = this.boat.userData;
+    u.drive?.(dt, throttle, turn); // the photoreal skiff spins its prop and swings the tiller
 
-    // angler sits on the rear thwart; faces forward while under way
-    this.boat.updateMatrixWorld(true);
-    _seat.copy(this.boat.userData.seat);
-    this.boat.localToWorld(_seat);
-    p.object.position.set(_seat.x, _seat.y - 0.86 + 0.08, _seat.z); // hips on the thwart
+    // angler sits on the rear thwart; faces forward while under way, and leans with the hull
     p.idle(dt);
     if (!fishing.busy && Math.abs(this.speed) > 0.3) p.heading = this.heading;
     s._faceCast();
-    p.object.rotation.set(0, p.heading, 0);
+    // a free hand on the tiller while not fishing and facing forward (the skiff with a tiller only)
+    const steering = !!u.tillerGrip && !fishing.busy && !fishing.charging &&
+      Math.abs(Math.atan2(Math.sin(p.heading - this.heading), Math.cos(p.heading - this.heading))) < 0.35;
+    if (steering) p.heading = this.heading;
+    p.setSteering(steering);
+    p.object.rotation.set(this.boat.rotation.x, p.heading, this.boat.rotation.z, 'YXZ');
+    this.boat.updateMatrixWorld(true);
+    _seat.copy(u.seat);
+    this.boat.localToWorld(_seat);
+    _v.set(0, SEAT_HEIGHT, 0).applyEuler(p.object.rotation);
+    p.object.position.copy(_seat).sub(_v); // hips on the thwart
+    if (steering) p.tiller = u.tillerGrip.getWorldPosition(p.tiller || new THREE.Vector3());
     p.setFirstPerson(s.rig.firstPerson);
     s.rig.update(dt, input, p.object.position, p.eyeHeight);
 
@@ -179,6 +190,7 @@ export class BoatMode {
     this.local = new THREE.Vector3(u.seat.x, 0, u.seat.z + 0.55);
     if (u.walk(this.local.x, this.local.z) == null) this.local.set(0, 0, 0);
     this.shore.player.setSeated(false);
+    this.shore.player.setSteering(false);
     this.speed = 0;
   }
 
@@ -226,6 +238,7 @@ export class BoatMode {
 
     this._sail(dt, 0, 0); // glide to a stop
     this._pose(dt, t);
+    u.drive?.(dt, 0, 0);
 
     // stand on the deck, carried by the boat as it bobs
     const floor = u.walk(this.local.x, this.local.z) ?? 0.1;
@@ -361,6 +374,7 @@ export class BoatMode {
       }
     }
     this._pose(dt, t);
+    this.boat.userData.drive?.(dt, 0, 0);
   }
 
   /** Start pushing a beached boat back into the water (from the shore). */

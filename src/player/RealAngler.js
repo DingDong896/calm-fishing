@@ -47,7 +47,9 @@ export const realAnglerLoaded = () => !!SRC;
 /** Seat contact height above the model origin in the sit clips. */
 export const SEAT_CONTACT = 0.78;
 /** Ground speed (m/s) each locomotion clip was made for. */
-export const CLIP_SPEED = { walk: 1.35, run: 3.5 };
+export const CLIP_SPEED = { walk: 1.35, run: 4.0 };
+/** Above this ground speed (m/s) the angler runs: the game's 4 m/s pace is a jog, its 8 m/s a sprint. */
+const RUN_FROM = 2.6;
 /** Seconds into 'chop' when the blade lands (matches Player._updateAxe). */
 export const CHOP_HIT = 0.42;
 
@@ -119,11 +121,12 @@ export class RealAngler {
   animate(dt, speed = 0) {
     let want;
     if (this.seated) want = this.steering ? 'sit_tiller' : 'sit';
-    else want = speed > 2.4 ? 'run' : speed > 0.2 ? 'walk' : 'idle';
+    else want = speed > RUN_FROM ? 'run' : speed > 0.2 ? 'walk' : 'idle';
     this._setBase(want);
+    // the feet keep pace with the ground: each clip plays at speed / the speed it was made for
     const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-    if (this.actions.walk) this.actions.walk.timeScale = clamp(speed / CLIP_SPEED.walk, 0.6, 2.0);
-    if (this.actions.run) this.actions.run.timeScale = clamp(speed / CLIP_SPEED.run, 0.7, 1.7);
+    if (this.actions.walk) this.actions.walk.timeScale = clamp(speed / CLIP_SPEED.walk, 0.5, 2.0);
+    if (this.actions.run) this.actions.run.timeScale = clamp(speed / CLIP_SPEED.run, 0.6, 2.1);
     this.mixer.update(dt);
     if (this._fp) this._foldHead();
   }

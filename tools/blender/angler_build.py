@@ -128,7 +128,7 @@ SH_Z = H['LeftArm'].z
 HEM_Z = HIP_Z - 0.03            # jacket body ends here; a hanging hem is added below it
 COLLAR_TOP = HEAD_Z + 0.012     # the stand collar reaches the jaw
 TROUSER_TOP = WAIST_Z + 0.02
-BOOT_TOP = 0.19
+BOOT_TOP = 0.25                 # tall enough that the trouser hem never shows the ankle when seated
 WRIST = {s: H[f'{s}Hand'] for s in ('Left', 'Right')}
 FORE = {s: (H[f'{s}Hand'] - H[f'{s}ForeArm']).normalized() for s in ('Left', 'Right')}
 
@@ -602,7 +602,7 @@ def make_boots():
             e.size_x, e.size_y, e.size_z = rx_, ry_, rz_
             e.stiffness = 10.0
         BOOTC[s] = (cx, ank.y, heel, toe)
-        el(ank.x, ank.y + 0.005, 0.15, 0.056, 0.062, 0.09)                     # shaft
+        el(ank.x, ank.y + 0.005, 0.17, 0.056, 0.062, 0.12)                     # shaft
         el(ank.x, heel - 0.045, 0.06, 0.055, 0.055, 0.07)                      # heel
         el(cx, heel - L_ * 0.45, 0.045, 0.062, 0.09, 0.055)                    # instep
         el(cx + 0.006 * sx, toe + 0.05, 0.035, 0.055, 0.06, 0.042)             # toe box
@@ -991,7 +991,7 @@ def jacket_mat(nb, hood_part=False):
     base = (0.018, 0.026, 0.042)                               # dark navy rain shell
     col = nb.mulc(base, lum)
     col = nb.mulc(col, nb.gray(nb.lin(nb.noise(P, 3.0, 3.0), 0.3, 0.7, 0.9, 1.08)))
-    rough = nb.add(0.42, nb.mul(nb.sub(rgh, 0.5), 0.2))
+    rough = nb.add(0.6, nb.mul(nb.sub(rgh, 0.5), 0.2))          # matte waxed cotton, not a glossy shell
     h = None
     if not hood_part:
         # front zip and storm flap, side seams, pockets with flaps, hem band, cuffs
@@ -1020,8 +1020,8 @@ def jacket_mat(nb, hood_part=False):
     N = nb.normal()
     up = nb.smooth(nb.vm('DOT_PRODUCT', N, (0, 0, 1)), 0.2, 0.8)
     wet = nb.mul(nb.mul(nb.smooth(nb.noise(P, 5.0, 3.0), 0.45, 0.62), up), 0.9)
-    col = nb.mixc(nb.mul(wet, 0.45), col, nb.mulc(col, (0.6, 0.62, 0.64)))
-    rough = nb.mixf(wet, rough, 0.22)
+    col = nb.mixc(nb.mul(wet, 0.25), col, nb.mulc(col, (0.7, 0.72, 0.74)))
+    rough = nb.mixf(nb.mul(wet, 0.5), rough, 0.48)
     g = nb.clamp01(nb.mul(nb.sub(1.0, nb.ao(0.05, samples=12)), 1.3))
     col = nb.mixc(nb.mul(g, 0.4), col, (0.01, 0.012, 0.016))
     salt = nb.mul(nb.smooth(nb.noise(P, 28.0, 4.0), 0.68, 0.78), 0.25)
@@ -1053,7 +1053,7 @@ def boots_mat(nb):
     AX = nb.abs(X)
     cx, ay = abs(BOOTC['Left'][0]), BOOTC['Left'][1]
     XL = nb.sub(AX, cx)                                         # across the foot, 0 on its centre line
-    leather = nb.mulc((0.07, 0.04, 0.022), nb.gray(nb.lin(nb.noise(P, 40.0, 4.0), 0.3, 0.7, 0.8, 1.15)))
+    leather = nb.mulc((0.05, 0.028, 0.014), nb.gray(nb.lin(nb.noise(P, 40.0, 4.0), 0.3, 0.7, 0.8, 1.15)))
     col = nb.mixc(nb.mul(nb.smooth(nb.noise(P, 7.0, 3.0), 0.5, 0.75), 0.5), leather, (0.045, 0.026, 0.016))
     rough = nb.add(0.5, nb.mul(nb.noise(P, 12.0), 0.15))
     # creases over the toe joint
@@ -1565,7 +1565,7 @@ def gait(t, T, duty, front, back, lift, pitch_in, pitch_out, drop, bob, sway, le
 
 
 WALK_T, WALK_V = 1.0, 1.35
-RUN_T, RUN_V = 0.7, 3.5
+RUN_T, RUN_V = 0.7, 4.0         # the game's walking pace (4 m/s) is a jog: this clip at timeScale 1
 
 
 def walk(t):
@@ -1573,7 +1573,7 @@ def walk(t):
 
 
 def run(t):
-    return gait(t, RUN_T, 0.36, 0.3, 0.3 - RUN_V * RUN_T * 0.36, 0.2, -8, 46, 0.06, 0.03, 0.012, 9, 0.21, run=True)
+    return gait(t, RUN_T, 0.3, 0.3, 0.3 - RUN_V * RUN_T * 0.3, 0.2, -8, 46, 0.06, 0.03, 0.012, 9, 0.21, run=True)
 
 
 SEAT_CONTACT = 0.78

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { loadGLTF } from '../core/loadModel.js';
+import { createRealSkiff } from './RealSkiff.js';
 
 /**
  * Boats, all procedural and original designs:
@@ -376,6 +377,10 @@ const DEFAULT_COLORS = {
 
 export function createBoatModel(boat = { id: 'skiff' }) {
   const id = boat?.id && DEFAULT_COLORS[boat.id] ? boat.id : 'skiff';
+  if (id === 'skiff') { // the photoreal aluminium skiff (RealSkiff.js) when it loaded; the procedural one otherwise
+    const real = createRealSkiff();
+    if (real) return real;
+  }
   const c = { ...DEFAULT_COLORS[id], ...(boat?.colors || {}) };
   const g = id === 'runner' ? runner(c) : id === 'cruiser' ? cruiser(c) : skiff(c);
   g.userData.boatId = id;

@@ -94,8 +94,10 @@ export function createRealSkiff() {
     drive(dt, throttle = 0, turn = 0) {
       spin += ((throttle > 0 ? 38 : throttle < 0 ? -20 : 0) - spin) * Math.min(1, dt * 3);
       if (prop) prop.rotation.z += spin * dt;
-      // A turns the boat left: the tiller goes to starboard (-x), the leg pushes the stern the other way
-      swing += (turn * 0.45 - swing) * Math.min(1, dt * 4);
+      // A turns the boat left: the tiller is pushed to starboard (-x), the leg pushes the stern the other way.
+      // Toward port it stops short of the angler's hip (they sit on the port side of the tiller).
+      const want = Math.min(0.08, -turn * 0.45);
+      swing += (want - swing) * Math.min(1, dt * 4);
       if (steer) steer.rotation.y = swing;
     },
   };
