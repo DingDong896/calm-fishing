@@ -39,6 +39,7 @@ export function createWorld(scene, renderer) {
     scenery,
     wildlife,
     cameraPos: null, // set by main.js so wildlife can skip far-away creatures
+    playerPos: null, // set by main.js so grass bends around the player
     house,
     /** Register fn(dt, t) to run every frame after the built-in world parts. Returns a remove function. */
     addUpdater(fn) {
@@ -46,7 +47,7 @@ export function createWorld(scene, renderer) {
       return () => { const i = updaters.indexOf(fn); if (i >= 0) updaters.splice(i, 1); };
     },
     update(dt, t) {
-      water.userData.update(dt, t); causticUniforms.uTime.value = t; nature.update(dt, t); house.update(dt); scenery.update(dt, t); wildlife.update(dt, t, this.cameraPos || undefined);
+      water.userData.update(dt, t); causticUniforms.uTime.value = t; nature.update(dt, t, this.cameraPos || undefined, this.playerPos || undefined); house.update(dt); scenery.update(dt, t); wildlife.update(dt, t, this.cameraPos || undefined);
       for (let i = 0; i < updaters.length; i++) updaters[i](dt, t);
     },
   };

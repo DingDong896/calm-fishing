@@ -12,8 +12,8 @@ export class FishPreview {
   constructor() {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.toneMapping = THREE.NeutralToneMapping; // keeps colours true, unlike the muted film look of the world
+    this.renderer.toneMappingExposure = 0.88;
     this.renderer.setClearColor(0x000000, 0);
 
     this.scene = new THREE.Scene();
@@ -30,7 +30,7 @@ export class FishPreview {
     this.camera = new THREE.PerspectiveCamera(28, 1.6, 0.05, 20);
     this.models = new Map();
     this.shots = new Map();
-    this.silhouetteMat = new THREE.MeshBasicMaterial({ color: '#23343e' });
+    this.silhouetteMat = new THREE.MeshBasicMaterial({ color: '#14232d', toneMapped: false });
     this.current = null;
     this._raf = 0;
   }

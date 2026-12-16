@@ -104,7 +104,12 @@ function bodyRadius(s, sh) {
   return Math.max(r, 0.002);
 }
 
-export function createFishModel(fish, { transparent = false } = {}) {
+/**
+ * transparent: the body can be faded with setFishOpacity(), blended over what's behind it.
+ * hashed: it can be faded too, but every part stays a solid object (it thins out into fine grain instead).
+ *   The sea looks through the picture of the solid things below it, so a fish under it has to be one of them.
+ */
+export function createFishModel(fish, { transparent = false, hashed = false } = {}) {
   const look = fish.look || {};
   const sh = typeof look.shape === 'object' ? look.shape : SHAPES[look.shape] || SHAPES.torpedo;
   const fins = look.fins || {};
@@ -322,6 +327,10 @@ export function createFishModel(fish, { transparent = false } = {}) {
   finMat.opacity = finOpacity;
   if (fins.color && !getFinTexture()) finMat.color.set(fins.color);
   group.userData = { tail, body, mats: [bodyMat, finMat, irisMat, pupilMat, ...extraMats, ...extraWhip], finOpacity };
+  if (hashed) {
+    group.userData.hashed = true;
+    for (const m of group.userData.mats) { m.transparent = false; m.depthWrite = true; m.opacity = 1; }
+  }
   return group;
 }
 
@@ -654,6 +663,15 @@ export function animateFish(model, t, amount, freq = 9) {
 }
 
 export function setFishOpacity(model, a) {
+  if (model.userData.hashed) {
+    const fading = a < 0.99; // the grain is only needed while it fades
+    for (const m of model.userData.mats) {
+      if (m.alphaHash !== fading) { m.alphaHash = fading; m.needsUpdate = true; }
+      m.opacity = fading ? a : 1;
+    }
+    model.visible = a > 0.01;
+    return;
+  }
   const [bodyMat, finMat, iris, pupil, ...extra] = model.userData.mats;
   bodyMat.opacity = iris.opacity = pupil.opacity = a;
   for (const m of extra) m.opacity = a;

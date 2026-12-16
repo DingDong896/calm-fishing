@@ -4,9 +4,9 @@
  * Every pixel-ratio or size change (adaptive quality, the Resolution setting, window resize)
  * must go through setPixelRatio()/setSize() here, so that later full-screen passes (composer,
  * AO, reflection and wake targets) resize together with the canvas. Those passes register
- * through addResizeTarget() and, once a composer exists, setComposer().
+ * through addResizeTarget(); the post-processing chain is set by core/PostFX.js with setComposer().
  *
- * Default behaviour is exactly the old one: render(dt) = renderer.render(scene, camera).
+ * Without a composer (the Low preset), render(dt) = renderer.render(scene, camera).
  * Safe to import in Node (no DOM access at module top level).
  */
 import { Vector2 } from 'three';
@@ -21,7 +21,7 @@ export class RenderPipeline {
     this.renderer = renderer;
     this.scene = scene;
     this.camera = camera;
-    this.composer = null;            // e.g. a pmndrs EffectComposer (later milestones)
+    this.composer = null;            // the post-processing chain (render/passes/PostStack.js) or null
     this._targets = new Set();       // objects with setSize(w, h) in drawing-buffer pixels
     this._pr = renderer.getPixelRatio();
     this._updateStyle = true;
@@ -83,6 +83,16 @@ export class RenderPipeline {
   render(dt = 0) {
     if (this.composer) this.composer.render(dt);
     else this.renderer.render(this.scene, this.camera);
+  }
+
+  /**
+   * Compile the scene's shaders ahead of time for the way they will really be drawn: drawing into
+   * the composer's buffer needs different programs than drawing to the canvas.
+   */
+  compileAsync() {
+    const r = this.renderer, previous = r.getRenderTarget();
+    r.setRenderTarget(this.composer?.sceneTarget ?? null);
+    try { return r.compileAsync(this.scene, this.camera); } finally { r.setRenderTarget(previous); }
   }
 
   dispose() {

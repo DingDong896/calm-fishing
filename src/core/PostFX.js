@@ -1,43 +1,216 @@
 import * as THREE from 'three';
+import { Quality } from '../render/Quality.js';
+import { installFilmToneMapping } from '../render/passes/filmLook.js';
+import { installShadowCascade } from '../render/passes/shadowCascade.js';
+
+// both patch three's shared shader text, so they have to run before any material compiles
+const FILM_TONE_MAPPING = installFilmToneMapping();
+const WIDE_SHADOWS = installShadowCascade();
+
+/** Half-size in metres of the sharp shadow box, by shadow map size (about 3 cm per texel or finer). */
+const NEAR_HALF = { 1024: 22, 2048: 32, 4096: 46 };
+const PENUMBRA = 0.075;    // soft edge of the sharp shadows, in metres
+const WIDE_HALF = 80;      // the wide map covers this far from the island's centre
+const WIDE_SIZE = 2048;
+const SUN_DIST = 130;      // how far back the shadow cameras stand from what they look at
+
+const _x = new THREE.Vector3(), _y = new THREE.Vector3(), _c = new THREE.Vector3(), _fwd = new THREE.Vector3();
+const UP = new THREE.Vector3(0, 1, 0);
 
 /**
- * Rendering polish: soft sun shadows that follow the player.
+ * Rendering polish: sun shadows, the film look and the post-processing chain.
  *
- * (Bloom was tried and removed: the physically based sky is far brighter in raw
- * terms than lanterns or embers, so any brightness threshold that made the lights
- * glow also hazed the whole sky. Emissive materials already read as glowing.)
+ * Shadows: a sharp box around the player that moves with them, plus a wide map of the whole island
+ * that is redrawn only when something changed (trees, buildings) or the view moved a long way.
+ *
+ * Post-processing follows the `postfx` and `ao` settings. 'off' (Low) draws straight to the canvas,
+ * graded by the renderer's tone mapping; everything else loads render/passes/PostStack.js.
+ * Bloom only picks up real highlights (see BloomStage.js), so the bright sky stays clean.
  */
 export class PostFX {
   constructor(game) {
     this.game = game;
     const r = game.renderer;
+    r.toneMapping = FILM_TONE_MAPPING; // AgX with the game's grade
+    r.toneMappingExposure = 1;
     r.shadowMap.enabled = true;
     // PCFShadowMap: r0.187 removed PCFSoftShadowMap (WebGLShadowMap swaps it for PCF with a warning),
     // so this is the same look without the console warning. Softness comes from shadow.radius.
     r.shadowMap.type = THREE.PCFShadowMap;
+    this.sunDir = new THREE.Vector3(0, 1, 0);
     this._setupSunShadow();
+
+    this.stack = null;
+    this._queued = false;
+    this._job = 0;
+    this.ready = Promise.resolve(); // settles when the chain for the current settings is in place
+    // these run when the settings attach, and again on every change
+    Quality.on('postfx', () => this._queueStack(), { immediate: false });
+    Quality.on('ao', () => this._queueStack(), { immediate: false });
   }
+
+  // ------------------------------------------------------------------------- post-processing
+
+  /** Rebuild the chain once after a burst of setting changes (a preset changes both keys). */
+  _queueStack() {
+    if (this._queued) return;
+    this._queued = true;
+    this.ready = Promise.resolve().then(() => { this._queued = false; return this._buildStack(); });
+  }
+
+  async _buildStack() {
+    const job = ++this._job, { renderer, scene, camera, pipeline } = this.game;
+    const level = Quality.get('postfx'), ao = Quality.get('ao');
+    const key = level === 'off' ? 'off' : `${level}/${ao}`;
+    if (key === this._stackKey) return;
+    let stack = null;
+    if (level !== 'off') {
+      try {
+        const { PostStack } = await import('../render/passes/PostStack.js');
+        if (job !== this._job) return this.ready; // settings changed again while loading
+        stack = await PostStack.create(renderer, scene, camera, { level, ao, getSunDir: (out) => this.readSunDir(out) });
+      } catch (e) {
+        console.warn('Post-processing unavailable, drawing without it', e);
+      }
+      if (job !== this._job) { stack?.dispose(); return this.ready; }
+    }
+    const old = this.stack;
+    this.stack = stack;
+    this._stackKey = key;
+    pipeline.setComposer(stack);
+    old?.dispose();
+  }
+
+  // ------------------------------------------------------------------------- sun shadows
+
+  /** Direction from the ground to the sun, as the sky currently has it. */
+  readSunDir(out) { return out.copy(this.game.world.sunDir).normalize(); }
 
   _setupSunShadow() {
-    const sun = this.game.world.sun;
+    const { world, scene } = this.game;
+    const sun = world.sun;
+    this.readSunDir(this.sunDir);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
-    const c = sun.shadow.camera;
-    c.left = -32; c.right = 32; c.top = 32; c.bottom = -32; c.near = 1; c.far = 220;
-    sun.shadow.bias = -0.0004;
-    sun.shadow.normalBias = 0.03;
-    sun.shadow.radius = 3;
-    this.game.scene.add(sun.target);
-    this.sunDir = this.game.world.sunDir.clone().normalize();
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = SUN_DIST * 2;
+    sun.shadow.bias = -0.00018;
+    sun.shadow.normalBias = 0.035;
+    scene.add(sun.target);
+
+    if (!WIDE_SHADOWS) return;
+    // a black light that only carries the wide shadow map; it must come after the sun in the scene
+    const wide = new THREE.DirectionalLight(0x000000, 0);
+    wide.name = 'wide-shadow';
+    wide.castShadow = true;
+    wide.shadow.autoUpdate = false;
+    wide.shadow.mapSize.set(WIDE_SIZE, WIDE_SIZE);
+    wide.shadow.bias = -0.0006;
+    wide.shadow.normalBias = 0.12;
+    wide.shadow.radius = 1.6;
+    scene.add(wide, wide.target);
+    this.wide = wide;
+    this._wideAt = new THREE.Vector3(1e9, 0, 0); // camera position at the last redraw
+    this._wideDue = 0;                           // seconds until a requested redraw (0 = none waiting)
+    this._wideAge = 0;
+    this._muted = [];
+    this._lastT = 0;
+
+    // things that change what casts a shadow: redraw once their animation has finished
+    const later = () => this.refreshWideShadow(4.5);
+    const { forestry, structure, home, dockUpgrades } = this.game;
+    for (const s of [forestry, structure, home, dockUpgrades]) s?.subscribe?.(later);
+    this.refreshWideShadow(1);
   }
 
-  /** Keep the shadow box centred on the player, snapped to texels so edges don't shimmer. */
+  /** Ask for the island-wide shadow map to be redrawn, after `delay` seconds. */
+  refreshWideShadow(delay = 0.01) {
+    this._wideDue = this._wideDue > 0 ? Math.min(this._wideDue, delay) : delay;
+  }
+
+  /** Keep the sharp shadow box on the action, snapped to whole texels so edges don't shimmer. */
   followShadow(focus) {
-    const sun = this.game.world.sun;
-    const texel = 64 / 2048;
-    const fx = Math.round(focus.x / texel) * texel, fz = Math.round(focus.z / texel) * texel;
-    sun.target.position.set(fx, 0, fz);
-    sun.position.set(fx + this.sunDir.x * 100, this.sunDir.y * 100, fz + this.sunDir.z * 100);
+    const { world, camera } = this.game;
+    const sun = world.sun, sh = sun.shadow, cam = sh.camera;
+    this.readSunDir(this.sunDir);
+    const half = NEAR_HALF[sh.mapSize.x] || 32;
+    if (cam.right !== half) {
+      cam.left = cam.bottom = -half; cam.right = cam.top = half;
+      cam.updateProjectionMatrix();
+    }
+    const texel = (2 * half) / sh.mapSize.x;
+    sh.radius = PENUMBRA / texel;
+    // lean the box toward what the camera sees: less of it is wasted behind the player
+    camera.getWorldDirection(_fwd);
+    _fwd.y = 0;
+    _c.set(focus.x, 0, focus.z).addScaledVector(_fwd, half * 0.4);
+    this._place(sun, _c, SUN_DIST, texel);
+    if (this.wide) this._stepWide();
+  }
+
+  /** Aim a shadow light at `c`, moved to the nearest texel as seen from the sun. */
+  _place(light, c, dist, texel) {
+    const d = this.sunDir;
+    _x.crossVectors(UP, d).normalize();
+    _y.crossVectors(d, _x);
+    const px = Math.round(c.dot(_x) / texel) * texel - c.dot(_x);
+    const py = Math.round(c.dot(_y) / texel) * texel - c.dot(_y);
+    c.addScaledVector(_x, px).addScaledVector(_y, py);
+    light.target.position.copy(c);
+    light.position.copy(c).addScaledVector(d, dist);
+    light.target.updateMatrixWorld();
+    light.updateMatrixWorld();
+  }
+
+  /** Runs every frame: redraws the wide map when it's due, on a frame of its own. */
+  _stepWide() {
+    const { renderer, world, camera } = this.game;
+    const sun = world.sun, wide = this.wide, sh = wide.shadow;
+    if (this._drewWide) { // the frame after a redraw: back to normal
+      this._drewWide = false;
+      sun.shadow.autoUpdate = true;
+      for (const o of this._muted) o.castShadow = true;
+      this._muted.length = 0;
+      renderer.shadowMap.needsUpdate = true;
+    }
+    if (wide.castShadow !== sun.castShadow) { // the Shadows setting was switched
+      wide.castShadow = wide.visible = sun.castShadow;
+      if (sun.castShadow) this.refreshWideShadow();
+    }
+    const now = performance.now() / 1000, dt = Math.min(0.1, now - this._lastT);
+    this._lastT = now;
+    if (!wide.castShadow) return;
+    this._wideAge += dt;
+    // trees swap detail with distance, so a long walk or sail is worth a redraw too
+    if (this._wideDue <= 0 && this._wideAge > 10 && this._wideAt.distanceToSquared(camera.position) > 35 * 35) this.refreshWideShadow();
+    if (this._wideDue <= 0) return;
+    this._wideDue -= dt;
+    if (this._wideDue > 0) return;
+
+    this._wideDue = 0;
+    this._wideAge = 0;
+    this._wideAt.copy(camera.position);
+    // seen from the sun the flat island is squashed vertically, so the box can be too
+    const tall = Math.min(WIDE_HALF, WIDE_HALF * Math.max(0.2, this.sunDir.y) + 14);
+    const cam = sh.camera;
+    cam.left = -WIDE_HALF; cam.right = WIDE_HALF; cam.top = tall; cam.bottom = -tall;
+    cam.near = 1; cam.far = 400;
+    cam.updateProjectionMatrix();
+    this._place(wide, _c.set(0, 0, 0), 200, 0.1);
+    // this frame draws only the wide map, without the things that wander about
+    for (const root of this._movers()) {
+      root?.traverse?.((o) => { if (o.castShadow && !o.isLight) { o.castShadow = false; this._muted.push(o); } });
+    }
+    sun.shadow.autoUpdate = false;
+    sh.needsUpdate = true;
+    renderer.shadowMap.needsUpdate = true;
+    this._drewWide = true;
+  }
+
+  /** Objects that move around, so they must not leave a shadow behind in the wide map. */
+  _movers() {
+    const g = this.game;
+    return [g.modes?.get('shore')?.player?.object, g.modes?.get('boat')?.boat, g.world.ferry?.group, g.world.ferry?.crate];
   }
 
   /** Mark meshes to cast/receive shadows (call after building things). */

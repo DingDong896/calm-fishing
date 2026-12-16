@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { createFishModel, animateFish, setFishOpacity, fishDisplayLength } from './fishModel.js';
 import { heightAt } from '../world/terrain.js';
+import { waveAt } from '../world/waves.js';
+import { waterState } from '../world/Water.js';
 
 const DEPTH = -0.3;   // cruising depth under the surface
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -31,30 +33,44 @@ export class SwimmingFish {
     this.next = null;
     this.delay = 0;
     this.submerged = true;
-    // The fish is drawn just after the water surface so its real colours and markings show; this
-    // matching overlay gives it a light sea-green wash so it still reads as under the water.
+    // Two ways to show a fish under water, depending on how the sea is drawn (waterState.seeThrough):
+    //  - the sea looks through the solid scene below it: the fish is simply a solid object down there
+    //    and the water bends, dims and tints it
+    //  - simple see-through sea: the fish is drawn just after the surface so its colours and markings
+    //    show, and this matching overlay gives it a light sea-green wash so it still reads as under water
     this.shadowMat = new THREE.MeshBasicMaterial({
       color: '#1f7a86', transparent: true, opacity: 0.3, depthWrite: false,
     });
   }
 
   _useModel(fish, sizeCm) {
-    if (this.model) this.model.visible = false;
-    let m = this.models.get(fish.id);
+    this.fish = fish;
+    this.solid = waterState.seeThrough;
+    const key = `${fish.id}/${this.solid ? 'solid' : 'overlay'}`;
+    let m = this.models.get(key);
     if (!m) {
-      m = createFishModel(fish, { transparent: true });
-      // draw after the (transparent) water so the detail isn't lost under it
-      m.traverse((o) => { o.renderOrder = 1; });
-      const sh = createFishModel(fish);
-      sh.traverse((o) => { if (o.isMesh) { o.material = this.shadowMat; o.renderOrder = 2; } });
-      m.userData.shadow = sh;
-      this.models.set(fish.id, m);
-      this.root.add(m, sh);
+      if (this.solid) {
+        m = createFishModel(fish, { hashed: true });
+        this.root.add(m);
+      } else {
+        m = createFishModel(fish, { transparent: true });
+        // draw after the (transparent) water so the detail isn't lost under it
+        m.traverse((o) => { o.renderOrder = 1; });
+        const sh = createFishModel(fish);
+        sh.traverse((o) => { if (o.isMesh) { o.material = this.shadowMat; o.renderOrder = 2; } });
+        m.userData.shadow = sh;
+        this.root.add(m, sh);
+      }
+      this.models.set(key, m);
     }
-    for (const other of this.models.values()) other.userData.shadow.visible = other === m;
+    for (const other of this.models.values()) {
+      other.visible = other === m;
+      if (other.userData.shadow) other.userData.shadow.visible = other === m;
+    }
     this.model = m;
     this.len = fishDisplayLength(sizeCm);
     this.root.scale.setScalar(this.len);
+    this.sizeCm = sizeCm;
   }
 
   /** Queue a fish to swim in. If one is still around it leaves first (delay seconds). */
@@ -106,6 +122,7 @@ export class SwimmingFish {
     }
     if (this.state === 'hidden') return;
     this.stateT += dt;
+    if (this.solid !== waterState.seeThrough) this._useModel(this.fish, this.sizeCm); // the Water setting changed
 
     const tg = this._tg;
     const mouthOff = this.len * 0.48;
@@ -171,13 +188,20 @@ export class SwimmingFish {
       if (this._d2(tg) < 0.35 && (this.state === 'dart' || this.state === 'lunge')) this.pos.lerp(tg, Math.min(1, dt * 10));
       else { this.pos.x += Math.sin(this.heading) * speed * dt; this.pos.z += Math.cos(this.heading) * speed * dt; }
     }
+    // big fish cruise lower, so their back fin stays under water; they come up for the bait
+    if (y <= DEPTH && this.state !== 'fight') {
+      const low = Math.min(DEPTH, 0.08 - this.len * 0.55);
+      y += Math.max(low, Math.min(DEPTH, heightAt(this.pos.x, this.pos.z) + this.len * 0.3)) - DEPTH;
+    }
     this.pos.y += (y + Math.sin(t * 1.4) * 0.03 - this.pos.y) * Math.min(1, dt * 4);
 
     this.root.position.copy(this.pos);
+    this.root.position.y += waveAt(this.pos.x, this.pos.z, t); // keep the same depth as the swell passes over
     this.root.rotation.set(0, this.heading, 0);
     this.root.visible = this.submerged;
     const a = Math.max(0, Math.min(1, this.alpha));
     animateFish(this.model, t, swim, freq);
+    if (this.solid) { setFishOpacity(this.model, a); return; }
     animateFish(this.model.userData.shadow, t, swim, freq);
     setFishOpacity(this.model, a * 0.95);
     this.shadowMat.opacity = a * 0.3; // the underwater wash; the fish's own colours and markings still show

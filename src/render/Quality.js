@@ -15,8 +15,8 @@ import { PRESETS } from '../core/Settings.js';
 export const TIERS = ['low', 'medium', 'high', 'ultra'];
 
 /**
- * The unified graphics keys (Appendix A.3) with their value per preset. Settings.js owns the real
- * PRESETS table; this copy is the fallback used until the Settings patch lands, and the reference
+ * The unified graphics keys with their value per preset. Settings.js owns the real
+ * PRESETS table; this copy is the fallback, and the reference
  * the test checks the patched table against. ('look' is not included: the photoreal look replaces
  * the cozy one, so there is no Classic option.)
  */
@@ -52,7 +52,7 @@ export function presetValue(tier, key) {
 }
 
 /**
- * View distance for both fog kinds. Linear Fog keeps today's exact formula (visuals unchanged);
+ * View distance for both fog kinds. Linear Fog fades from a quarter of the distance;
  * FogExp2 gets a density that reaches ~98% fog at the same distance: 1 - exp(-(d*density)^2) = 0.98.
  */
 export const EXP2_K = Math.sqrt(Math.log(50)); // ~1.978
@@ -60,7 +60,7 @@ export function applyViewDistance(fog, camera, v) {
   if (fog?.isFog) { fog.far = v; fog.near = Math.min(140, v * 0.25); }
   else if (fog?.isFogExp2) fog.density = EXP2_K / v;
   if (camera) {
-    camera.far = Math.max(600, v * 2.1);
+    camera.far = Math.max(1400, v * 2.1);
     camera.updateProjectionMatrix?.();
   }
 }

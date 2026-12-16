@@ -24,6 +24,7 @@ export class Forestry {
   constructor(game) {
     this.game = game;
     this.scenery = game.world.scenery;
+    this.scenery.setCamera?.(game.camera); // trees pick their level of detail for this view
     this.trees = this.scenery.trees;
     this.byId = new Map(this.trees.map((t) => [t.id, t]));
     const f = (game.save.data.forest ||= { trees: {} });

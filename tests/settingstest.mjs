@@ -28,7 +28,7 @@ ok(requiresReload('character', 'simple', 'realistic') && !requiresReload('charac
   const cam = { far: 0, n: 0, updateProjectionMatrix() { this.n++; } };
   const fog = { isFog: true, near: 140, far: 950 };
   applyViewDistance(fog, cam, 300);
-  ok(fog.far === 300 && fog.near === 75 && cam.far === 630 && cam.n === 1, 'Fog: far=v, near=min(140, v/4), camera far');
+  ok(fog.far === 300 && fog.near === 75 && cam.far === 1400 && cam.n === 1, 'Fog: far=v, near=min(140, v/4), camera far');
   applyViewDistance(fog, cam, 1400);
   ok(fog.far === 1400 && fog.near === 140 && cam.far === 2940, 'Fog: near capped at 140');
   const ex = { isFogExp2: true, density: 0.00025 };
@@ -36,7 +36,7 @@ ok(requiresReload('character', 'simple', 'realistic') && !requiresReload('charac
   ok(Math.abs(ex.density - EXP2_K / 550) < 1e-15 && !('far' in ex), 'FogExp2: density set, no near/far added');
   ok(Math.abs((1 - Math.exp(-((550 * ex.density) ** 2))) - 0.98) < 1e-9, 'FogExp2: ~98% fog at the view distance');
   applyViewDistance(null, cam, 300);
-  ok(cam.far === 630, 'no fog: camera still updated, no crash');
+  ok(cam.far === 1400, 'no fog: camera still updated, no crash');
 }
 
 // registry with whatever Settings.js is in place (patched or not)

@@ -46,8 +46,6 @@ export class Game {
     this._pr = Math.min(this._prMax, 1.5);
     this.renderer.setPixelRatio(this._pr);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.42;
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();

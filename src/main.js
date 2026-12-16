@@ -17,7 +17,10 @@ import { VILLAGE } from './world/terrain.js';
 import { loadFishParts } from './fishing/fishModel.js';
 import { loadCharacterParts } from './player/Character.js';
 import { loadBoatParts } from './world/Boat.js';
-import { loadPalmParts } from './world/Scenery.js';
+import { loadSceneryParts } from './world/Scenery.js';
+import { loadTerrainTextures } from './world/terrainMaterial.js';
+import { ShadeExposure } from './render/ShadeExposure.js';
+import { Quality } from './render/Quality.js';
 import { loadAxeParts } from './player/Axe.js';
 import { startUpdateCheck } from './core/UpdateCheck.js';
 import { Settings } from './core/Settings.js';
@@ -27,13 +30,13 @@ import { WebGLRenderer } from 'three';
 import { initLoaders, onLoadProgress, beginLoadTask, resetLoadProgress } from './core/loadModel.js';
 
 // ---- boot order: settings -> renderer -> loaders -> preload -> game -> shader compile -> fade in
-// 1) settings first, so later milestones can pick what to download (e.g. `character`) and how to
-//    create the renderer (`postfx` decides antialias) before anything else exists
+// 1) settings first, so they can decide what to download and how the renderer is made
 const settings = new Settings();
+Quality.attach(settings);
 
 // 2) the renderer exists before the preload: KTX2 textures need detectSupport(renderer)
-//    (antialias stays on for now; once post-processing ships it follows settings.get('postfx'))
-const renderer = new WebGLRenderer({ antialias: true });
+//    (with the film look on, the composer does the anti-aliasing instead of the canvas)
+const renderer = new WebGLRenderer({ antialias: settings.get('postfx') === 'off' });
 await initLoaders(renderer);
 
 // the loading bar follows the real downloads (and the shader compile below)
@@ -46,11 +49,11 @@ const stopProgress = onLoadProgress(({ fraction }) => {
   loadingBar?.setAttribute('aria-valuenow', String(pct));
 });
 
-// 3) the Blender-made fish, angler, boats, palms and axe load before anything builds them
-//    (every preset needs all of these today; preset-dependent files get skipped here later)
+// 3) the Blender-made fish, angler, boats, plants, axe and ground textures load before
+//    anything builds them
 // the shader step is registered up front so the bar never jumps back after the downloads finish
 const shaderTask = beginLoadTask('shaders');
-await Promise.all([loadFishParts(), loadCharacterParts(), loadBoatParts(), loadPalmParts(), loadAxeParts()]);
+await Promise.all([loadFishParts(), loadCharacterParts(), loadBoatParts(), loadSceneryParts(), loadAxeParts(), loadTerrainTextures()]);
 
 // 4) the game, on the renderer made above
 const game = new Game(document.body, renderer);
@@ -60,6 +63,7 @@ game.world.cameraPos = game.camera.position;
 setDockLevel(game.dockUpgrades?.level ?? 1);
 
 const shore = new ShoreMode(game);
+game.world.playerPos = shore.player.object.position;
 const boat = new BoatMode(game, shore);
 const gallery = new GalleryMode(game);
 const homeView = new HomeView(game);
@@ -164,6 +168,10 @@ game.updaters.push(() => {
   fx.followShadow(game.mode === gallery ? game.camera.position : p);
 });
 
+// the picture brightens a little under the trees, like eyes getting used to the shade
+const shade = new ShadeExposure(game);
+game.updaters.push((dt) => shade.update(dt));
+
 // compact controls help (H) instead of the long hint line
 const help = new ControlsHelp(game);
 game.updaters.push(() => help.update());
@@ -181,13 +189,16 @@ game.settings = settings;
 new SettingsScreen(game);
 applySettings(game, { ambience, rig: shore.rig });
 
+// the sky is ready before the fade-in, so it never pops in (a slow connection waits 8 s at most)
+await Promise.race([game.world.skyReady, new Promise((r) => setTimeout(r, 8000))]);
+
 // 5) compile the scene's shaders behind the loading screen (in parallel where the browser
 //    supports it). Never blocks the boot for long: a failure or a slow driver just falls back to
 //    compiling on the first frames, as before.
 {
   try {
     await Promise.race([
-      renderer.compileAsync(game.scene, game.camera),
+      fx.ready.then(() => game.pipeline.compileAsync()),
       new Promise((resolve) => setTimeout(resolve, 8000)),
     ]);
   } catch (e) {
