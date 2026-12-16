@@ -371,7 +371,7 @@ def _route(mat, which):
     if which == 'bsdf':
         nb.L.new(d['bsdf'].outputs[0], out.inputs['Surface'])
         return
-    v = d.get(which, 0.0 if which != 'albedo' else (0.5, 0.5, 0.5))
+    v = (1.0, 1.0, 1.0) if which == 'mask' else d.get(which, 0.0 if which != 'albedo' else (0.5, 0.5, 0.5))
     if isinstance(v, bpy.types.NodeSocket) and v.type == 'VALUE':
         v = nb.gray(v)
     elif not isinstance(v, bpy.types.NodeSocket):
@@ -412,12 +412,58 @@ def _img(name, size, data=False):
     return im
 
 
+def fill_empty(a, mask, grow=24, levels=12):
+    """Fill every texel outside mask (h, w) so filtering and mip levels never mix the background, or a
+    neighbouring island, into an island's edge. a: (h, w, c) float array, changed in place.
+      1. grow: grow each island outward one texel ring at a time (each new texel copies the texel of a
+         filled neighbour, i.e. its nearest island texel), so the texels next to an island always carry
+         that island's own colour; two islands only meet half way across the gap between them.
+      2. what is still empty after `grow` rings gets a pull-push fill (smooth averages of the islands)."""
+    h, w = mask.shape
+    src = np.where(mask, np.arange(h * w, dtype=np.int32).reshape(h, w), -1)
+    for _ in range(grow):
+        nxt = src.copy()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            s_ = np.roll(np.roll(src, dy, 0), dx, 1)
+            take = (nxt < 0) & (s_ >= 0)
+            nxt[take] = s_[take]
+        if (nxt == src).all():
+            break
+        src = nxt
+    m = src >= 0
+    new = m & ~mask
+    flat = a.reshape(h * w, -1)
+    a[new] = flat[src[new]]
+    if m.all():
+        return a
+    pyr = []
+    c, mm = a.copy(), m.astype(np.float32)
+    for _ in range(levels):                       # pull: masked averages down to coarse levels
+        pyr.append((c, mm))
+        hh, ww = mm.shape
+        if hh < 2 or ww < 2:
+            break
+        cw = (c * mm[..., None]).reshape(hh // 2, 2, ww // 2, 2, -1).sum((1, 3))
+        mw = mm.reshape(hh // 2, 2, ww // 2, 2).sum((1, 3))
+        c = cw / np.maximum(mw, 1e-6)[..., None]
+        mm = (mw > 0).astype(np.float32)
+    up = c
+    for c_, m_ in reversed(pyr):                  # push: holes take the next coarser level
+        hh, ww = m_.shape
+        if up.shape[0] != hh:
+            up = np.repeat(np.repeat(up, 2, 0), 2, 1)[:hh, :ww]
+        up = np.where(m_[..., None] > 0, c_, up)
+    a[~m] = up[~m]
+    return a
+
+
 def bake_atlas(objs, tag, size, out_dir, ao_dist=0.25, ao_samples=48, final_name=None, ao_strength=1.0,
-               flip_green=False, unwrap=True):
+               flip_green=False, unwrap=True, fill=False):
     """
     Bake every procedural material on objs into one atlas: <tag>_albedo.png, <tag>_orm.png (R occlusion,
     G roughness, B metallic) and <tag>_normal.png in out_dir. Then gives every object one glTF-ready
     material using them. Returns that material.
+    fill=True: the empty atlas space is filled outward from the islands (fill_empty), not left black.
     """
     os.makedirs(out_dir, exist_ok=True)
     if unwrap:
@@ -444,18 +490,22 @@ def bake_atlas(objs, tag, size, out_dir, ao_dist=0.25, ao_samples=48, final_name
 
     set_active(objs[0], objs[1:])
     res = {}
-    for ch, kind, data in (('albedo', 'EMIT', False), ('rough', 'EMIT', True), ('metal', 'EMIT', True),
-                           ('normal', 'NORMAL', True), ('ao', 'AO', True)):
+    passes = (('albedo', 'EMIT', False), ('rough', 'EMIT', True), ('metal', 'EMIT', True),
+              ('normal', 'NORMAL', True), ('ao', 'AO', True))
+    if fill:
+        passes = (('mask', 'EMIT', True),) + passes
+    for ch, kind, data in passes:
         img = _img(f'{tag}_{ch}', size, data)
         target(img)
         for mat in mats:
             _route(mat, 'bsdf' if kind != 'EMIT' else ch)
-        sc.cycles.samples = ao_samples if kind == 'AO' else 4
+        sc.cycles.samples = ao_samples if kind == 'AO' else (1 if ch == 'mask' else 4)
         if kind == 'AO':
             sc.world.light_settings.distance = ao_dist
         print(f'[bake] {tag} {ch} {size}px ...', flush=True)
         set_active(objs[0], objs[1:])
-        bpy.ops.object.bake(type=kind, normal_space='TANGENT', margin=sc.render.bake.margin,
+        mg = 0 if fill else sc.render.bake.margin      # with fill the margin is grown afterwards, per island
+        bpy.ops.object.bake(type=kind, normal_space='TANGENT', margin=mg,
                             margin_type='EXTEND', use_clear=True, use_selected_to_active=False)
         res[ch] = img
     for mat in mats:
@@ -466,6 +516,17 @@ def bake_atlas(objs, tag, size, out_dir, ao_dist=0.25, ao_samples=48, final_name
         a = np.empty(size * size * 4, dtype=np.float32)
         img.pixels.foreach_get(a)
         return a.reshape(size, size, 4)
+
+    if fill:
+        mask = px(res.pop('mask'))[..., 0] > 0.5
+        print(f'[bake] {tag} islands cover {mask.mean() * 100:.1f} % of the atlas; filling the rest', flush=True)
+        keys = list(res)
+        a = np.concatenate([px(res[k])[..., :3] for k in keys], -1)
+        fill_empty(a, mask)
+        for i, k in enumerate(keys):
+            p_ = px(res[k])
+            p_[..., :3] = a[..., 3 * i:3 * i + 3]
+            res[k].pixels.foreach_set(p_.ravel())
 
     ao = px(res['ao'])[..., 0]
     if ao_strength != 1.0:

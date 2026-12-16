@@ -639,6 +639,52 @@ def make_boots():
 BOOTC = {}
 boots = make_boots()
 print('[boots] verts', len(boots.data.vertices), flush=True)
+TROUSER_HEM = 0.205             # the hem rests on the boot shaft; the boot's upper shows below it
+
+
+def taper_trousers():
+    """Narrow the lower legs onto the boot shafts (no flare): below the calf every trouser vertex is pulled
+    in toward the leg line to the boot's own radius in that direction plus a little ease, then the legs are
+    cut at TROUSER_HEM so the laced upper of each boot shows."""
+    NA, Z0, Z1 = 24, TROUSER_HEM - 0.03, 0.42
+    prof = {}
+    for v in boots.data.vertices:
+        c = v.co
+        if not (Z0 - 0.01 < c.z < BOOT_TOP - 0.004):
+            continue
+        s = 'Left' if c.x > 0 else 'Right'
+        r, n, t = radial_from(c, H[f'{s}Leg'], H[f'{s}Foot'])
+        a = int((math.atan2(n.y, n.x) + math.pi) / (2 * math.pi) * NA) % NA
+        prof[(s, a)] = max(prof.get((s, a), 0.0), r)
+    moved = 0
+    for v in trousers.data.vertices:
+        c = v.co
+        if c.z > Z1:
+            continue
+        s = 'Left' if c.x > 0 else 'Right'
+        r, n, t = radial_from(c, H[f'{s}Leg'], H[f'{s}Foot'])
+        a = int((math.atan2(n.y, n.x) + math.pi) / (2 * math.pi) * NA) % NA
+        rb = max(prof.get((s, (a + k) % NA), 0.0) for k in (-1, 0, 1))
+        if rb <= 0:
+            continue
+        # ease above the boot: 9 mm over the shaft, widening smoothly to the trouser's own cut at the calf
+        f = max(0.0, min(1.0, (Z1 - c.z) / (Z1 - BOOT_TOP)))
+        f = f * f * (3 - 2 * f)
+        want = rb + 0.009 + 0.012 * (1 - f)
+        if r > want:
+            nr = r + (want - r) * f
+            c2 = c - n * (r - nr)
+            v.co = c2
+            moved += 1
+    bm = bmesh.new()
+    bm.from_mesh(trousers.data)
+    bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:], plane_co=(0, 0, TROUSER_HEM), plane_no=(0, 0, 1), clear_inner=True)
+    bm.to_mesh(trousers.data)
+    bm.free()
+    print(f'[trousers] tapered {moved} verts onto the boots, hem at {TROUSER_HEM}', flush=True)
+
+
+taper_trousers()
 
 GARMENTS = [jacket, collar, hood, trousers, boots]
 for ob in GARMENTS:           # the shells inherited the skin's custom normals (they would draw nipples on the jacket)
@@ -703,11 +749,20 @@ def fold_jacket(co, nrm):
     r, n, t = radial_from(co, a, w)
     if abs(co.x) > abs(a.x) + 0.01 and t > 0.0:
         L = (w - a).length * t
-        elbow = math.exp(-((t - 0.52) / 0.13) ** 2)
+        elbow = math.exp(-((t - 0.52 + 0.04 * mnoise.noise(co * 3.0 + Vector((5, 2, 1)))) / 0.14) ** 2)
         wrist = max(0.0, min(1.0, (t - 0.78) / 0.15))
         inner = 0.45 + 0.55 * max(0.0, -n.z)
-        ring = (0.5 + 0.5 * math.sin(L * 2 * math.pi / 0.042 + ph)) * (0.35 + 0.65 * max(0.0, mnoise.noise(co * 4.0 + Vector((3, 1, 7))) + 0.4))
-        sag = 0.007 * max(0.0, -n.z) * (1 - wrist)
+        # folds wrap the arm at a slant that changes along it (angle around the arm feeds the phase), the
+        # spacing stretches and squeezes (warped distance along the arm), and each ring breaks up and fades
+        # (ridged noise), so no two folds repeat
+        ang = math.atan2(n.y, n.z)
+        slant = 0.6 + 0.5 * mnoise.noise(Vector((L * 9.0, 1.7, 3.3 if s == 'Left' else 8.1)))
+        Lw = L + 0.014 * mnoise.noise(co * 11.0 + Vector((1, 9, 4))) + 0.008 * math.sin(ang) * slant
+        period = 0.036 + 0.014 * (0.5 + 0.5 * mnoise.noise(Vector((L * 6.0, 4.2, 0.5 if s == 'Left' else 6.5))))
+        ring = 0.5 + 0.5 * math.sin(Lw * 2 * math.pi / period + ph)
+        broken = max(0.0, min(1.0, 0.25 + 1.1 * (ridged(co * 7.0 + Vector((2, 5, 3))) - 0.35)))
+        ring *= (0.3 + 0.7 * broken) * (0.35 + 0.65 * max(0.0, mnoise.noise(co * 4.0 + Vector((3, 1, 7))) + 0.4))
+        sag = 0.007 * max(0.0, -n.z) * (1 - wrist) * (0.7 + 0.6 * max(0.0, mnoise.noise(co * 5.0)))
         return ring * (0.0015 + 0.009 * elbow * inner + 0.007 * wrist) + sag
     below = max(0.0, min(1.0, (CHEST_Z - co.z) / 0.25))
     drape = 0.5 + 0.5 * math.sin(co.x * 2 * math.pi / 0.085 + ph + (2.0 if co.y > H['Spine'].y else 0.0))
@@ -720,10 +775,10 @@ def fold_jacket(co, nrm):
 
 def fold_trousers(co, nrm):
     knee = math.exp(-((co.z - H['LeftLeg'].z) / 0.07) ** 2)
-    ankle = max(0.0, min(1.0, (0.3 - co.z) / 0.18))
+    ankle = math.exp(-((co.z - TROUSER_HEM - 0.05) / 0.05) ** 2)   # a soft stack just above the boot
     hz = ridged(Vector((co.z / 0.028, math.atan2(co.y, co.x) * 0.6, 2.2 if co.x > 0 else 6.6))) ** 3
     v = ridged(Vector((co.x / 0.05, co.z / 0.3, 4.4 + co.y * 4))) ** 3
-    return hz * (0.007 * knee + 0.014 * ankle) + v * 0.005
+    return hz * (0.007 * knee + 0.006 * ankle) + v * 0.005 * (1 - 0.6 * ankle)
 
 
 def fold_hood(co, nrm):
@@ -961,6 +1016,15 @@ def skin_mat(nb):
     hand = nb.smooth(Z, 1.2, 1.15)
     g = nb.clamp01(nb.mul(nb.sub(1.0, nb.ao(0.012, samples=12)), 1.6))
     col = nb.mixc(nb.mul(nb.mul(g, hand), 0.35), col, (0.16, 0.11, 0.08))
+    # face: a little baked shading so it still reads with flat lighting (Low has no AO and no grade):
+    # cavities (eye sockets, nostrils, lip and ear creases) a warm darker tone, broad occlusion under the
+    # brow, nose and jaw softer still, and the whole face a touch deeper in tone
+    face = nb.smooth(Z, COLLAR_TOP - 0.06, COLLAR_TOP - 0.02)
+    cav = nb.clamp01(nb.mul(nb.sub(1.0, nb.ao(0.012, samples=16)), 1.4))
+    broad = nb.clamp01(nb.mul(nb.sub(1.0, nb.ao(0.045, samples=16)), 1.1))
+    col = nb.mixc(nb.mul(face, 0.1), col, nb.mulc(col, (0.78, 0.66, 0.6)))
+    col = nb.mixc(nb.mul(nb.mul(broad, face), 0.3), col, nb.mulc(col, (0.62, 0.5, 0.45)))
+    col = nb.mixc(nb.mul(nb.mul(cav, face), 0.45), col, nb.mulc(col, (0.45, 0.32, 0.28)))
     rough = nb.clamp01(nb.sub(0.62, nb.mul(spec, 0.35)))
     return dict(albedo=col, rough=rough, metal=0.0, normal=nb.tex(SKIN_N, uv, data=True), normal_uv='UVMap',
                 normal_strength=0.8, height=None)
@@ -991,7 +1055,9 @@ def jacket_mat(nb, hood_part=False):
     base = (0.018, 0.026, 0.042)                               # dark navy rain shell
     col = nb.mulc(base, lum)
     col = nb.mulc(col, nb.gray(nb.lin(nb.noise(P, 3.0, 3.0), 0.3, 0.7, 0.9, 1.08)))
-    rough = nb.add(0.6, nb.mul(nb.sub(rgh, 0.5), 0.2))          # matte waxed cotton, not a glossy shell
+    # matte waxed cotton: high roughness with a slow, uneven variation (worn wax), never a plastic sheen
+    rough = nb.add(0.8, nb.mul(nb.sub(rgh, 0.5), 0.16))
+    rough = nb.add(rough, nb.mul(nb.sub(nb.noise(P, 9.0, 3.0), 0.5), 0.12))
     h = None
     if not hood_part:
         # front zip and storm flap, side seams, pockets with flaps, hem band, cuffs
@@ -1021,12 +1087,12 @@ def jacket_mat(nb, hood_part=False):
     up = nb.smooth(nb.vm('DOT_PRODUCT', N, (0, 0, 1)), 0.2, 0.8)
     wet = nb.mul(nb.mul(nb.smooth(nb.noise(P, 5.0, 3.0), 0.45, 0.62), up), 0.9)
     col = nb.mixc(nb.mul(wet, 0.25), col, nb.mulc(col, (0.7, 0.72, 0.74)))
-    rough = nb.mixf(nb.mul(wet, 0.5), rough, 0.48)
+    rough = nb.mixf(nb.mul(wet, 0.5), rough, 0.66)
     g = nb.clamp01(nb.mul(nb.sub(1.0, nb.ao(0.05, samples=12)), 1.3))
     col = nb.mixc(nb.mul(g, 0.4), col, (0.01, 0.012, 0.016))
     salt = nb.mul(nb.smooth(nb.noise(P, 28.0, 4.0), 0.68, 0.78), 0.25)
     col = nb.mixc(salt, col, (0.09, 0.095, 0.1))
-    return dict(albedo=col, rough=rough, metal=0.0, height=h, normal=nrm, normal_uv='UVMap', normal_strength=1.0)
+    return dict(albedo=col, rough=nb.clamp01(rough), metal=0.0, height=h, normal=nrm, normal_uv='UVMap', normal_strength=1.0)
 
 
 def trousers_mat(nb):
@@ -1144,14 +1210,81 @@ for ob in OPAQUE:
     k = BOOST[ob.name]
     for l in ob.data.uv_layers['atlas'].data:
         l.uv = l.uv * k
+
+
+def split_long_islands(objs, layer='atlas'):
+    """Long thin islands (the rims of hems and cuffs, cords) set the packer's scale: one strip as long as
+    the atlas leaves most of it empty. Cut each into pieces along its main axis so everything packs tighter."""
+    islands = []
+    for ob in objs:
+        bm = bmesh.new()
+        bm.from_mesh(ob.data)
+        uvl = bm.loops.layers.uv[layer]
+        bm.faces.ensure_lookup_table()
+        par = list(range(len(bm.faces)))
+
+        def find(i):
+            while par[i] != i:
+                par[i] = par[par[i]]
+                i = par[i]
+            return i
+        for e in bm.edges:
+            lf = e.link_faces
+            if len(lf) != 2:
+                continue
+            f0, f1 = lf
+            ok = True
+            for v in e.verts:
+                u0 = next(l[uvl].uv for l in f0.loops if l.vert == v)
+                u1 = next(l[uvl].uv for l in f1.loops if l.vert == v)
+                if (u0 - u1).length > 1e-5:
+                    ok = False
+            if ok:
+                par[find(f0.index)] = find(f1.index)
+        groups = {}
+        for f in bm.faces:
+            groups.setdefault(find(f.index), []).append(f)
+        islands.append((ob, bm, uvl, list(groups.values())))
+    area = 0.0
+    for ob, bm, uvl, gs in islands:
+        for f in bm.faces:
+            uv = [l[uvl].uv for l in f.loops]
+            area += 0.5 * abs(sum(uv[i].x * uv[i - 1].y - uv[i - 1].x * uv[i].y for i in range(len(uv))))
+    side = math.sqrt(area)
+    cut = 0.0
+    for ob, bm, uvl, gs in islands:
+        for fs in gs:
+            pts = np.array([tuple(l[uvl].uv) for f in fs for l in f.loops])
+            c = pts.mean(0)
+            _, _, vt = np.linalg.svd(pts - c, full_matrices=False)
+            ax = vt[0]
+            pr = (pts - c) @ ax
+            L = pr.max() - pr.min()
+            pw = (pts - c) @ vt[1]
+            Wd = pw.max() - pw.min()
+            if ob.name in ('skin', 'eyes') or L < 0.3 * side or L < 5.0 * Wd:   # only long thin strips
+                continue
+            nbin = int(math.ceil(L / (0.12 * side)))
+            for f in fs:
+                fc = np.mean([tuple(l[uvl].uv) for l in f.loops], 0)
+                k = min(nbin - 1, int((float((fc - c) @ ax) - pr.min()) / L * nbin))
+                for l in f.loops:
+                    l[uvl].uv = l[uvl].uv + Vector((0.003 * k, 0.0))
+            cut += 1
+        bm.to_mesh(ob.data)
+        bm.free()
+    print(f'[atlas] long islands cut into pieces: {cut}', flush=True)
+
+
+split_long_islands(OPAQUE)
 set_active(OPAQUE[0], OPAQUE[1:])
 bpy.ops.object.mode_set(mode='EDIT')
 bpy.ops.mesh.select_all(action='SELECT')
 bpy.ops.uv.select_all(action='SELECT')
 try:                     # everything into the 0..1 tile (islands that start elsewhere must not land in other tiles)
-    bpy.ops.uv.pack_islands(udim_source='ACTIVE_UDIM', rotate=True, scale=True, margin_method='FRACTION', margin=0.003, shape_method='CONCAVE')
+    bpy.ops.uv.pack_islands(udim_source='ACTIVE_UDIM', rotate=True, scale=True, margin_method='FRACTION', margin=0.008, shape_method='CONCAVE')
 except TypeError:
-    bpy.ops.uv.pack_islands(rotate=True, margin=0.003)
+    bpy.ops.uv.pack_islands(rotate=True, margin=0.008)
 bpy.ops.object.mode_set(mode='OBJECT')
 lo = min(min(l.uv.x for l in ob.data.uv_layers['atlas'].data) for ob in OPAQUE)
 hi = max(max(l.uv.x for l in ob.data.uv_layers['atlas'].data) for ob in OPAQUE)
@@ -1167,7 +1300,7 @@ if lo < -0.001 or lo2 < -0.001 or hi > 1.001 or hi2 > 1.001:      # the packer o
 
 # bake in the rest pose
 rig.data.pose_position = 'REST'
-fm = bake_atlas(OPAQUE, 'angler', SIZE, OUT, ao_dist=0.12, ao_samples=32, final_name='angler_mat', unwrap=False)
+fm = bake_atlas(OPAQUE, 'angler', SIZE, OUT, ao_dist=0.12, ao_samples=32, final_name='angler_mat', unwrap=False, fill=True)
 fm.use_backface_culling = False
 for ob in OPAQUE:
     uvs = ob.data.uv_layers
@@ -1578,6 +1711,11 @@ def run(t):
 
 SEAT_CONTACT = 0.78
 SIT = {'hips': (0.0, -0.08, -0.02)}
+# skiff (measured in the game): seat contact 0.407 and floor 0.06 above the boat origin, so the floor is
+# 0.347 below the seat contact. The sit clips put the lowest point of both boot soles flat on it, 4 mm into
+# it so no gap can open from any angle (solved below against the posed mesh, not guessed from the bones).
+FLOOR_SIT = SEAT_CONTACT - 0.347 - 0.004
+FOOT_ADJ = {'Left': 0.0, 'Right': 0.0}
 TILLER = (-0.27, SEAT_CONTACT + (0.666 - 0.407), 0.11)
 
 
@@ -1588,7 +1726,8 @@ def sit_base(t, w):
                   'Head': (-8 + 2 * math.sin(w * 0.5), 9 * math.sin(w * 0.5 + 0.7), 0),
                   'LeftShoulder': (0, 0, -3), 'RightShoulder': (0, 0, 3)}, ik={}, abs={})
     for sx, key, foot in ((1, 'L_leg', 'LeftFoot'), (-1, 'R_leg', 'RightFoot')):
-        s['ik'][key] = dict(target=(0.15 * sx, SEAT_CONTACT - 0.347 + FOOT_H, 0.42), pole=(0.25 * sx, 0.8, 1.0))
+        side = 'Left' if sx > 0 else 'Right'
+        s['ik'][key] = dict(target=(0.15 * sx, SEAT_CONTACT - 0.347 + FOOT_H + FOOT_ADJ[side], 0.42), pole=(0.25 * sx, 0.8, 1.0))
         s['abs'][foot] = (0, 9 * sx, 0)
     return s
 
@@ -1664,13 +1803,38 @@ def seat_low():
     return min(zs) if zs else None
 
 
-for it in range(3):
+# feet planted: the lowest sole point of each boot exactly on the floor, both sit clips, every phase
+SOLES = {sd: [v.index for v in angler.data.vertices if v.co.z < 0.03 and (v.co.x > 0) == (sd == 'Left')] for sd in ('Left', 'Right')}
+
+
+def sole_low(fn, t):
+    apply_pose(solve(fn(t)))
+    bpy.context.view_layer.update()
+    ev = angler.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    m = ev.to_mesh()
+    low = {sd: min(m.vertices[i].co.z for i in idx) for sd, idx in SOLES.items()}
+    ev.to_mesh_clear()
+    return low
+
+
+# seat and feet together: lowering the pelvis onto the bench and putting the soles on the floor move
+# each other a little (the thighs tilt), so both are corrected in turn until both hold
+for it in range(8):
     lowz = seat_low()
-    print('[sit] lowest under the pelvis', round(lowz, 4), 'hips', SIT['hips'], flush=True)
     dz = SEAT_CONTACT - lowz
     SIT['hips'] = (SIT['hips'][0], SIT['hips'][1] + dz, SIT['hips'][2])
-    if abs(dz) < 0.002:
+    low = sole_low(sit, 0.0)
+    for sd in ('Left', 'Right'):
+        FOOT_ADJ[sd] += FLOOR_SIT - low[sd]
+    print('[sit] lowest under the pelvis', round(lowz, 4), 'soles', {k: round(v, 4) for k, v in low.items()}, 'floor', round(FLOOR_SIT, 3),
+          'hips', tuple(round(c, 4) for c in SIT['hips']), 'feet', {k: round(v, 4) for k, v in FOOT_ADJ.items()}, flush=True)
+    if abs(dz) < 0.0015 and max(abs(FLOOR_SIT - low[sd]) for sd in low) < 0.0015:
         break
+print('[sit] seat contact', round(seat_low(), 4), 'want', SEAT_CONTACT, flush=True)
+for fn in (sit, sit_tiller):
+    for t in (0.0, 1.0, 2.0, 3.0):
+        low = sole_low(fn, t)
+        print(f'[sit] check {fn.__name__} t={t}: soles', {k: round(v - FLOOR_SIT, 4) for k, v in low.items()}, '(above the floor)', flush=True)
 
 CLIPS = [('idle', 120, idle), ('walk', round(WALK_T * FPS), walk), ('run', round(RUN_T * FPS), run), ('sit', 120, sit),
          ('sit_tiller', 120, sit_tiller), ('cast', 39, cast), ('reel', 24, reel), ('chop', 24, chop)]
