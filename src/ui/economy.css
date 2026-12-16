@@ -78,3 +78,16 @@
 .eco-cookrow { display: flex; gap: 6px; flex-wrap: wrap; }
 .eco-cookrow .tk-btn small { opacity: .8; font-size: 11px; }
 .eco-wood { font-size: 13px; color: #7a6548; margin-bottom: 8px; }
+
+/* live update banner (src/core/UpdateCheck.js) */
+.update-banner {
+  position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 90;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 10px 20px; border: 0; border-radius: 14px; cursor: pointer;
+  background: #fff6e2; color: #2f5d4a; font: 14px system-ui, sans-serif;
+  box-shadow: 0 6px 20px rgba(30, 60, 70, .25); animation: update-in .5s ease;
+}
+.update-banner b { font-size: 15px; }
+.update-banner span { font-size: 12px; opacity: .75; }
+.update-banner:hover { background: #fff; }
+@keyframes update-in { from { opacity: 0; transform: translate(-50%, -12px); } }

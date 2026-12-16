@@ -17,6 +17,7 @@ import { VILLAGE } from './world/terrain.js';
 import { loadFishParts } from './fishing/fishModel.js';
 import { loadCharacterParts } from './player/Character.js';
 import { loadBoatParts } from './world/Boat.js';
+import { startUpdateCheck } from './core/UpdateCheck.js';
 
 
 // the Blender-made fish bodies and fins (public/models/fish_parts.glb) load before anything builds a fish
@@ -162,3 +163,4 @@ game.start();
 }
 
 window.game = game; // handy for poking around in the browser console
+startUpdateCheck(); // live updates: tells players when a new version has gone live
