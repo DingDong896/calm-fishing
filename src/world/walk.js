@@ -1,4 +1,4 @@
-import { heightAt } from './terrain.js';
+import { heightAt, GARDEN_PLOTS, GARDEN_BED } from './terrain.js';
 import { onDock, DOCK } from './Dock.js';
 import { HOUSE } from './houseSpot.js';
 import { OBSTACLES } from './Scenery.js';
@@ -46,10 +46,18 @@ export function hitsScenery(x, z) {
   return pineObstacleAt(x, z);
 }
 
+/** The village garden beds are solid: you tend them from the edge (a little room for the body). */
+const BED_HALF = GARDEN_BED / 2 + 0.2;
+export function inGardenBed(x, z) {
+  for (const p of GARDEN_PLOTS) if (Math.abs(x - p.x) < BED_HALF && Math.abs(z - p.z) < BED_HALF) return true;
+  return false;
+}
+
 export function isWalkable(x, z) {
   if (wallBlocks(x, z)) return false;
   if (hitsScenery(x, z)) return false;
   if (built.blocks(x, z)) return false;
+  if (inGardenBed(x, z)) return false;
   if (inHouse(x, z)) return !furnitureBlocks(x, z);
   return onDock(x, z) || onJetty(x, z) || heightAt(x, z) > -0.45;
 }

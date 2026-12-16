@@ -24,6 +24,10 @@ export const COVE = { x: -39, z: -10, r: 14 };
 export const REEF = { x: 92, z: 18, r: 18 };
 /** A levelled terrace above the spawn beach for the village (market, kitchen, garden). */
 export const VILLAGE = { x: -4, z: 15, r: 12, h: 2.7 };
+/** The six raised garden beds on the terrace (centres; each bed is GARDEN_BED metres square, unrotated). */
+export const GARDEN_PLOTS = [];
+for (const z of [VILLAGE.z - 5.5, VILLAGE.z - 2.5]) for (const x of [VILLAGE.x - 3, VILLAGE.x, VILLAGE.x + 3]) GARDEN_PLOTS.push({ x, z });
+export const GARDEN_BED = 2.3;
 
 function smoothstep(a, b, x) {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));

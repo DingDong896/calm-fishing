@@ -195,7 +195,7 @@ export class ShoreMode {
     p.fishingActive = fsh.busy || fsh.charging;
     p.object.updateMatrixWorld(true);
     p.rodTip.getWorldPosition(this._tip);
-    this.fishing.update(dt, this.game.clock.elapsedTime, {
+    this.fishing.update(dt, this.game.elapsed, {
       tip: this._tip,
       origin: p.object.position,
       yaw: p.heading,

@@ -46,11 +46,13 @@ await initLoaders(renderer);
 const loadingBar = document.getElementById('loading-bar');
 const loadingFill = loadingBar?.firstElementChild;
 document.getElementById('loading')?.classList.add('has-progress');
-const stopProgress = onLoadProgress(({ fraction }) => {
-  const pct = Math.round(fraction * 100);
+let shownPct = 0; // never moves back when a late task (sky, terrain) joins the count
+const showProgress = (p) => {
+  const pct = shownPct = Math.max(shownPct, Math.min(100, Math.round(p)));
   if (loadingFill) loadingFill.style.width = `${pct}%`;
   loadingBar?.setAttribute('aria-valuenow', String(pct));
-});
+};
+const stopProgress = onLoadProgress(({ fraction }) => showProgress(fraction * 100));
 
 // 3) the Blender-made fish, angler, boats, plants, axe and ground textures load before
 //    anything builds them
@@ -193,6 +195,13 @@ game.settings = settings;
 new SettingsScreen(game);
 applySettings(game, { ambience, rig: shore.rig });
 
+// the last step (sky, then the shaders) can take several seconds with no downloads to show: name it
+// and let the bar keep creeping towards the end, so the loading screen never looks stuck
+const loadingNote = document.querySelector('#loading p');
+if (loadingNote) loadingNote.textContent = 'Preparing the sea…';
+const creepFrom = shownPct, creepStart = performance.now();
+const creep = setInterval(() => showProgress(creepFrom + (99 - creepFrom) * (1 - Math.exp(-(performance.now() - creepStart) / 4000))), 150);
+
 // the sky is ready before the fade-in, so it never pops in (a slow connection waits 8 s at most)
 await Promise.race([game.world.skyReady, new Promise((r) => setTimeout(r, 8000))]);
 
@@ -208,6 +217,7 @@ await Promise.race([game.world.skyReady, new Promise((r) => setTimeout(r, 8000))
   } catch (e) {
     console.warn('Shader pre-compile skipped', e);
   }
+  clearInterval(creep);
   shaderTask.end();
 }
 

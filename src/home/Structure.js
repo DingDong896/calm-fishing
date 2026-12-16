@@ -78,6 +78,14 @@ export class Structure {
   static onCottage(wx, wz, pad = 0.2) {
     return Math.abs(wx - HOUSE.x) < HOUSE.w / 2 + pad && Math.abs(wz - HOUSE.z) < HOUSE.d / 2 + 1.2 + pad;
   }
+  /**
+   * The way to the front door: a 2 m strip from the porch step straight out to the plot's south edge
+   * (plot cells x 11-12, z 12-15). Nothing that blocks walking may go there, nor a wall across it
+   * (walls along its sides are fine). Pieces already saved there still load: only new ones are refused.
+   */
+  static onDoorPath(wx, wz) {
+    return Math.abs(wx - HOUSE.x) < 0.95 && wz > HOUSE.z + HOUSE.d / 2 + 1.1;
+  }
 
   // ------------------------------------------------------------------ lookups
   _index() {
@@ -158,6 +166,7 @@ export class Structure {
         const [hx, hz] = k.split(',').map(Number);
         const cx = Math.floor(hx / 2), cz = Math.floor(hz / 2);
         if (hx < 0 || hz < 0 || cx >= PLOT.w || cz >= PLOT.d || !this.hasFloor(cx, cz)) return 'Furniture needs a floor under it';
+        if (FURN_OBJ(p.furn) && Structure.onDoorPath(PLOT.x0 + (hx + 0.5) / 2, PLOT.z0 + (hz + 0.5) / 2)) return 'Keep the way to the front door clear';
         if ((FURN_OBJ(p.furn) ? this.halfMap : this.rugMap).has(k)) return 'Something is already there';
         if (FURN_OBJ(p.furn) && this.at(cx, cz).decor) return 'Something is already there';
       }
@@ -169,6 +178,7 @@ export class Structure {
       if (!Structure.edgeInPlot(p)) return 'Outside your building plot';
       const [ax, az, bx, bz] = Structure.edgeEnds(p);
       if (Structure.onCottage((ax + bx) / 2, (az + bz) / 2, 0)) return 'The cottage is in the way';
+      if (Structure.onDoorPath((ax + bx) / 2, (az + bz) / 2)) return 'Keep the way to the front door clear';
       if (this.edge(p.x, p.z, p.d)) return 'There is already a wall there';
       if (this.isBlocked((ax + bx) / 2, (az + bz) / 2)) return 'A tree or rock is in the way: chop it first';
       return '';
@@ -176,6 +186,7 @@ export class Structure {
     if (p.x < 0 || p.z < 0 || p.x >= PLOT.w || p.z >= PLOT.d) return 'Outside your building plot';
     const c = Structure.cellCentre(p.x, p.z);
     if (Structure.onCottage(c.x, c.z, def.kind === 'roof' ? -0.6 : 0)) return 'The cottage is in the way';
+    if (def.kind !== 'roof' && Structure.onDoorPath(c.x, c.z)) return 'Keep the way to the front door clear'; // a roof overhead is fine
     const here = this.at(p.x, p.z);
     if (here[this._slot(p)]) return def.kind === 'floor' ? 'There is already a floor there' : def.kind === 'roof' ? 'There is already a roof there' : 'Something is already there';
     if (this.isBlocked(c.x, c.z)) return 'A tree or rock is in the way: chop it first';

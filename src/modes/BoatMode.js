@@ -110,6 +110,13 @@ export class BoatMode {
     this.shore.player.setSteering(false);
     setFishingFromBoat(false);
     this.shore.prompt.hide();
+    this._muteCastHint(false);
+  }
+
+  _muteCastHint(on) {
+    if (on === !!this._castHintMuted) return;
+    this._castHintMuted = on;
+    this.game.hud?.muteStatus?.(on);
   }
 
   /** Nearest spot within reach where the angler can stand: the dock first, then any beach. */
@@ -195,6 +202,8 @@ export class BoatMode {
       }
     } else if (!fishing.busy && Math.abs(this.speed) < 0.3) s.prompt.show('[Space] Cast · [F] Stand up and walk around');
     else s.prompt.hide();
+    // under way faster than a slow drift with no line out: "Hold Space to cast" would only be wrong
+    this._muteCastHint(!fishing.busy && !fishing.charging && Math.abs(this.speed) > 0.6);
 
     // fishing only while (nearly) stopped; casting while under way would tangle
     if (!fishing.busy && Math.abs(this.speed) > 0.6 && input.wasPressed('Space')) {

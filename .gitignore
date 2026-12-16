@@ -19,3 +19,6 @@ release/
 
 # big downloaded source assets (Poly Haven, ambientCG, ...); only processed outputs are committed
 assets_src/
+
+# Python caches (asset tools)
+__pycache__/

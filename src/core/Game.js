@@ -53,7 +53,8 @@ export class Game {
     // every size / pixel-ratio change and the final draw go through here (render/RenderPipeline.js)
     this.pipeline = new RenderPipeline(this.renderer, this.scene, this.camera);
     this.input = new Input(this.renderer.domElement);
-    this.clock = new THREE.Clock();
+    this.timer = new THREE.Timer(); // frame clock: dt and game time in seconds
+    this.elapsed = 0;                // game time at the current frame (seconds since the first frame)
 
     // Shared world: island, water, sky. Modes use it but don't own it.
     this.world = createWorld(this.scene, this.renderer);
@@ -189,11 +190,14 @@ export class Game {
   }
 
   start() {
-    let frame = 0;
+    let frame = 0, first = true;
     this.renderer.setAnimationLoop(() => {
-      const raw = this.clock.getDelta();
+      // the first frame has dt 0 and time 0 (as THREE.Clock did); after that the real gap, capped below
+      if (first) { first = false; this.timer.reset(); }
+      this.timer.update();
+      const raw = this.timer.getDelta();
       const dt = Math.min(raw, 0.1);
-      const t = this.clock.elapsedTime;
+      const t = this.elapsed = this.timer.getElapsed();
       this._adaptQuality(raw, t);
       // sun shadows redraw every other frame (half the shadow cost; motion still looks smooth)
       const sm = this.renderer.shadowMap;

@@ -93,9 +93,12 @@ export class StructureView {
     const unit = new THREE.BoxGeometry(1, 1, 1);
     const solid = (m) => ({ geo: unit, mat: m, group: this.group, shadow: true });
     const wedge = WEDGE(), peak = PEAK(), pyramid = PYRAMID();
+    const plaster = mat('plaster', 'level');
     this.kinds = {
       siding: solid(mat('siding', 'level')),   // painted boards
-      plaster: solid(mat('plaster', 'level')),
+      plaster: solid(plaster),
+      // ceiling boards under roof pieces: same plaster, but they belong to the roofs (hidden with them in build mode)
+      ceiling: { geo: unit, mat: plaster, group: this.roofs, shadow: true },
       stone: solid(mat('stone', 'level')),     // stone walls, flagstones, foundations
       logs: solid(mat('wood', 'level')),       // log cabin: the grain runs along the logs
       trim: solid(mat('wood', 'grain')),       // posts, frames, sills, fences
@@ -269,7 +272,7 @@ export class StructureView {
     else if (def.shape === 'peak') add(`peak:${r}`, c.x, y, c.z, 1.02, 1, 1.02, st.color, ry);
     else add(`pyramid:${r}`, c.x, y, c.z, 1.04, 1.1, 1.04, st.color);
     // a ceiling board underneath (what you see from inside)
-    add('plaster', c.x, y - 0.02, c.z, 1, 0.04, 1, 0xf3ead8);
+    add('ceiling', c.x, y - 0.02, c.z, 1, 0.04, 1, 0xf3ead8);
   }
 
   // ------------------------------------------------------------------ decor + furniture models

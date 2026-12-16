@@ -260,6 +260,8 @@ export class Hud {
     this.status.textContent = text;
     this.status.style.opacity = 1;
   }
+  /** Keep the status line out of sight (its text stays, and comes back with muteStatus(false)). */
+  muteStatus(on) { this.status.style.visibility = on ? 'hidden' : ''; }
 
   showCatch(fish, size, kg, { isNew, isRecord }) {
     const r = RARITY[fish.rarity];

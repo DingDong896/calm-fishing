@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { heightAt, VILLAGE } from './terrain.js';
+import { heightAt, VILLAGE, GARDEN_PLOTS, GARDEN_BED } from './terrain.js';
 import { DOCK } from './Dock.js';
 import { createFishModel } from '../fishing/fishModel.js';
 import { fishById } from '../data/fish.js';
@@ -17,8 +17,7 @@ import { Quality } from '../render/Quality.js';
  */
 
 const V = VILLAGE;
-export const PLOTS = [];
-for (const z of [V.z - 5.5, V.z - 2.5]) for (const x of [V.x - 3, V.x, V.x + 3]) PLOTS.push({ x, z });
+export const PLOTS = GARDEN_PLOTS; // laid out in terrain.js, so walk.js can keep people out of the beds
 const MARKET = { x: V.x + 4.2, z: V.z + 4.2, rot: 0 };
 const KITCHEN = { x: V.x - 4.6, z: V.z + 3.6 };
 const BOARD = { x: DOCK.x + 2.8, z: DOCK.z0 + 0.4 };
@@ -408,7 +407,7 @@ function buildBoard() {
 
 function buildBed() {
   const g = new THREE.Group();
-  const W = 2.3;
+  const W = GARDEN_BED;
   const soil = box(W - 0.15, 0.22, W - 0.15, M.soil); soil.position.y = 0.11; g.add(soil);
   // furrows
   for (let k = 0; k < 3; k++) { const f = box(W - 0.3, 0.04, 0.18, M.soilDark); f.position.set(0, 0.23, -0.65 + k * 0.65); g.add(f); }
