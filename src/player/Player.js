@@ -78,7 +78,7 @@ export class Player {
     this._clock = 0;
     const v = () => new THREE.Vector3();
     this._seat = v(); this._seatV = v(); this._seatO = v(); this._seatOV = v(); this._seatSeen = this._seatOSeen = false;
-    this._seatS = v(); this._seatOS = v();  // the holds on their springs, before the butt is cleared of the body (_clearButt)
+    this._seatS = v(); this._seatOS = v();  // the holds on their springs (kept clear of the body and in reach: _settle)
     this._handOff = v();                    // the fist's hold minus the wanted one (eases out as the rod is slung)
     this._clipR = v(); this._clipRd = v(); this._clipL = v(); this._clipLd = v();
     this._clipRf = v(); this._clipLf = v();  // the clip's fists: where their thumb sides face
@@ -387,13 +387,18 @@ export class Player {
       const lo = this._leftOnRod();
       const fresh = changed || !this._seatSeen;
       // (first person: the eye's raised hold is left where it frames the rod; the world's hold keeps the butt clear)
-      // the hold eases on its spring, then the butt is cleared of the body again from where it is now: the spring's lag
-      // never leaves it in the body while the rod sweeps fast (the cast's whip)
-      springV(this._seatS, this._seatV, this._solveHold(_sw, _holdE, rp.quaternion, lo, 1 - fk), SEAT_W, dt, fresh);
-      this._clearButt(this._seat.copy(this._seatS), rp.quaternion, 1 - fk);
+      // the hold eases on its spring toward the wanted hold (in both arms' reach), and the spring's own place is then
+      // cleared of the body and kept in reach from where it is now (_settle): the hold slides along the body, a little a
+      // frame, so the butt comes to lie against it, never through it, and never flips round it as the target moves
+      // (the cast's whip; a target deep in the body or beyond it). (Taken up afresh, the hold starts cleared.)
+      springV(this._seatS, this._seatV, this._solveHold(_sw, _holdE, rp.quaternion, lo, fresh ? 1 - fk : 0), SEAT_W, dt, fresh);
+      this._settle(this._seatS, this._seatV, rp.quaternion, lo, 1 - fk, dt);
+      this._seat.copy(this._seatS);
       if (this._outerOn) {
-        springV(this._seatOS, this._seatOV, this._solveHold(_sw, _holdT, rp.quaternion, lo), SEAT_W, dt, fresh || !this._seatOSeen);
-        this._clearButt(this._seatO.copy(this._seatOS), rp.quaternion);
+        const freshO = fresh || !this._seatOSeen;
+        springV(this._seatOS, this._seatOV, this._solveHold(_sw, _holdT, rp.quaternion, lo, freshO ? 1 : 0), SEAT_W, dt, freshO);
+        this._settle(this._seatOS, this._seatOV, rp.quaternion, lo, 1, dt);
+        this._seatO.copy(this._seatOS);
       }
       this._seatSeen = true; this._seatOSeen = this._outerOn;
     }
@@ -402,7 +407,7 @@ export class Player {
     c.grip('right', R.mode === 'rod' && R.s > 0.5 ? this.rod.seatRadius ?? 0.018 : 0, false, true, this._oblique);   // thumb along the top
     // (first person: the elbow goes all the way to where the forearm runs on straight, the wrist nearly straight)
     const elbow = lerp(ROD_ELBOW_R, 1, fk) * blendOn(R, ON_ROD);
-    if (!(R.mode === 'free' && R.done)) c.reach({ right: R.outAt, rightDir: R.outDir, rightFace: { local: rf.top, dir: R.outFace, elbow, twist: ROD_TWIST_R * blendOn(R, ON_ROD), axis: rf.axis, fore: rf.fore } });
+    if (!(R.mode === 'free' && R.done)) c.reach({ right: R.outAt, rightDir: R.outDir, rightFace: { local: rf.top, dir: R.outFace, elbow, twist: ROD_TWIST_R * blendOn(R, ON_ROD), axis: rf.axis, fore: rf.fore, swivel: true } });
     gripLocal(c.socket('right'), _inv, this._gripR, _gd, rf.axis);
     R.record(this._gripR, _gd, dt, gripFace(c.socket('right'), rf.top, _inv, _gf));
     this._fixRoll(dt, rf, rodDir, R.mode === 'rod' && R.done && st < 0.02);
@@ -477,10 +482,41 @@ export class Player {
         const d = _lw.distanceTo(this._shL);
         if (d > REACH_L) out.addScaledVector(_lw.sub(this._shL), -(d - REACH_L) / d);
       }
-      clampReach(out, this._shR, REACH_R);
+      clampReach(out, this._shR, REACH_R, REACH_R_MIN);
       this._clearButt(out, rodQ, clear);   // last: the butt is never left in the body (the arm reaches a little further instead)
     }
     return out;
+  }
+
+  /**
+   * A hold on its spring (pos, vel) brought into the rod arm's reach and out of the body from where it is (the shortest
+   * way: it was clear a frame ago, so it is in by no more than a frame's move), and the spring's speed into the body or
+   * out of reach taken away, so it slides along instead of pressing on. share: the body's share (0 leaves it be).
+   * The other arm's reach (lo, its grip in rod space) is eased in at SETTLE.reach: it changes at once as that hand
+   * moves to another grip.
+   */
+  _settle(pos, vel, rodQ, lo, share, dt) {
+    if (share <= 0.001) return;
+    _st.copy(pos);
+    if (lo) {
+      _lw.copy(lo).applyQuaternion(rodQ).add(pos);
+      const d = _lw.distanceTo(this._shL);
+      if (d > REACH_L) pos.addScaledVector(_lw.sub(this._shL), -Math.min(d - REACH_L, SETTLE.reach * dt) / d);
+    }
+    for (let i = 0; i < 2; i++) {
+      clampReach(pos, this._shR, REACH_R, REACH_R_MIN);
+      this._clearButt(pos, rodQ, share);
+    }
+    _st.subVectors(pos, _st);
+    let m = _st.length();
+    if (m < 1e-6) return;
+    // (at most SETTLE.most a second: as the rod whips round in the cast, the butt sweeps into the body faster than a
+    // hand would move, and is brought out over a few frames instead of the hand jumping)
+    const most = SETTLE.most * dt;
+    if (m > most) { pos.addScaledVector(_st, most / m - 1); _st.multiplyScalar(most / m); m = most; }
+    _st.divideScalar(m);
+    const vn = vel.dot(_st);
+    if (vn < 0) vel.addScaledVector(_st, -vn);
   }
 
   /** The body capsules (BODY_CAPS) on this frame's pose, in angler space (_inv must hold the angler's inverse). */
@@ -497,29 +533,34 @@ export class Player {
   /**
    * Keeps the rod's butt out of the body (the photoreal angler): the butt, from behind the fist to the end cap (rod
    * space, BUTT), against capsules round the angler's own bones (_bodyCaps: the hips and belly, the chest, the thighs;
-   * the torso a little wider than deep). The hold (in place) moves the shortest way out of the deepest overlap, so the
+   * the torso a little wider than deep). The hold (in place) moves the shortest way out of each overlap, so the
    * butt lies against the hip or the belly, or beside them, instead of through them. share: how much of that move.
    */
   _clearButt(hold, rodQ, share = 1) {
     if (!this._caps || share <= 0.001) return;
-    for (let it = 0; it < 4; it++) {   // (a few rounds: out of one thigh can be into the other, the butt down in the lap)
+    // (a few rounds: out of one thigh can be into the other, the butt down in the lap. Each round moves by all the parts'
+    // moves together, each weighted by its own size: the bigger one leads, and the move never switches from one part's
+    // to another's all at once as the deepest part changes)
+    for (let it = 0; it < 5; it++) {
       _b0.set(0, 0, -BUTT.from).applyQuaternion(rodQ).add(hold);
       _b1.set(0, 0, -BUTT.to).applyQuaternion(rodQ).add(hold);
-      let deep = 0;
-      for (const k of this._caps) {
-        const s = k.sx ?? 1;   // the torso's width: x squeezed by s, the capsule round in that space
+      let sum = 0;
+      _bp.set(0, 0, 0);
+      for (let j = 0; j < this._caps.length; j++) {
+        const k = this._caps[j], s = k.sx ?? 1;   // the torso's width: x squeezed by s, the capsule round in that space
         _c0.copy(k.pa); _c0.x *= s; _c1.copy(k.pb); _c1.x *= s; _c2.copy(_b0); _c2.x *= s; _c3.copy(_b1); _c3.x *= s;
         segSeg(_c2, _c3, _c0, _c1, _cb, _cc);
         _cn.copy(_cb).sub(_cc);
-        const d = _cn.length(), pen = k.r + BUTT.r - d;
-        if (pen <= deep) continue;
-        deep = pen;
+        const d = _cn.length(), R = k.r + BUTT.r;
+        if (d >= R) continue;
         if (d > 1e-5) _cn.divideScalar(d); else _cn.set(0, 0, 1);
+        const move = R - d;
         _cn.x /= s;
-        _bp.copy(_cn).multiplyScalar(pen);
+        _bp.addScaledVector(_cn, move * move);
+        sum += move;
       }
-      if (deep <= 0) return;
-      hold.addScaledVector(_bp, share);
+      if (sum <= 1e-5) return;
+      hold.addScaledVector(_bp, share / sum);
     }
   }
 
@@ -748,7 +789,7 @@ export class Player {
     loadArms(this._arms, this._armClip);
     const rf = this._rf;   // this frame's rod fist (_rodHandReal)
     c.reach({ right: this._seatO, rightDir: _rd.set(0, 0, 1).applyQuaternion(rp.quaternion),
-      rightFace: { local: rf.top, dir: _ru.set(0, 1, 0).applyQuaternion(rp.quaternion), elbow: ROD_ELBOW_R, twist: ROD_TWIST_R, pose: 'outer', axis: rf.axis, fore: rf.fore } });
+      rightFace: { local: rf.top, dir: _ru.set(0, 1, 0).applyQuaternion(rp.quaternion), elbow: ROD_ELBOW_R, twist: ROD_TWIST_R, pose: 'outer', axis: rf.axis, fore: rf.fore, swivel: true } });
     gripLocal(c.socket('right'), _inv, _go, _gd);
     const shift = _gs.copy(this._gripR).sub(_go);   // eye's fist - the shadow's fist: the rod moves with it
     if (!(L.mode === 'free' && L.done)) {   // (free: the clip's own arm, as third person shows it)
@@ -992,6 +1033,8 @@ const ROD_ELBOW_R = 0.9, ROD_TWIST_R = 0.85;
  * back of the fist) to the end cap at `to`, and its radius with a little room.
  */
 const BUTT = { from: 0.07, to: 0.37, r: 0.03 };
+/** The most a hold on its spring is moved by Player._settle (m/s): in all (most), and by the other arm's reach (reach). */
+const SETTLE = { most: 1.2, reach: 0.9 };
 /**
  * Capsules round the angler's body for the butt (Player._bodyCaps): from bone a (lowered by down, m) to bone b, radius
  * r (m); sx squeezes x (the body's width) so a round capsule fits a torso wider than deep.
@@ -1004,8 +1047,11 @@ const BODY_CAPS = [
 ];
 /** The rod slung across the back (angler space). */
 const SLUNG = new THREE.Vector3(0.16, 0.98, -0.21);
-/** Shoulder (upper-arm bone) to grip, the most each arm is asked to reach (m): a little short of straight. */
-const REACH_R = 0.41, REACH_L = 0.42;
+/**
+ * Shoulder (upper-arm bone) to grip, the most each arm is asked to reach (m): a little short of straight; and the least
+ * for the rod hand (the arm never folded up with the fist at the shoulder, where the elbow has no steady place).
+ */
+const REACH_R = 0.41, REACH_L = 0.42, REACH_R_MIN = 0.16;
 /** The other hand's grips along the rod from the reel seat (m, rod space). */
 const GRIP_Z = { rear: -0.21, fore: 0.17 };
 /** Springs (rad/s): the rod's pitch, its swing, and the hold the rod fist reaches for. */
@@ -1145,15 +1191,17 @@ function segSeg(p1, q1, p2, q2, c1, c2) {
   }
   c1.copy(p1).addScaledVector(d1, s); c2.copy(p2).addScaledVector(d2, t);
 }
+const _st = new THREE.Vector3();
 const _sd1 = new THREE.Vector3(), _sd2 = new THREE.Vector3(), _sr = new THREE.Vector3();
 const _b0 = new THREE.Vector3(), _b1 = new THREE.Vector3(), _c0 = new THREE.Vector3(), _c1 = new THREE.Vector3();
 const _c2 = new THREE.Vector3(), _c3 = new THREE.Vector3(), _cb = new THREE.Vector3(), _cc = new THREE.Vector3();
 const _cn = new THREE.Vector3(), _bp = new THREE.Vector3();
 
-/** p brought within r of `from` (in place). */
-function clampReach(p, from, r) {
+/** p brought within r of `from` (in place), and no nearer than least. */
+function clampReach(p, from, r, least = 0) {
   const d = p.distanceTo(from);
   if (d > r) p.sub(from).multiplyScalar(r / d).add(from);
+  else if (d < least && d > 1e-6) p.sub(from).multiplyScalar(least / d).add(from);
   return p;
 }
 

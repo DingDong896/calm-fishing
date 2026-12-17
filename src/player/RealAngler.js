@@ -86,6 +86,19 @@ const TWIST_MOST = 1.3 * Math.PI;
 const KNOB_ARM = { pole: [0.35, -1, -0.45], keep: 0.25, step: 0.06, tilt: 0.35 };
 /** A forearm wound round past half a turn unwinds (`step` rad a frame) once the wanted roll is within `within` (rad). */
 const UNWIND = { within: 0.6 * Math.PI, step: 0.08 };
+/**
+ * A rod arm's elbow (reach's face.swivel, see _solveArm): drawn toward where the forearm runs on straight back from the
+ * fist only as far as that place is off the shoulder-wrist line (from .. to: its distance off it over the forearm's
+ * length, eased in between), and turned round that line from the pole's way (down, out and back) by at most free (rad);
+ * past that the turn eases back to the pole's, all the way at the far side (so the elbow never goes up and in across
+ * the chest: there the forearm's roll has no steady way to go; held that far round, the wrist bends instead).
+ */
+const SWIVEL = { from: 0.15, to: 0.4, free: 1.8 };
+/**
+ * The way a swivel arm's elbow hinges (aimArm) follows the arm's own bend once that is bent past from (its sine), by
+ * up to ease a step (all of it from to on): the clips' small and changing bends never swing the upper arm's roll round.
+ */
+const ARM_PLANE = { from: 0.1, to: 0.4, ease: 0.15 };
 
 export function createRealAngler(opts) {
   return SRC ? new RealAngler(opts) : null;
@@ -95,6 +108,7 @@ const _S = new THREE.Vector3(), _E = new THREE.Vector3(), _W = new THREE.Vector3
 const _T = new THREE.Vector3(), _Tw = new THREE.Vector3(), _P = new THREE.Vector3(), _d = new THREE.Vector3();
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _q = new THREE.Quaternion(), _qp = new THREE.Quaternion();
 const _qw = new THREE.Quaternion(), _y = new THREE.Vector3(), _c = new THREE.Vector3(), _dir = new THREE.Vector3(), _F = new THREE.Vector3();
+const _S2 = new THREE.Vector3();
 const _V = new THREE.Vector3(), _M = new THREE.Matrix4(), _M2 = new THREE.Matrix4();
 const _kK = new THREE.Vector3(), _kT = new THREE.Vector3(), _kO = new THREE.Vector3(), _kP = new THREE.Vector3(), _kW = new THREE.Vector3();
 const _kv = new THREE.Vector3(), _kd = new THREE.Vector3(), _kc = new THREE.Vector3(), _kr = new THREE.Vector3(), _ku = new THREE.Vector3();
@@ -162,6 +176,7 @@ export class RealAngler {
     this._restHand = {};       // the hand bones' rest turn on the forearm (the wrist straight): see _solveArm's twist
     this._unwind = {};         // per side and pose: true while a wound-round forearm unwinds (_solveArm's twist)
     this._twistAt = {};        // per side and pose (reach's face.pose): the hand's last wanted roll on the forearm (rad)
+    this._hinge = {};          // per side: the way the elbow bends, in the upper arm's own space (aimArm)
     for (const s of ['Left', 'Right']) {
       const hr = handRig(this.bones, s);
       this._hands[s] = { rig: hr, want: 0, q: hr.list.map((b) => b.quaternion.clone()), at: hr.grip0.clone(), fresh: true, frame: gripFrame(hr), rods: [], oblique: 1 };
@@ -579,7 +594,8 @@ export class RealAngler {
    * roll about it (the rest stays in the wrist), and pose: a name for this arm pose when one arm is posed more than
    * once a frame (the roll is followed from the last frame's pose of the same name). A rod hand's face also carries
    * axis, the held thing's way in the grip bone's space (default its +y; rodFrame's axis for the diagonal rod grip),
-   * and fore, the hand-space way the forearm runs from the elbow for that elbow pull (default straight on).
+   * and fore, the hand-space way the forearm runs from the elbow for that elbow pull (default straight on), and swivel
+   * (true for the rod arm): that pull kept to a steady elbow, down and out (SWIVEL).
    * Call after animate() each frame; the next animate() restores the clip pose.
    */
   reach(targets = {}) {
@@ -594,11 +610,11 @@ export class RealAngler {
       if (face) _F.copy(face.dir).transformDirection(this.root.matrixWorld);
       this._solveArm(side, _T.copy(t).applyMatrix4(this.root.matrixWorld), _P,
         dir ? _dir.copy(dir).transformDirection(this.root.matrixWorld) : null,   // own vector: _d is scratch below
-        face ? face.local : null, face?.elbow ?? 0, face?.twist ?? 0, side + (face?.pose ?? ''), face?.axis, face?.fore);
+        face ? face.local : null, face?.elbow ?? 0, face?.twist ?? 0, side + (face?.pose ?? ''), face?.axis, face?.fore, !!face?.swivel);
     }
   }
 
-  _solveArm(side, T, pole, dir, faceLocal = null, elbow = 0, twist = 0, track = side, axis = null, fore = null) {
+  _solveArm(side, T, pole, dir, faceLocal = null, elbow = 0, twist = 0, track = side, axis = null, fore = null, swivel = false) {
     const up = this.bones[`${side}Arm`], lo = this.bones[`${side}ForeArm`];
     const hand = this.bones[`${side}Hand`], grip = this.bones[`${side}HandGrip`];
     // with a direction, the hand's final world rotation is fixed up front (the clip's hand, turned so the grip
@@ -636,12 +652,37 @@ export class RealAngler {
         // elbow: toward where the forearm runs on straight back from the knuckles, so the wrist stays near straight
         _a.copy(fore || this._hands[side].rig.along).applyQuaternion(Qh).multiplyScalar(-b).add(_Tw).sub(_S);
         _a.addScaledVector(_d, -_a.dot(_d));
-        if (_a.lengthSq() > 1e-8) _b.lerp(_a.normalize(), elbow);
+        if (!swivel) { if (_a.lengthSq() > 1e-8) _b.lerp(_a.normalize(), elbow); }
+        else {
+          // (swivel, the rod arm: the elbow is turned round the shoulder-wrist line from the pole's way by the turn the
+          // pull above gives, worked out as a turn: that way followed only as far as it is clear of the line (its
+          // distance off it over the forearm, SWIVEL.from .. to), and its own turn from the pole's followed up to
+          // SWIVEL.free, past that eased back to none at the far side: the elbow stays down and out, never swings up
+          // and over, nor round in a frame as that way passes the line or the far side)
+          const pl = _c.copy(pole).addScaledVector(_d, -pole.dot(_d)).length(), la = _a.length();
+          const w = elbow * THREE.MathUtils.smoothstep(la / b, SWIVEL.from, SWIVEL.to);
+          if (pl > 1e-6) {
+            _c.divideScalar(pl);
+            let phi = 0;
+            if (w > 0) {
+              _a.divideScalar(la);
+              let g = Math.atan2(_d.dot(_S2.crossVectors(_c, _a)), _c.dot(_a));
+              const ag = Math.abs(g);
+              if (ag > SWIVEL.free) g = Math.sign(g) * SWIVEL.free * (Math.PI - ag) / (Math.PI - SWIVEL.free);
+              phi = Math.atan2(w * Math.sin(g), (1 - w) * pl + w * Math.cos(g));   // (as the pole and that way mixed by w)
+            }
+            _b.copy(_c).applyAxisAngle(_d, phi);
+          }
+        }
       }
       _b.addScaledVector(_d, -_b.dot(_d)).normalize();
       const A = Math.acos(THREE.MathUtils.clamp((a * a + dist * dist - b * b) / (2 * a * dist), -1, 1));
       _a.copy(_S).addScaledVector(_d, Math.cos(A) * a).addScaledVector(_b, Math.sin(A) * a);   // new elbow
-      aim(up, _E.sub(_S), _c.copy(_a).sub(_S));
+      // (swivel: the upper arm turned so the arm's bend, shoulder-elbow-wrist, lies where it is solved to lie, and its
+      // roll goes with the elbow; turned the shortest way from the clip's arm instead, that roll swings round in a frame
+      // where the arm is solved to point nearly opposite the clip's: up and forward)
+      if (!swivel || !aimArm(up, _E.sub(_S), _W.sub(lo.getWorldPosition(_V)), _c.copy(_a).sub(_S), _V.crossVectors(_b, _d),
+        this._hinge[side] ||= new THREE.Vector3())) aim(up, _E.copy(lo.getWorldPosition(_E)).sub(_S), _c.copy(_a).sub(_S));
       lo.getWorldPosition(_E); hand.getWorldPosition(_W);
       _Tw.copy(_S).addScaledVector(_d, dist);
       aim(lo, _W.sub(_E), _Tw.sub(_E));
@@ -1106,6 +1147,42 @@ function fpClipMaterial(src, clip) {
   m.customProgramCacheKey = () => `${prevKey ? prevKey() : ''}|fpclip`;
   return m;
 }
+
+/**
+ * Turn an upper arm (in world space) from its arm now, u0 then f0 (the upper arm, then the forearm), so that u0 lies
+ * along u1 and the arm's bend faces n1 (the normal of the plane it is to bend in, as u0 x f0 is now): the roll goes
+ * with the bend. hinge: that bend's normal in the upper arm's own space, eased toward the arm's own as it is bent
+ * (ARM_PLANE) and kept while it is near straight (where its own bend has no steady way). False (nothing done) when
+ * there is none yet.
+ */
+function aimArm(bone, u0, f0, u1, n1, hinge) {
+  bone.getWorldQuaternion(_qw);
+  _ay.crossVectors(u0, f0);
+  const bent = _ay.length() / (u0.length() * f0.length() + 1e-9);
+  if (bent > ARM_PLANE.from) {   // (eased toward the arm's own bend, the more so the more it is bent)
+    _ay.normalize().applyQuaternion(_qArm.copy(_qw).invert());
+    if (hinge.lengthSq() < 0.5) hinge.copy(_ay);
+    else hinge.lerp(_ay, ARM_PLANE.ease * THREE.MathUtils.smoothstep(bent, ARM_PLANE.from, ARM_PLANE.to)).normalize();
+  }
+  if (hinge.lengthSq() < 0.5) return false;
+  _ay.copy(hinge).applyQuaternion(_qw);
+  _ax.copy(u0).normalize();
+  _ay.addScaledVector(_ax, -_ay.dot(_ax)).normalize();
+  _M.makeBasis(_ax, _ay, _az.crossVectors(_ax, _ay));
+  _ax.copy(u1).normalize();
+  _ay.copy(n1).addScaledVector(_ax, -n1.dot(_ax));
+  if (_ay.lengthSq() < 1e-12) return false;
+  _ay.normalize();
+  _M2.makeBasis(_ax, _ay, _az.crossVectors(_ax, _ay));
+  _q.setFromRotationMatrix(_M2.multiply(_M.transpose()));
+  _qw.premultiply(_q);
+  bone.parent.getWorldQuaternion(_qp);
+  bone.quaternion.copy(_qp.invert().multiply(_qw));
+  bone.updateMatrixWorld(true);
+  return true;
+}
+const _ax = new THREE.Vector3(), _ay = new THREE.Vector3(), _az = new THREE.Vector3();
+const _qArm = new THREE.Quaternion();
 
 /** Turn a bone (in world space) so that the world vector `from` points along `to`. */
 function aim(bone, from, to) {
