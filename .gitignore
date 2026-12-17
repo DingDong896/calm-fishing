@@ -22,3 +22,8 @@ assets_src/
 
 # Python caches (asset tools)
 __pycache__/
+
+# local tool folders and notes (not part of the game)
+.claude/
+docs/
+scratch/
