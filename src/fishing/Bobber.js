@@ -3,14 +3,15 @@ import { createFishModel, animateFish, fishDisplayLength } from './fishModel.js'
 import { Rope } from '../physics/Rope.js';
 import { waveAt, waveSample } from '../world/waves.js';
 import { WATER_LEVEL, heightAt } from '../world/terrain.js';
-import { springUnder, springTo, smooth } from '../core/motion.js';
+import { springUnder, smooth } from '../core/motion.js';
 
 const LINE_POINTS = 26;
 const _ws = {};
 const GRAVITY = 9.8;
 const DANGLE = 0.45;           // line hanging from the tip before a cast (m)
 const FLOAT_UP = 0.45;         // with the fish out of the water (hookTo) the float sits this far up the line (m)
-const HOOK_HL = 0.06;          // half-life (s) of the line's end moving onto / off the fish's mouth
+const HOOK_ON_T = 0.3;         // time (s) the line's end takes to move onto the fish's mouth
+const HOOK_OFF_T = 0.45;       // and back onto the float (the fish flies into the bag: more speed to take out)
 const _v = new THREE.Vector3(), _w = new THREE.Vector3(), _c = new THREE.Vector3(), _sd = new THREE.Vector3();
 const STATE = { charging: 'charge', casting: 'cast', waiting: 'wait' };
 const has = (rig, e) => !!rig.events && rig.events.includes(e);
@@ -18,6 +19,55 @@ const surf = (x, z, t) => WATER_LEVEL + waveAt(x, z, t);
 // the breeze over the sea (from the west-southwest, like the swell in waves.js), m/s^2 on the line
 const WIND = { x: 0.55, z: 0.22 };
 const _wind = { x: 0, z: 0 };
+
+/**
+ * A point that follows a target which can change (the float, then the fish's mouth) without a jump in position
+ * or speed: on a change it coasts on for one frame with its own velocity (that gives the new target's velocity),
+ * then the gap and the difference in velocity ease out together over time T (quintic, no kick at either end).
+ */
+function handover() {
+  return {
+    pos: new THREE.Vector3(), vel: new THREE.Vector3(), prev: new THREE.Vector3(),   // as drawn; the target last frame
+    o: new THREE.Vector3(), ov: new THREE.Vector3(), age: 0, T: 1, phase: 'none', ready: false,
+  };
+}
+function handoverReset(h) { h.ready = false; h.phase = 'none'; h.vel.set(0, 0, 0); }
+/** handoverStep(h, target, dt, changed, T): writes where the point is drawn this frame into target. */
+function handoverStep(h, target, dt, changed, T) {
+  if (!h.ready || dt <= 0) {
+    if (!h.ready) { h.pos.copy(target); h.prev.copy(target); h.vel.set(0, 0, 0); h.ready = true; }
+    return target;
+  }
+  if (changed) { h.phase = 'coast'; h.T = T; }
+  if (h.phase === 'coast') {
+    // this frame: on with its own velocity; from the next one the target's velocity is known and the blend runs
+    h.prev.copy(target);
+    target.copy(h.pos).addScaledVector(h.vel, dt);
+    h.o.subVectors(target, h.prev);
+    h.phase = 'start';
+  } else {
+    if (h.phase === 'start') {
+      // the gap at the coast frame, and the coasting velocity minus the target's own
+      h.ov.subVectors(target, h.prev).divideScalar(-dt).add(h.vel);
+      h.age = 0; h.phase = 'blend';
+    }
+    h.prev.copy(target);
+    if (h.phase === 'blend') {
+      h.age += dt;
+      const s = h.age / h.T;
+      if (s >= 1) h.phase = 'none';
+      else {
+        const s3 = s * s * s;
+        const a = 1 - s3 * (10 - 15 * s + 6 * s * s);       // position: 1 -> 0
+        const b = (s - s3 * (6 - 8 * s + 3 * s * s)) * h.T;    // velocity: slope 1 -> 0
+        target.addScaledVector(h.o, a).addScaledVector(h.ov, b);
+      }
+    }
+  }
+  h.vel.subVectors(target, h.pos).divideScalar(dt);
+  h.pos.copy(target);
+  return target;
+}
 
 /**
  * Float + ripple ring + the line. Purely visual; FishingController drives it.
@@ -119,7 +169,9 @@ export class Bobber {
     this.lineEntryActive = false;
     this._hook = new THREE.Vector3();   // hookTo(): where the line ends this frame (the caught fish's mouth)
     this._hookOn = false;
-    this._hookK = { x: 0, v: 0 };       // 0 the line ends at the float .. 1 at the hook point (eased)
+    this._wasOn = false;
+    this._endH = handover();            // the line's end as drawn (float or hook point), handed over smoothly
+    this._floatH = handover();          // the float as drawn while the line ends at the hook point, and back
     this._end = new THREE.Vector3();
     this._up = FLOAT_UP; this._upWant = FLOAT_UP;
   }
@@ -240,22 +292,28 @@ export class Bobber {
     this._lineExternal = true;
     const on = this._hookOn;
     this._hookOn = false;
-    if (!this.line.visible) { this._hookK.x = this._hookK.v = 0; return; }
+    if (!this.line.visible) {
+      this._wasOn = false; handoverReset(this._endH); handoverReset(this._floatH);
+      return;
+    }
     const gp = this.group.position;
-    let end = gp;
-    const k = Math.min(1, Math.max(0, springTo(this._hookK, on ? 1 : 0, HOOK_HL, dt)));
-    if (k > 1e-3) {
-      // the line ends at the fish's mouth; the float sits up the line from it, toward the tip
-      end = this._end.copy(gp).lerp(this._hook, k);
+    const changed = on !== this._wasOn;
+    this._wasOn = on;
+    // the line ends at the fish's mouth, or at the float; a change moves it over from where it is drawn, at its
+    // own speed (see handover)
+    const T = on ? HOOK_ON_T : HOOK_OFF_T;
+    const end = handoverStep(this._endH, this._end.copy(on ? this._hook : gp), dt, changed, T);
+    // the float sits up the line from the mouth, toward the tip (or where it is driven); handed over the same way
+    _c.copy(gp);
+    if (on) {
       this._up += (this._upWant - this._up) * Math.min(1, dt * 6);
       _v.subVectors(tip, this._hook);
       const d = _v.length();
-      if (d > 1e-4) {
-        _c.copy(this._hook).addScaledVector(_v, Math.min(this._up, d * 0.5) / d);
-        gp.lerp(_c, k);
-        this.ring.position.y = surf(gp.x, gp.z, t) - gp.y + 0.01;
-      }
-    } else this._hookK.v = 0;
+      if (d > 1e-4) _c.copy(this._hook).addScaledVector(_v, Math.min(this._up, d * 0.5) / d);
+    }
+    const moved = on || changed || this._floatH.phase !== 'none';
+    gp.copy(handoverStep(this._floatH, _c, dt, changed, T));
+    if (moved) this.ring.position.y = surf(gp.x, gp.z, t) - gp.y + 0.01;
     this._updateLine(t, dt, tip, end, this._tension, this._ride);
   }
 
