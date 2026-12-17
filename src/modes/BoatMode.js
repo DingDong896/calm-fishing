@@ -183,7 +183,10 @@ export class BoatMode {
     this.boat.localToWorld(_seat);
     _v.set(0, SEAT_HEIGHT, 0).applyQuaternion(p.object.quaternion);
     p.object.position.copy(_seat).sub(_v); // hips on the thwart
-    if (steering) p.tiller = u.tillerGrip.getWorldPosition(p.tiller || new THREE.Vector3());
+    if (steering) {
+      p.tiller = u.tillerGrip.getWorldPosition(p.tiller || new THREE.Vector3());
+      p.tillerDir = (p.tillerDir || new THREE.Vector3()).set(0, 0, 1).transformDirection(u.tillerGrip.matrixWorld); // along the twist grip
+    }
     p.setFirstPerson(s.rig.firstPerson);
     s.rig.update(dt, input, p.object.position, p.eyeHeight);
 

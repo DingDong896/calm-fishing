@@ -3,6 +3,9 @@ import { buildReel } from './Reel.js';
 
 const N = 20;          // segments along the blank
 const RADIAL = 10;
+/** Reel seat radius (m): a hand-sized handle, whatever the blank's (exaggerated) butt thickness. */
+const SEAT_R = 0.018;
+const GRIP_END = 0.27;  // the fore grip ends here (m along the blank)
 
 // Spring that smooths the load: gives the rod weight, overshoot and wobble.
 const SPRING_K = 170;
@@ -54,6 +57,14 @@ export class Rod {
     for (let i = 0; i <= N; i++) {
       this.radius.push(rod.tipRadius + (rod.baseRadius - rod.tipRadius) * Math.pow(1 - i / N, rod.action));
     }
+    // drawn radius: inside the handle the blank stays thinner than the grips, then swells back to its own
+    // taper (the physics keeps the real radii)
+    this.drawRadius = this.radius.map((r, i) => {
+      const s = i * this.ds;
+      return Math.min(r, s < GRIP_END ? SEAT_R - 0.002 : SEAT_R + (s - GRIP_END) * 0.04);
+    });
+    this.seatRadius = SEAT_R;            // what the hands close round
+    this.rearRadius = SEAT_R + 0.006;
     this.stiff = [];
     for (let i = 0; i < N; i++) {
       const r = (this.radius[i] + this.radius[i + 1]) / 2;
@@ -136,19 +147,19 @@ export class Rod {
     const metal = new THREE.MeshStandardMaterial({ color: '#3d434b', roughness: 0.25, metalness: 0.9 });
     const trimMat = new THREE.MeshStandardMaterial({ color: rod.accent, roughness: 0.25, metalness: 0.8 });
     const rubber = new THREE.MeshStandardMaterial({ color: '#1a1a1a', roughness: 0.7 });
-    const R = rod.baseRadius;
+    const R = SEAT_R;
 
-    const rear = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.008, R + 0.012, 0.34, 16)), gripMat);
+    const rear = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.004, R + 0.008, 0.34, 16)), gripMat);
     rear.position.z = -0.26;
-    const cap = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.013, R + 0.008, 0.04, 16)), rubber);
+    const cap = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.009, R + 0.004, 0.04, 16)), rubber);
     cap.position.z = -0.45;
-    const seat = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.004, R + 0.004, 0.17, 16)), metal);
-    const hood1 = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.007, R + 0.007, 0.022, 16)), trimMat);
+    const seat = new THREE.Mesh(along(new THREE.CylinderGeometry(R, R, 0.17, 16)), metal);
+    const hood1 = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.003, R + 0.003, 0.022, 16)), trimMat);
     hood1.position.z = -0.085;
     const hood2 = hood1.clone(); hood2.position.z = 0.085;
-    const fore = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.002, R + 0.007, 0.16, 16)), gripMat);
+    const fore = new THREE.Mesh(along(new THREE.CylinderGeometry(R - 0.001, R + 0.003, 0.16, 16)), gripMat);
     fore.position.z = 0.18;
-    const trim = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.003, R + 0.003, 0.018, 16)), trimMat);
+    const trim = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.0015, R + 0.0015, 0.018, 16)), trimMat);
     trim.position.z = 0.268;
     this.parts.add(rear, cap, seat, hood1, hood2, fore, trim);
   }
@@ -228,7 +239,7 @@ export class Rod {
   }
 
   _rebuild() {
-    const { points, dirs, radius, positions } = this;
+    const { points, dirs, drawRadius: radius, positions } = this;
     _n.set(0, 1, 0); // parallel-transported frame, so rings don't twist
     for (let i = 0; i <= N; i++) {
       if (i === 0) _t.copy(dirs[0]);

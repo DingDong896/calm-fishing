@@ -47,7 +47,10 @@ export class Player {
       this.axeHeld = createAxe();
       this.character.bones.RightHandGrip.add(this.axeHeld);
       orientInFist(this.axeHeld, this.character.bones, 'Right');
-      this._axeQ = this.axeHeld.quaternion.clone();
+      // the wrist's hinge in hand space: the hatchet's own x axis (across the swing)
+      const grip = this.character.bones.RightHandGrip;
+      this._axeAxis = new THREE.Vector3(1, 0, 0).applyQuaternion(this.axeHeld.quaternion).applyQuaternion(grip.quaternion).normalize();
+      this._axeWrist = 0;
       this.axeHeld.visible = false;
     }
     this.tiller = null;        // world point of the tiller grip while steering (BoatMode), or null
@@ -92,7 +95,7 @@ export class Player {
     if (this.axeHeld) {
       // the wrist: cocked back on the wind-up, snapping through so the blade leads into the strike
       const w = t < UP ? 0.15 : t < HIT ? 0.15 + 1.05 * ((t - UP) / (HIT - UP)) : 1.2 - 0.6 * ease(Math.min(1, (t - HIT) / (END - HIT)));
-      this.axeHeld.quaternion.copy(this._axeQ).multiply(_qa.setFromAxisAngle(_X, w));
+      this._axeWrist = w;
     }
     if (t >= END) { this._axeT = -1; this.axePivot.visible = false; if (this.axeHeld) this.axeHeld.visible = false; }
   }
@@ -104,8 +107,10 @@ export class Player {
     this._updateAxe(dt);
     this._active += ((this.fishingActive ? 1 : 0) - this._active) * Math.min(1, dt * 5);
     const st = this._stow * this._stow * (3 - 2 * this._stow), ac = this._active;
-    const px = 0.28 + (0.13 - 0.28) * ac, pz = 0.24 + (0.36 - 0.24) * ac;
-    this.rodPivot.position.set(px + (0.16 - px) * st, 1.0 + (0.98 - 1.0) * st, pz + (-0.21 - pz) * st);
+    // fishing: in front of the belly, low, so the other hand reaches the rear grip and the reel knob
+    const rl = Math.min(1, (this.rod.reelSpin || 0) * 4) * ac;   // cranking: the reel comes over toward the other hand
+    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl, py = 1.0, pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl;
+    this.rodPivot.position.set(px + (0.16 - px) * st, py + (0.98 - py) * st, pz + (-0.21 - pz) * st);
     pitch = pitch + (-1.92 - pitch) * st;   // past vertical: leaning back over the shoulder
     swing = swing + (0.62 - swing) * st;    // diagonal across the back
     if (st > 0.02) { load *= 1 - st; target = st > 0.5 ? null : target; }
@@ -174,18 +179,43 @@ export class Player {
   _holdRodReal() {
     const rp = this.rodPivot, c = this.character;
     let right = null, left = null, rightDir = null, leftDir = null;
+    // what each fist closes round (handle radius, m); 0 = an empty, relaxed hand
+    let gr = 0, gl = 0, pinch = false;
     if (this._axeT < 0 && this._stow <= 0.5) {
-      right = _hr.set(0, -0.012, 0.0); rp.localToWorld(right); this.object.worldToLocal(right);   // fist on the reel seat
+      right = _hr.set(0, 0, 0); rp.localToWorld(right); this.object.worldToLocal(right);   // fist round the reel seat
       rightDir = _hd.set(0, 0, 1).transformDirection(rp.matrixWorld).transformDirection(_m4.copy(this.object.matrixWorld).invert());
+      gr = this.rod.seatRadius ?? 0.018;
       if (this.rod.reelSpin > 0.05 && this.rod.handle) {
         const knob = this.rod.handle.children[this.rod.handle.children.length - 1];
         left = knob.getWorldPosition(_hl); this.object.worldToLocal(left);
+        leftDir = _hd2.set(1, 0, 0).transformDirection(knob.matrixWorld).transformDirection(_m4.copy(this.object.matrixWorld).invert());
+        gl = KNOB_R; pinch = true;
       } else if (this._active > 0.5) {
-        left = _hl.set(0, 0, -0.3); rp.localToWorld(left); this.object.worldToLocal(left);      // rear grip
+        // the rear grip, or the fore grip above the reel when the rear is out of reach (rod swung back to cast)
+        const rear = _hl.set(0, 0, -0.26); rp.localToWorld(rear);
+        const fore = _hf.set(0, 0, 0.17); rp.localToWorld(fore);
+        c.bones[c._side.left + 'Arm'].getWorldPosition(_hs);
+        const dr = rear.distanceTo(_hs), df = fore.distanceTo(_hs);
+        if (this._lowHand === 'fore' ? dr < df - 0.05 : df < dr - 0.05) this._lowHand = this._lowHand === 'fore' ? 'rear' : 'fore';
+        const onFore = this._lowHand === 'fore';
+        left = (onFore ? _hl.copy(fore) : rear); this.object.worldToLocal(left);
         leftDir = rightDir;
+        gl = onFore ? (this.rod.seatRadius ?? 0.018) + 0.001 : this.rod.rearRadius ?? 0.024;
       }
     }
-    if (!left && this.tiller && this._axeT < 0) left = this.object.worldToLocal(_ht.copy(this.tiller));
+    if (!left && this.tiller && this._axeT < 0) {
+      left = this.object.worldToLocal(_ht.copy(this.tiller));
+      if (this.tillerDir) leftDir = _hd2.copy(this.tillerDir).transformDirection(_m4.copy(this.object.matrixWorld).invert());
+      gl = TILLER_R;
+    }
+    if (this._axeT >= 0) { gr = 0; gl = 0; }
+    c.grip('right', gr);
+    c.grip('left', gl, pinch);   // the reel knob: thumb, index and middle round it, the other two loose
+    if (this.axeHeld?.visible) {
+      c.grip('Right', AXE_R);                            // the hatchet is in the person's own right fist
+      // the wrist cocks and snaps (the hand turns, the hatchet stays square in the fist)
+      c.turnWrist('Right', this._axeAxis, this._axeWrist);
+    }
     c.reach({ right, left, rightDir, leftDir });
   }
 
@@ -241,7 +271,10 @@ export class Player {
   idle(dt) { this.speed = 0; this.character.animate(dt, 0); }
 }
 
-const _m4 = new THREE.Matrix4(), _qa = new THREE.Quaternion(), _X = new THREE.Vector3(1, 0, 0);
+const _m4 = new THREE.Matrix4(), _hd2 = new THREE.Vector3(), _hf = new THREE.Vector3(), _hs = new THREE.Vector3();
+/** Handle radii the fists close round (m): reel knob, tiller twist grip, hatchet handle. */
+const KNOB_R = 0.012, TILLER_R = 0.022, AXE_R = 0.016;
+const AXE_BOW = 0.009;
 
 /** Hatchet in the fist: handle along the grip (head on the thumb side), edge toward the knuckles. */
 function orientInFist(axe, bones, side) {
@@ -256,5 +289,9 @@ function orientInFist(axe, bones, side) {
   z.normalize();
   const x = new THREE.Vector3().crossVectors(y, z);
   axe.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
-  axe.scale.setScalar(1 / grip.getWorldScale(new THREE.Vector3()).x);
+  const gs = grip.getWorldScale(new THREE.Vector3()).x;
+  axe.scale.setScalar(1 / gs);
+  // the handle bows toward the edge: at the grip its middle is 9 mm forward of the model's origin, so shift
+  // it back onto the fist's axis
+  axe.position.set(0, 0, axe.isMesh ? -AXE_BOW : 0).applyQuaternion(axe.quaternion).divideScalar(gs);
 }
