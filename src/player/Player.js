@@ -1094,8 +1094,9 @@ const CAST_UP = [0.17, 0.62, 0.12], CAST_WIND = 0.45, CAST_DOWN = 0.8;
  * through the cast, comes back after it. fpUp: first person, how much further up (rad) than the usual fishing limit
  * the wind-up may take the rod, so it rises up the view and comes over.
  */
-/** First person: the eye's hold moves this far (angler space, m) at the top of the wind-up: up and back to the rod side. */
-const CAST_FP_HOLD = [0.05, 0.12, -0.06], _cfp = new THREE.Vector3();
+/** First person: the eye's hold moves this far (angler space, m) at the top of the wind-up: out to the rod side, so
+ * the reel goes aside as the rod stands up the view instead of filling its middle. */
+const CAST_FP_HOLD = [0.14, 0.02, 0.02], _cfp = new THREE.Vector3();
 const CAST_ROD = { back: -2.05, swing: -0.6, stop: -0.68, rigFwd: -0.1, strokeEnd: 0.3, hold: 0.12, settle: 0.45, rest: -0.45, blend: 0.4, backIn: 2.5, fpUp: 0.8 };
 /**
  * The cast's forward stroke and follow-through: the rod hand pushed out toward the water (angler space, m), all the way
