@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { loadGLTF } from '../core/loadModel.js';
+import { Quality } from '../render/Quality.js';
 
 /**
  * Procedural fish built from a species' `look` (see data/fish.js):
@@ -12,9 +13,13 @@ import { loadGLTF } from '../core/loadModel.js';
  *     eye: iris colour, iridescence: 0..1, glow: bool
  *   }
  *
- * The skin is painted onto a canvas (back-to-belly shading, markings, lateral line,
- * gill cover, mouth, scale texture) and wrapped round a lathe body. A shared scale
- * normal map and clearcoat/iridescence make it shimmer.
+ * The skin colour is painted onto a canvas per species (countershading, mottling, soft
+ * organic markings, lateral line, gill cover, lips, scale pockets). Every species shares
+ * one detail set laid out in body UV space, so it never tiles: a normal map of fine
+ * overlapping scales (smaller toward head and tail, none on the head) and a map of
+ * iridescence / roughness / silver per scale. A wet clearcoat sits on top. Fins share a
+ * ray texture whose alpha fades at the edge, and eyes share an iris texture.
+ * Low quality uses half-size skins and detail maps and no iridescence.
  *
  * Model space: length 1, nose at +z 0.5, tail at -0.5, back toward +y.
  * userData.tail and userData.body are animated by animateFish().
@@ -56,13 +61,23 @@ export async function loadFishParts(url = `${import.meta.env?.BASE_URL ?? '/'}mo
       const uv = g.attributes.uv;
       if (uv) { for (let i = 0; i < uv.count; i++) uv.setY(i, 1 - uv.getY(i)); uv.needsUpdate = true; }
       g.computeBoundingBox();
-      parts[o.name] = { geo: g, prof: o.name.startsWith('body_') ? measureProfile(g) : null };
+      parts[o.name] = { geo: g, prof: o.name.startsWith('body_') ? measureProfile(g) : null, rays: o.name.startsWith('body_') ? 0 : countRays(g) };
     });
     PARTS = parts;
   } catch (e) {
     console.warn('Fish parts not loaded, using built-in shapes', e);
   }
+  // the shared skin detail is a few hundred ms of work: do it while the game loads, not at the first bite
+  try { getDetailMaps(lowTier()); getFinRayTexture(); getEyeTexture(); } catch (e) { console.warn('Fish skin detail failed', e); }
   return !!PARTS;
+}
+
+/** Fins are sheets of 2 x rays - 1 columns (a ray, membrane, a ray...): the ray count from the distinct u values. */
+function countRays(g) {
+  const uv = g.attributes.uv; if (!uv) return 0;
+  const us = new Set();
+  for (let i = 0; i < uv.count; i++) us.add(Math.round(uv.getX(i) * 2000));
+  return Math.max(2, Math.round((us.size + 1) / 2));
 }
 
 /** Measure a body's real outline along its length: back height, belly depth and half-width per slice. */
@@ -94,7 +109,67 @@ function bentFin(name, zFront, zBack, height, baseFn, down = false) {
 }
 
 const skinCache = new Map();
-let scaleNormals = null, finTex = null;
+let detailMaps = null, finTex = null, finRayTex = null, eyeTex = null, scalePockets = null;
+const finRayByCount = new Map();
+
+const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
+const smooth = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+/** Low preset: smaller skins and detail maps, no iridescence (Intel UHD class GPUs). */
+const lowTier = () => { try { return Quality.tier === 'low'; } catch { return false; } };
+
+// Shared body layout in UV space, matching the anatomy modelled on the Blender bodies (tools/blender/fishlab_lib.py).
+// u' = distance round from the belly (0) to the back (0.5); v: 0 tail .. 1 nose.
+// Body sections are superellipses: u' is the section angle / 2pi, yn the height (-1 belly .. 1 back).
+const SECTION_E = 2.15;
+const ynOfUp = (up, e = SECTION_E) => { const c = -Math.cos(up * Math.PI * 2); return Math.sign(c) * Math.pow(Math.abs(c), 2 / e); };
+const upOfYn = (yn, e = SECTION_E) => Math.acos(-Math.sign(yn) * Math.pow(Math.min(Math.abs(yn), 1), e / 2)) / (Math.PI * 2);
+/** Lateral line: u' along the body (the bodies' groove: a gentle arch from v 0.08 to 0.8 at u' 0.31..0.325). */
+const LATERAL = (v) => {
+  const t = (0.84 - Math.sqrt(Math.max(0, 0.7056 - 0.48 * (THREE.MathUtils.clamp(v, 0.08, 0.8) - 0.08)))) / 0.24;
+  return 0.31 + 0.06 * t * (1 - t);
+};
+/** Gill-cover rear edge: v for a given u', furthest back at mid-height and curving forward above and below. */
+const gillEdge = (up, s0, c = 0.045) => {
+  const yn = ynOfUp(up);
+  return s0 + c * yn * yn + 0.03 * Math.max(-yn - 0.55, 0) ** 2 + 0.12 * Math.max(yn - 0.35, 0) ** 2;
+};
+const GILL = (up) => gillEdge(up, 0.752); // the shared scale map: an average body
+/**
+ * Per body shape, as modelled: gill-cover edge (s at mid-height, its forward curve c, the height range it
+ * runs over) and mouth line [gape end s, height at the tip, drop to the gape].
+ */
+const ANATOMY = {
+  slim: { op: 0.755, c: 0.045, yn: [-0.9, 0.72], mouth: [0.866, -0.12, 0.22] },
+  deep: { op: 0.745, c: 0.05, yn: [-0.9, 0.72], mouth: [0.905, -0.05, 0.25] },
+  torpedo: { op: 0.752, c: 0.045, yn: [-0.9, 0.72], mouth: [0.872, -0.1, 0.22] },
+  tall: { op: 0.75, c: 0.05, yn: [-0.85, 0.7], mouth: [0.95, 0, 0.1] },
+  long: { op: 0.765, c: 0.04, yn: [-0.9, 0.72], mouth: [0.858, -0.05, 0.18] },
+  eel: { op: 0.84, c: 0.02, yn: [-0.6, 0.05], mouth: [0.925, -0.08, 0.15] },
+  shark: { op: null, mouth: null },
+  round: { op: 0.775, c: 0.03, yn: [-0.35, 0.3], mouth: [0.968, -0.05, 0.05] },
+  disc: { op: 0.765, c: 0.05, yn: [-0.85, 0.7], mouth: [0.935, -0.05, 0.3] },
+  needle: { op: 0.785, c: 0.035, yn: [-0.85, 0.7], mouth: [0.905, -0.05, 0.1] },
+  flat: { op: null, mouth: [0.95, 0, 0.05] },
+};
+/** Where the eye sits on the skin (the model's eye is at v 0.86). */
+const EYE_V = 0.86;
+
+/** How a species' skin reads: scale relief, silver, slime. Derived from its look unless given there. */
+function skinLook(fish, shapeKey) {
+  const look = fish.look || {};
+  const scaleless = shapeKey === 'eel' || shapeKey === 'shark' || (shapeKey === 'flat' && /ray/.test(fish.id));
+  const smoothSkin = scaleless || !!look.barbels; // catfish, burbot, cod and friends: tiny buried scales
+  const side = new THREE.Color(look.colors?.side || fish.color || '#8899aa'), hsl = {};
+  side.getHSL(hsl);
+  const irid = look.iridescence ?? 0.3;
+  // silvery fish (pale, low saturation, high iridescence) get mirror-like flanks; bright reef colours stay paint-like
+  const metal = look.metal ?? THREE.MathUtils.clamp(irid * 0.95 * (1 - 0.75 * hsl.s) * (0.4 + 0.6 * hsl.l), 0, 0.8);
+  return {
+    relief: scaleless ? 0.14 : smoothSkin ? 0.28 : shapeKey === 'flat' ? 0.4 : 0.75,
+    pockets: scaleless ? 0 : smoothSkin ? 0.12 : 0.32,
+    metal, irid,
+  };
+}
 
 function bodyRadius(s, sh) {
   const p = Math.log(0.5) / Math.log(sh.girthAt);
@@ -141,23 +216,46 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
   const bellyAt = (s) => (part ? part.prof.bot(s) * ky : bodyRadius(s, sh) * H0);
 
   const glow = !!look.glow;
-  const skin = getSkin(fish);
+  const low = lowTier();
+  const sk = skinLook(fish, shapeKey);
+  // where the eye meets the skin (u' round from the belly), so the painted socket sits under the real eye
+  const eyeTop = Math.max(rad(EYE_V) * H0, 1e-3);
+  const eyeU = upOfYn(Math.min(0.18 * H0 / eyeTop, 0.95));
+  const skin = getSkin(fish, { eyeU, pockets: sk.pockets, low, anatomy: ANATOMY[shapeKey] || ANATOMY.torpedo });
+  const maps = getDetailMaps(low);
   const bodyMat = new THREE.MeshPhysicalMaterial({
-    map: skin, color: skin ? '#ffffff' : (look.colors?.side || fish.color || '#8899aa'), roughness: 0.32, metalness: 0.18,
-    clearcoat: 0.8, clearcoatRoughness: 0.18,
-    iridescence: look.iridescence ?? 0.3, iridescenceIOR: 1.35,
-    normalMap: getScaleNormals(), normalScale: new THREE.Vector2(0.35, 0.35),
+    map: skin, color: skin ? '#ffffff' : (look.colors?.side || fish.color || '#8899aa'),
+    // roughness and silver come per scale from the shared map (G = roughness, B = silver mask)
+    roughness: maps ? 1 : 0.34, roughnessMap: maps?.orm || null,
+    metalness: maps ? sk.metal : sk.metal * 0.5, metalnessMap: maps?.orm || null,
+    clearcoat: 1, clearcoatRoughness: 0.09, // the slime: a smooth wet layer over the scales
+    iridescence: low ? 0 : sk.irid * 0.8, iridescenceIOR: 1.33, iridescenceMap: maps?.orm || null,
+    // thickness follows each scale's roughness (G), so neighbouring scales shimmer in slightly different colours
+    iridescenceThicknessMap: maps?.orm || null, iridescenceThicknessMinimum: 150, iridescenceThicknessMaximum: maps ? 650 : 380,
+    normalMap: maps?.normal || null, normalScale: new THREE.Vector2(sk.relief, sk.relief),
     emissive: glow ? new THREE.Color(look.colors?.side || '#ffffff') : new THREE.Color(0),
     emissiveMap: glow && skin ? skin : null, emissiveIntensity: glow ? 0.35 : 0,
     transparent,
   });
 
   const finColor = new THREE.Color(fins.color || look.colors?.side || '#aaaaaa');
+  const rayTex = PARTS ? getFinRayTexture() : null; // Blender fins: shared rays, membrane and soft edge (alpha)
   const finMat = new THREE.MeshPhysicalMaterial({
-    color: finColor, map: PARTS ? null : getFinTexture(), roughness: 0.45, metalness: 0.05, // Blender fins carry real ray ridges
+    color: finColor, map: rayTex || getFinTexture(), roughness: 0.42, metalness: 0,
+    clearcoat: rayTex ? 0.5 : 0, clearcoatRoughness: 0.15,
     transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: !transparent,
+    alphaTest: rayTex ? 0.03 : 0,
     emissive: glow ? finColor : new THREE.Color(0), emissiveIntensity: glow ? 0.3 : 0,
   });
+  // one fin material per ray count, so the texture's rays lie on the modelled ones
+  const finMats = new Map();
+  const finFor = (name) => {
+    const r = PARTS?.[name]?.rays;
+    if (!rayTex || !r) return finMat;
+    if (!finMats.size) { finMat.map = getFinRayTexture(r); finMats.set(r, finMat); }
+    if (!finMats.has(r)) { const m = finMat.clone(); m.map = getFinRayTexture(r); finMats.set(r, m); }
+    return finMats.get(r);
+  };
 
   const group = new THREE.Group();
   const body = new THREE.Group();
@@ -183,7 +281,7 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
     tail.add(whip);
     extraWhip.push(whipMat);
   } else if (PARTS?.['tail_' + tailType]) {
-    const tm = new THREE.Mesh(PARTS['tail_' + tailType].geo, finMat);
+    const tm = new THREE.Mesh(PARTS['tail_' + tailType].geo, finFor('tail_' + tailType));
     tm.scale.set(0.7, tailH, 0.27);
     tail.add(tm);
   } else tail.add(new THREE.Mesh(finGeo(tailShape(tailType, tailH)), finMat));
@@ -201,12 +299,18 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
     H * (dorsalType === 'long' ? 0.9 : 0.85),
     (z) => rad(THREE.MathUtils.clamp(z + 0.5, 0.01, 0.99)) * H - H * 0.06);
   if (isRay) { /* rays: the wings are the body, no dorsal fin */ }
-  else if (blenderDorsal) body.add(new THREE.Mesh(blenderDorsal, finMat));
+  else if (blenderDorsal) body.add(new THREE.Mesh(blenderDorsal, finFor('dorsal_' + dorsalType)));
   else {
     const dorsal = new THREE.Mesh(finGeo(dorsalShape(dorsalType, H, dorsalBase)), finMat);
     dorsal.position.set(0, dorsalY, dorsalZ);
     body.add(dorsal);
   }
+
+  // adipose fin: the small fleshy fin between the dorsal and the tail (trout, char, salmon, whitefish, grayling, catfish)
+  const hasAdipose = look.adipose ?? /trout|char|salmon|whitefish|grayling|catfish/.test(fish.id);
+  const adipose = hasAdipose && !isRay && PARTS && bentFin('fin_adipose', -0.26, -0.34, H * 0.32,
+    (z) => rad(THREE.MathUtils.clamp(z + 0.5, 0.01, 0.99)) * H - H * 0.05);
+  if (adipose) body.add(new THREE.Mesh(adipose, finFor('fin_adipose')));
 
   const analY = -topAt(0.3) * 0.9, analZ = -0.17;
   const analBase = (x) => -topAt(sAt(x, analZ)) - analY + H * 0.1;
@@ -217,7 +321,7 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
   const blenderAnal = PARTS && bentFin('fin_anal', -0.08, -0.27, H * 0.55,
     (z) => -bellyAt(THREE.MathUtils.clamp(z + 0.5, 0.01, 0.99)) + H * 0.05, true);
   if (isRay) { /* no anal fin */ }
-  else if (blenderAnal) body.add(new THREE.Mesh(blenderAnal, finMat));
+  else if (blenderAnal) body.add(new THREE.Mesh(blenderAnal, finFor('fin_anal')));
   else {
     const anal = new THREE.Mesh(finGeo(analShape), finMat);
     anal.position.set(0, analY, analZ);
@@ -234,12 +338,13 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
     if (isRay) continue; // no separate side fins on a ray
     if (PARTS?.fin_pectoral) {
       // side fin swept back and angled out-and-down from just behind the gill cover
-      const pec = new THREE.Mesh(PARTS.fin_pectoral.geo, finMat);
+      const pec = new THREE.Mesh(PARTS.fin_pectoral.geo, finFor('fin_pectoral'));
       pec.scale.set(0.7, Math.max(H * 0.65, 0.05), Math.max(H * 0.65, 0.05) * 1.1);
       pec.rotation.set(0, 0, -sx * (Math.PI / 2 + 0.45));
       pec.position.set(sx * sideAt * 0.92, -H * 0.18, 0.2);
       body.add(pec);
-      const pel = new THREE.Mesh(PARTS.fin_pectoral.geo, finMat);
+      const pelName = PARTS.fin_pelvic ? 'fin_pelvic' : 'fin_pectoral';
+      const pel = new THREE.Mesh(PARTS[pelName].geo, finFor(pelName));
       pel.scale.set(0.7, Math.max(H * 0.42, 0.035), Math.max(H * 0.42, 0.035));
       pel.rotation.set(0, 0, -sx * (Math.PI - 0.55));
       pel.position.set(sx * sideW(0.6) * 0.5, -bellyAt(0.62) * 0.85, 0.08);
@@ -308,28 +413,48 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
     bulb.position.copy(curve.getPoint(1)); body.add(bulb);
   }
 
-  // ---- eyes: glossy iris + pupil, set into the head
-  const eyeR = THREE.MathUtils.clamp(H * 0.2, 0.022, 0.05) * (look.eyeSize || 1);
-  const irisMat = new THREE.MeshPhysicalMaterial({ color: look.eye || '#d8c070', roughness: 0.25, clearcoat: 1, transparent,
-    emissive: glow ? new THREE.Color(look.eye || '#ffffff') : new THREE.Color(0), emissiveIntensity: glow ? 0.6 : 0 });
-  const pupilMat = new THREE.MeshPhysicalMaterial({ color: '#050505', roughness: 0.05, clearcoat: 1, transparent });
-  const eyeZ = 0.36, eyeSide = sideW(0.86);
+  // ---- eyes: a shallow glossy dome set into the head. The shared iris texture is tinted by look.eye
+  // (gold, silver, red...); the pupil is black in it, and the clearcoat is the wet cornea with its highlight.
+  // the same radius as the eye sockets modelled on the Blender bodies (tools/blender/fishlab_lib.py, setup_eye)
+  const eyeR = THREE.MathUtils.clamp(H * 0.16, 0.019, 0.042) * (look.eyeSize || 1);
+  const eyeCol = new THREE.Color(look.eye || '#d8c070');
+  const irisMat = new THREE.MeshPhysicalMaterial({ color: eyeCol, map: getEyeTexture(), roughness: 0.3, metalness: 0.35,
+    clearcoat: 1, clearcoatRoughness: 0.02, transparent,
+    emissive: glow ? eyeCol.clone() : new THREE.Color(0), emissiveMap: glow ? getEyeTexture() : null, emissiveIntensity: glow ? 0.6 : 0 });
+  // the built-in (lathe) bodies have no eye socket: a soft fold of skin-coloured flesh rings the dome instead.
+  // The Blender bodies have a socket modelled round x = 0.78 x half-width (groove at 1.04 R, soft rim at 1.45 R).
+  const rimCol = new THREE.Color(look.colors?.back || '#555').lerp(new THREE.Color(look.colors?.side || '#888'), 0.6).multiplyScalar(0.8);
+  const pupilMat = new THREE.MeshPhysicalMaterial({ color: rimCol, roughness: 0.38, metalness: sk.metal * 0.5,
+    clearcoat: 1, clearcoatRoughness: 0.1, transparent });
+  const eyeZ = 0.36, eyeY = H * 0.18;
+  // body surface at the eye's height (bodies are superellipses)
+  const eyeSurf = sideW(EYE_V) * Math.pow(Math.max(0, 1 - Math.pow(Math.min(eyeY / eyeTop, 0.95), SECTION_E)), 1 / SECTION_E);
+  const eyeX = part ? eyeSurf - eyeR * 0.24 : eyeSurf - eyeR * 0.08; // the dome stands just proud of the skin, in its socket
+  const eyeGeo = eyeGeometry(eyeR), rimGeo = part ? null : new THREE.TorusGeometry(eyeR, eyeR * 0.12, 6, 24).rotateY(Math.PI / 2);
   for (const sx of [1, -1]) {
-    const iris = new THREE.Mesh(new THREE.SphereGeometry(eyeR, 14, 10), irisMat);
-    iris.position.set(sx * eyeSide * 0.78, H * 0.18, eyeZ);
-    const pupil = new THREE.Mesh(new THREE.SphereGeometry(eyeR * 0.6, 12, 8), pupilMat);
-    pupil.position.set(sx * (eyeSide * 0.78 + eyeR * 0.5), H * 0.18, eyeZ + eyeR * 0.1);
-    body.add(iris, pupil);
+    const eye = new THREE.Mesh(eyeGeo, irisMat);
+    eye.scale.set(sx * 0.45, 1, 1);
+    eye.rotation.y = -sx * 0.2; // looks a little forward
+    eye.position.set(sx * eyeX, eyeY, eyeZ);
+    body.add(eye);
+    if (!rimGeo) continue;
+    const rim = new THREE.Mesh(rimGeo, pupilMat);
+    rim.scale.set(0.5, 1, 1);
+    rim.rotation.y = -sx * 0.2;
+    rim.position.set(sx * (eyeX - eyeR * 0.02), eyeY, eyeZ);
+    body.add(rim);
   }
 
   // fins.opacity < 0.9 = more see-through fins
   const finOpacity = fins.opacity ?? 0.9;
-  finMat.opacity = finOpacity;
-  if (fins.color && !getFinTexture()) finMat.color.set(fins.color);
-  group.userData = { tail, body, mats: [bodyMat, finMat, irisMat, pupilMat, ...extraMats, ...extraWhip], finOpacity };
+  const allFins = [finMat, ...[...finMats.values()].filter((m) => m !== finMat)];
+  for (const m of allFins) m.opacity = finOpacity;
+  if (fins.color && !finMat.map) finMat.color.set(fins.color);
+  group.userData = { tail, body, mats: [bodyMat, finMat, irisMat, pupilMat, ...allFins.slice(1), ...extraMats, ...extraWhip], finOpacity, finMats: allFins };
   if (hashed) {
     group.userData.hashed = true;
     for (const m of group.userData.mats) { m.transparent = false; m.depthWrite = true; m.opacity = 1; }
+    if (rayTex) for (const m of allFins) m.alphaTest = 0.3; // solid fins: the soft edge becomes a cut-out
   }
   return group;
 }
@@ -413,38 +538,130 @@ function traceBase(shape, x0, x1, base) {
 
 // ---------------------------------------------------------------- textures
 
+/** Seeded random numbers (Park-Miller), so a species always gets the same skin. */
+function seeded(str) {
+  let seed = [...str].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 2147483647, 7) || 1;
+  return () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+}
+
 /**
- * Paint the skin. Canvas x = around the body (u: 0 belly, 0.25 one side, 0.5 back,
- * 0.75 other side, 1 belly); canvas y = along the body (top row = nose).
+ * Fractal value noise in 0..1, w x h, wrapping round in x (the belly seam stays invisible).
+ * cell: lattice size of the first octave in pixels; sx > 1 stretches the blobs round the body.
  */
-function getSkin(fish) {
+function fbm(w, h, rnd, cell, octaves = 4, sx = 1) {
+  const out = new Float32Array(w * h);
+  let amp = 1, total = 0;
+  for (let o = 0; o < octaves; o++) {
+    const gx = Math.max(2, Math.round(w / (cell * sx))), gy = Math.max(1, Math.round(h / cell));
+    const L = new Float32Array(gx * (gy + 1));
+    for (let i = 0; i < L.length; i++) L[i] = rnd();
+    for (let y = 0; y < h; y++) {
+      const fy = ((y + 0.5) / h) * gy, iy = Math.min(gy - 1, Math.floor(fy)), ty = fy - iy, sy = ty * ty * (3 - 2 * ty);
+      for (let x = 0; x < w; x++) {
+        const fx = ((x + 0.5) / w) * gx, fl = Math.floor(fx), tx = fx - fl, s = tx * tx * (3 - 2 * tx);
+        const ix = fl % gx, ix1 = (ix + 1) % gx;
+        const a = L[iy * gx + ix], b = L[iy * gx + ix1], c = L[(iy + 1) * gx + ix], d = L[(iy + 1) * gx + ix1];
+        out[y * w + x] += amp * ((a + (b - a) * s) * (1 - sy) + (c + (d - c) * s) * sy);
+      }
+    }
+    total += amp; amp *= 0.5; cell /= 2;
+  }
+  for (let i = 0; i < out.length; i++) out[i] /= total;
+  return out;
+}
+
+function makeCanvas(w, h) {
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  return cv;
+}
+
+/** A small canvas from per-pixel values: fn(i, x, y) -> [r, g, b, a] in 0..255. Drawn scaled up, it stays smooth. */
+function pixelCanvas(w, h, fn) {
+  const cv = makeCanvas(w, h), g = cv.getContext('2d'), im = g.createImageData(w, h), d = im.data;
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) { const p = fn(i, x, y); d[i * 4] = p[0]; d[i * 4 + 1] = p[1]; d[i * 4 + 2] = p[2]; d[i * 4 + 3] = p[3]; }
+  g.putImageData(im, 0, 0);
+  return cv;
+}
+
+const hexRgb = (hex) => { const c = new THREE.Color(hex); return [c.r, c.g, c.b].map((x) => Math.round(THREE.MathUtils.clamp(x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 1 / 2.4) - 0.055, 0, 1) * 255)); };
+const rgba = (hex, a) => { const [r, g, b] = hexRgb(hex); return `rgba(${r},${g},${b},${a})`; };
+const upOfU = (u) => (u < 0.5 ? u : 1 - u);
+
+/**
+ * Paint the skin colour. Canvas x = around the body (u: 0 belly, 0.25 one side, 0.5 back,
+ * 0.75 other side, 1 belly); canvas y = along the body (top row = nose).
+ * The relief (scales) comes from the shared detail maps; here only colour.
+ */
+function getSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANATOMY.torpedo } = {}) {
   if (skinCache.has(fish.id)) return skinCache.get(fish.id);
   if (!HAS_DOM) return null; // Node/tests: no canvas, the material falls back to plain colour
   const look = fish.look || {};
   const col = look.colors || { back: '#445566', side: fish.color || '#8899aa', belly: '#f2f2ee' };
   const pat = look.pattern || { type: 'none' };
-  const W = 1024, Hh = 512;
-  const cv = document.createElement('canvas'); cv.width = W; cv.height = Hh;
+  const W = low ? 512 : 1024, Hh = W / 2, k = W / 1024; // k: patterns are sized for the 1024 skin
+  const cv = makeCanvas(W, Hh);
   const g = cv.getContext('2d');
-  const Y = (v) => (1 - v) * Hh; // v: 0 tail .. 1 nose
-  let seed = [...fish.id].reduce((a, c) => a * 31 + c.charCodeAt(0), 7) % 2147483647;
-  const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+  g.imageSmoothingQuality = 'high';
+  const Y = (v) => (1 - v) * Hh;
+  const rnd = seeded(fish.id);
 
-  // back-to-belly shading (mirrored around the back at u = 0.5)
+  // 1) countershading: dark back with a darker ridge, bright (silvery) flanks, pale belly; mirrored round the back
+  const back = new THREE.Color(col.back), side = new THREE.Color(col.side), belly = new THREE.Color(col.belly);
+  const tone = (up) => {
+    const c = belly.clone().lerp(side, smooth(0.06, 0.2, up)).lerp(back, smooth(0.27, 0.44, up));
+    return c.multiplyScalar((1 - 0.25 * smooth(0.43, 0.5, up)) * (1 + 0.06 * Math.exp(-(((up - 0.22) / 0.05) ** 2))));
+  };
   const grad = g.createLinearGradient(0, 0, W, 0);
-  [[0, col.belly], [0.16, col.belly], [0.3, col.side], [0.42, col.back], [0.5, col.back],
-   [0.58, col.back], [0.7, col.side], [0.84, col.belly], [1, col.belly]].forEach(([o, c]) => grad.addColorStop(o, c));
+  for (let i = 0; i <= 50; i++) { const up = i / 100, s = '#' + tone(up).getHexString(); grad.addColorStop(up, s); grad.addColorStop(1 - up, s); }
   g.fillStyle = grad; g.fillRect(0, 0, W, Hh);
 
-  // head slightly darker on top, tail stalk a little darker
-  const headG = g.createLinearGradient(0, 0, 0, Hh);
-  headG.addColorStop(0, 'rgba(0,0,0,0.18)'); headG.addColorStop(0.18, 'rgba(0,0,0,0)');
-  headG.addColorStop(0.85, 'rgba(0,0,0,0)'); headG.addColorStop(1, 'rgba(0,0,0,0.15)');
-  g.fillStyle = headG; g.fillRect(W * 0.3, 0, W * 0.4, Hh);
+  // 2) along the body: darker crown and snout, darker tail stalk on top
+  const crown = g.createLinearGradient(0, Y(1), 0, Y(0.7));
+  crown.addColorStop(0, 'rgba(0,0,0,0.24)'); crown.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = crown; g.fillRect(W * 0.32, 0, W * 0.36, Y(0.7));
+  const stalk = g.createLinearGradient(0, Y(0.25), 0, Y(0));
+  stalk.addColorStop(0, 'rgba(0,0,0,0)'); stalk.addColorStop(1, 'rgba(0,0,0,0.16)');
+  g.fillStyle = stalk; g.fillRect(W * 0.18, Y(0.25), W * 0.64, Hh * 0.25);
 
-  for (const p of Array.isArray(pat) ? pat : [pat]) paintPattern(g, p, W, Hh, Y, rnd);
-  g.globalAlpha = 1;
-  paintDetails(g, W, Hh, Y);
+  // 3) natural irregularity: broad mottling and a fine grain over everything
+  const big = fbm(128, 64, rnd, 18, 4);
+  g.globalCompositeOperation = 'soft-light'; g.globalAlpha = 0.55;
+  g.drawImage(pixelCanvas(128, 64, (i) => { const v = THREE.MathUtils.clamp(128 + (big[i] - 0.5) * 420, 0, 255); return [v, v, v, 255]; }), 0, 0, W, Hh);
+  const fine = fbm(256, 128, rnd, 6, 2);
+  g.globalCompositeOperation = 'overlay'; g.globalAlpha = 0.16;
+  g.drawImage(pixelCanvas(256, 128, (i) => { const v = THREE.MathUtils.clamp(128 + (fine[i] - 0.5) * 500, 0, 255); return [v, v, v, 255]; }), 0, 0, W, Hh);
+  g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
+  // keep the belly clean and pale
+  const bel = g.createLinearGradient(0, 0, W, 0), bc = '#' + belly.getHexString();
+  bel.addColorStop(0, rgba(bc, 0.55)); bel.addColorStop(0.1, rgba(bc, 0)); bel.addColorStop(0.9, rgba(bc, 0)); bel.addColorStop(1, rgba(bc, 0.55));
+  g.fillStyle = bel; g.fillRect(0, 0, W, Hh);
+
+  // 4) markings, on their own layer: irregular shapes, broken up by noise, then softened onto the skin
+  const layer = makeCanvas(W, Hh), lg = layer.getContext('2d');
+  lg.imageSmoothingQuality = 'high';
+  for (const p of Array.isArray(pat) ? pat : [pat]) paintPattern(lg, p, W, Hh, Y, rnd, k);
+  lg.globalAlpha = 1;
+  if (!(Array.isArray(pat) ? pat : [pat]).every((p) => !p.type || p.type === 'none')) {
+    const br = fbm(256, 128, rnd, 5, 3);
+    lg.globalCompositeOperation = 'destination-out';
+    lg.drawImage(pixelCanvas(256, 128, (i) => [0, 0, 0, smooth(0.5, 0.74, br[i]) * 150]), 0, 0, W, Hh);
+    lg.globalCompositeOperation = 'source-over';
+    if ('filter' in g) g.filter = `blur(${(1.4 * k).toFixed(2)}px)`;
+    g.drawImage(layer, 0, 0);
+    if ('filter' in g) g.filter = 'none';
+  }
+
+  // 5) anatomy: lateral line, gill cover, eye socket, nostril, lips
+  paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy);
+
+  // 6) scale pockets: each scale is a little darker where it emerges from under the one in front
+  const pk = getScalePockets();
+  if (pk && pockets > 0) {
+    g.globalCompositeOperation = 'multiply'; g.globalAlpha = pockets;
+    g.drawImage(pk, 0, 0, W, Hh);
+    g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
+  }
+
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8;
@@ -452,188 +669,477 @@ function getSkin(fish) {
   return tex;
 }
 
-function paintPattern(g, pat, W, Hh, Y, rnd) {
+function paintPattern(g, pat, W, Hh, Y, rnd, k) {
   g.globalAlpha = 1;
-  g.fillStyle = pat.color || '#000';
-  g.strokeStyle = pat.color || '#000';
+  const color = pat.color || '#000';
+  g.fillStyle = color;
+  g.strokeStyle = color;
   const count = pat.count || 6;
-  const upper = (fn) => { for (const side of [0, 1]) fn(side); }; // paint both flanks
-  const dot = (u, v, r) => { g.beginPath(); g.arc(u * W, Y(v), r, 0, Math.PI * 2); g.fill(); };
+  const X = (u) => u * W;
+  const sides = (fn) => { for (const side of [0, 1]) fn(side); }; // paint both flanks
+  // an upper-body position round the body: u' biased toward the back, either flank
+  const flankU = (lo = 0.22, bias = 0.8) => { const up = 0.5 - (0.5 - lo) * Math.pow(rnd(), bias); return rnd() < 0.5 ? up : 1 - up; };
+  // an irregular blob (wobbly outline) of radii rx, ry pixels
+  const blob = (u, v, rx, ry, rot = 0, rough = 0.3) => {
+    const n = 22, p1 = rnd() * 6.3, p2 = rnd() * 6.3, p3 = rnd() * 6.3;
+    const a1 = rough * (0.5 + rnd() * 0.5), a2 = rough * 0.5 * rnd(), a3 = rough * 0.3 * rnd();
+    const cx = X(u), cy = Y(v), cr = Math.cos(rot), sr = Math.sin(rot);
+    g.beginPath();
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2, r = 1 + a1 * Math.sin(2 * a + p1) + a2 * Math.sin(3 * a + p2) + a3 * Math.sin(5 * a + p3);
+      const px = Math.cos(a) * rx * r, py = Math.sin(a) * ry * r;
+      const x = cx + px * cr - py * sr, y = cy + px * sr + py * cr;
+      if (i) g.lineTo(x, y); else g.moveTo(x, y);
+    }
+    g.closePath(); g.fill();
+  };
+  // fill a noise field as a soft mask in the pattern colour: alphaFn(noise, u', v) -> 0..1
+  const noiseMask = (w, h, cell, oct, sx, alphaFn) => {
+    const n = fbm(w, h, rnd, cell, oct, sx), [r, gg, b] = hexRgb(color);
+    g.drawImage(pixelCanvas(w, h, (i, x, y) => [r, gg, b, 255 * clamp01(alphaFn(n[i], upOfU((x + 0.5) / w), 1 - (y + 0.5) / h))]), 0, 0, W, Hh);
+  };
+  // fades across the body from the back (opaque) toward the belly
+  const backFade = (ext, a = 1) => {
+    const gr = g.createLinearGradient(X(0.5 - ext), 0, X(0.5 + ext), 0);
+    gr.addColorStop(0, rgba(color, 0)); gr.addColorStop(0.3, rgba(color, a)); gr.addColorStop(0.7, rgba(color, a)); gr.addColorStop(1, rgba(color, 0));
+    return gr;
+  };
 
   switch (pat.type) {
     case 'speckles': // fine freckles all over the upper body
-      for (let k = 0; k < count * 60; k++) { g.globalAlpha = 0.4 + rnd() * 0.4; dot(0.22 + rnd() * 0.56, 0.05 + rnd() * 0.9, 1 + rnd() * 2); }
-      break;
-    case 'rosettes': // broken rings with a paler centre (leopard-like)
-      for (let k = 0; k < count * 8; k++) {
-        const u = 0.26 + rnd() * 0.48, v = 0.1 + rnd() * 0.78, r = 7 + rnd() * 7;
-        g.globalAlpha = 0.75; g.lineWidth = 3 + rnd() * 2;
-        for (let a = 0; a < 4; a++) { g.beginPath(); g.arc(u * W, Y(v), r, a * 1.57 + rnd() * 0.4, a * 1.57 + 1.1); g.stroke(); }
+      for (let i = 0; i < count * 70; i++) {
+        g.globalAlpha = 0.3 + rnd() * 0.5;
+        const r = (0.7 + rnd() * rnd() * 2.4) * k;
+        blob(flankU(0.2, 0.9), 0.05 + rnd() * 0.9, r, r * (0.8 + rnd() * 0.4), rnd() * 3, 0.25);
       }
       break;
-    case 'saddles': // dark blotches over the back
-      g.globalAlpha = 0.6;
-      for (let k = 0; k < count; k++) {
-        const v = 0.15 + (k / Math.max(1, count - 1)) * 0.65;
-        g.beginPath(); g.ellipse(W / 2, Y(v), W * 0.17, Hh * 0.035, 0, 0, Math.PI * 2); g.fill();
+    case 'rosettes': // broken rings with a paler centre (leopard-like)
+      for (let i = 0; i < count * 8; i++) {
+        const u = 0.26 + rnd() * 0.48, v = 0.1 + rnd() * 0.78, r = (6 + rnd() * 8) * k;
+        g.globalAlpha = 0.6 + rnd() * 0.25; g.lineWidth = (2.5 + rnd() * 2.5) * k;
+        for (let a = 0; a < 4; a++) {
+          if (rnd() < 0.2) continue;
+          const a0 = a * 1.57 + rnd() * 0.5;
+          g.beginPath(); g.ellipse(X(u), Y(v), r * (0.9 + rnd() * 0.25), r * (0.8 + rnd() * 0.3), rnd(), a0, a0 + 0.8 + rnd() * 0.5); g.stroke();
+        }
+      }
+      break;
+    case 'saddles': // dark blotches over the back, fading down the flanks
+      for (let i = 0; i < count; i++) {
+        const v = 0.15 + (i / Math.max(1, count - 1)) * 0.65 + (rnd() - 0.5) * 0.03;
+        g.globalAlpha = 0.5 + rnd() * 0.2; g.fillStyle = backFade(0.2);
+        blob(0.5, v, W * (0.15 + rnd() * 0.05), Hh * (0.03 + rnd() * 0.015), (rnd() - 0.5) * 0.2, 0.35);
       }
       break;
     case 'ocellus': { // eye-spot(s) near the tail: dark disc with a bright ring
       const v = pat.at ?? 0.22;
-      upper((side) => {
+      sides((side) => {
         const u = side ? 0.66 : 0.34;
-        g.globalAlpha = 1; g.fillStyle = pat.ring || '#ffffff'; dot(u, v, 22);
-        g.fillStyle = pat.color || '#111'; dot(u, v, 16);
+        g.globalAlpha = 0.95; g.fillStyle = pat.ring || '#ffffff'; blob(u, v, 22 * k, 21 * k, 0, 0.08);
+        g.fillStyle = color; blob(u, v, 15.5 * k, 15 * k, 0, 0.1);
       });
       break;
     }
-    case 'neon': // one glowing line along each flank
-      g.globalAlpha = 0.95; g.lineWidth = pat.width || 10;
-      g.shadowColor = pat.color; g.shadowBlur = 14;
-      upper((side) => { const u = side ? 0.62 : 0.38; g.beginPath(); g.moveTo(u * W, Y(0.9)); g.lineTo(u * W, Y(0.12)); g.stroke(); });
+    case 'neon': // one glowing line along each flank, gently wavering
+      g.globalAlpha = 0.95; g.lineWidth = (pat.width || 10) * k; g.lineCap = 'round';
+      g.shadowColor = color; g.shadowBlur = 14 * k;
+      sides((side) => {
+        const u = side ? 0.62 : 0.38, ph = rnd() * 6;
+        g.beginPath();
+        for (let v = 0.9; v >= 0.12; v -= 0.02) { const x = X(u + Math.sin(v * 9 + ph) * 0.004); if (v > 0.89) g.moveTo(x, Y(v)); else g.lineTo(x, Y(v)); }
+        g.stroke();
+      });
       g.shadowBlur = 0;
       break;
-    case 'reticulated': // a net of fine lines
-      g.globalAlpha = 0.7; g.lineWidth = 3;
-      for (let k = 0; k < count * 10; k++) {
-        const u = 0.2 + rnd() * 0.6, v = rnd();
-        g.beginPath(); g.moveTo(u * W, Y(v)); g.quadraticCurveTo((u + (rnd() - 0.5) * 0.06) * W, Y(v + 0.04), (u + (rnd() - 0.5) * 0.08) * W, Y(v + (rnd() - 0.5) * 0.12)); g.stroke();
+    case 'reticulated': { // wavy lines over the back that now and then join up (mackerel bars, wrasse nets)
+      const n = count * 5, ys = [];
+      g.lineCap = 'round'; g.lineJoin = 'round';
+      for (let i = 0; i < n; i++) {
+        const vc = 0.08 + ((i + 0.3 + rnd() * 0.4) / n) * 0.72, ext = 0.13 + rnd() * 0.07, f1 = 25 + rnd() * 20, ph = rnd() * 6, amp = 0.006 + rnd() * 0.008;
+        const vAt = (u) => vc + Math.sin(u * f1 + ph) * amp + Math.sin(u * 61 + ph * 3) * amp * 0.3 + (u - 0.5) * (rnd() - 0.5) * 0.02;
+        g.globalAlpha = 0.55 + rnd() * 0.3; g.lineWidth = (2 + rnd() * 2.5) * k;
+        g.beginPath();
+        for (let u = 0.5 - ext; u <= 0.5 + ext; u += 0.006) { const y = Y(vAt(u)); if (u === 0.5 - ext) g.moveTo(X(u), y); else g.lineTo(X(u), y); }
+        g.stroke();
+        ys.push(vc);
+      }
+      for (let i = 0; i < n * 2; i++) { // short links between neighbouring lines
+        const j = Math.floor(rnd() * (ys.length - 1)), u = 0.5 + (rnd() - 0.5) * 0.3;
+        g.globalAlpha = 0.5; g.lineWidth = (1.5 + rnd() * 1.5) * k;
+        g.beginPath(); g.moveTo(X(u), Y(ys[j])); g.quadraticCurveTo(X(u + (rnd() - 0.5) * 0.03), Y((ys[j] + ys[j + 1]) / 2), X(u + (rnd() - 0.5) * 0.04), Y(ys[j + 1])); g.stroke();
       }
       break;
+    }
     case 'patch': { // a soft-edged colour patch: v = [from, to] along the body
       const [v0, v1] = pat.v || [0.3, 0.7];
       g.globalAlpha = pat.alpha ?? 0.85;
-      g.beginPath(); g.ellipse(W / 2, Y((v0 + v1) / 2), W * (pat.width || 0.25), Hh * (v1 - v0) / 2, 0, 0, Math.PI * 2); g.fill();
+      blob(0.5, (v0 + v1) / 2, W * (pat.width || 0.25), Hh * (v1 - v0) / 2, 0, 0.12);
       break;
     }
     case 'blobs': // big irregular patches (koi-like)
-      for (let k = 0; k < count; k++) {
+      for (let i = 0; i < count; i++) {
         g.globalAlpha = 0.9;
-        g.beginPath(); g.ellipse((0.3 + rnd() * 0.4) * W, Y(0.15 + rnd() * 0.7), 30 + rnd() * 60, 20 + rnd() * 40, rnd() * 3, 0, Math.PI * 2); g.fill();
+        blob(0.3 + rnd() * 0.4, 0.15 + rnd() * 0.7, (30 + rnd() * 60) * k, (20 + rnd() * 40) * k, rnd() * 3, 0.35);
       }
       break;
-    case 'rings': // thin rings all the way round (seahorses, sea snakes)
-      g.globalAlpha = 0.5;
-      for (let k = 0; k < count; k++) g.fillRect(0, Y(0.05 + (k / count) * 0.9), W, 3);
-      break;
-    case 'bars': // vertical bars across the back and flanks
-      for (let k = 0; k < count; k++) {
-        const v = 0.18 + (k / (count - 1)) * 0.56;
-        const bw = Hh * 0.045;
-        const bar = g.createLinearGradient(0, 0, W, 0);
-        bar.addColorStop(0.2, 'rgba(0,0,0,0)'); bar.addColorStop(0.36, pat.color); bar.addColorStop(0.64, pat.color); bar.addColorStop(0.8, 'rgba(0,0,0,0)');
-        g.globalAlpha = 0.55; g.fillStyle = bar;
-        g.beginPath(); g.ellipse(W / 2, Y(v), W * 0.32, bw, 0, 0, Math.PI * 2); g.fill();
+    case 'rings': // thin wavering rings all the way round (seahorses, sea snakes)
+      g.globalAlpha = 0.5; g.lineWidth = 3 * k;
+      for (let i = 0; i < count; i++) {
+        const v = 0.05 + (i / count) * 0.9, ph = rnd() * 6;
+        g.beginPath();
+        for (let x = 0; x <= W; x += 8 * k) { const y = Y(v) + Math.sin((x / W) * 12 + ph) * 1.5 * k; if (x) g.lineTo(x, y); else g.moveTo(x, y); }
+        g.stroke();
       }
       break;
-    case 'stripes': // dark lines running nose to tail
-      g.globalAlpha = 0.6;
-      for (let k = 1; k <= count; k++) {
+    case 'bars': // vertical bars over the back, tapering and fading down the flanks, with ragged edges
+      for (let i = 0; i < count; i++) {
+        const vc = 0.18 + (i / Math.max(1, count - 1)) * 0.56 + (rnd() - 0.5) * 0.02;
+        const ext = 0.3 + rnd() * 0.05, bw = Hh * (0.036 + rnd() * 0.014), lean = (rnd() - 0.5) * 0.02, ph = rnd() * 6;
+        g.globalAlpha = 0.6 + rnd() * 0.15; g.fillStyle = backFade(ext);
+        const pts = [];
+        for (let s = -1; s <= 1.0001; s += 0.05) {
+          const up = Math.abs(s) * ext, taper = 1 - 0.45 * Math.abs(s);
+          pts.push([0.5 + s * ext, vc + lean * Math.abs(s), bw * taper, Math.sin(s * 7 + ph) * 0.25 + Math.sin(s * 17 + ph * 2) * 0.12, up]);
+        }
+        g.beginPath();
+        pts.forEach(([u, v, w, wob], j) => { const x = X(u), y = Y(v) - w * (1 + wob); if (j) g.lineTo(x, y); else g.moveTo(x, y); });
+        for (let j = pts.length - 1; j >= 0; j--) { const [u, v, w, wob] = pts[j]; g.lineTo(X(u), Y(v) + w * (1 - wob * 0.8)); }
+        g.closePath(); g.fill();
+      }
+      break;
+    case 'stripes': // dark lines running nose to tail, made of dashes along the scale rows
+      for (let i = 1; i <= count; i++) {
         for (const sgn of [-1, 1]) {
-          const u = 0.5 + sgn * (0.06 + k * 0.032);
-          g.fillRect(u * W - 3, Y(0.9), 6, Hh * 0.78);
+          const u0 = 0.5 + sgn * (0.06 + i * 0.032), ph = rnd() * 6;
+          for (let v = 0.8; v > 0.1; v -= 0.012) {
+            if (rnd() < 0.1) continue;
+            g.globalAlpha = 0.5 + rnd() * 0.25;
+            const u = u0 + sgn * (LATERAL(v) - 0.33) * 0.15 + Math.sin(v * 14 + ph) * 0.003;
+            const taper = smooth(0.08, 0.2, v) * (1 - smooth(0.72, 0.82, v)) * 0.6 + 0.4;
+            blob(u, v, 3.2 * k * taper, Hh * 0.0085, 0, 0.2);
+          }
         }
       }
       break;
-    case 'band': // one bright lateral band (minnows, sardines)
-      g.globalAlpha = 0.85;
-      upper((side) => {
-        const u = side ? 0.71 : 0.29;
-        const b = g.createLinearGradient((u - 0.05) * W, 0, (u + 0.05) * W, 0);
-        b.addColorStop(0, 'rgba(255,255,255,0)'); b.addColorStop(0.5, pat.color); b.addColorStop(1, 'rgba(255,255,255,0)');
-        g.fillStyle = b; g.fillRect((u - 0.05) * W, Y(0.92), W * 0.1, Hh * 0.86);
+    case 'band': // one bright lateral band (minnows, sardines), its edges wavering a little
+      sides((side) => {
+        const u = side ? 0.71 : 0.29, ph = rnd() * 6;
+        const b = g.createLinearGradient(X(u - 0.055), 0, X(u + 0.055), 0);
+        b.addColorStop(0, rgba(color, 0)); b.addColorStop(0.5, rgba(color, 1)); b.addColorStop(1, rgba(color, 0));
+        g.fillStyle = b; g.globalAlpha = 0.8;
+        g.beginPath();
+        for (let v = 0.92; v >= 0.06; v -= 0.02) { const w = 0.05 + Math.sin(v * 11 + ph) * 0.006; if (v > 0.91) g.moveTo(X(u - w), Y(v)); else g.lineTo(X(u - w), Y(v)); }
+        for (let v = 0.06; v <= 0.92; v += 0.02) g.lineTo(X(u + 0.05 + Math.sin(v * 13 + ph) * 0.006), Y(v));
+        g.closePath(); g.fill();
       });
       break;
-    case 'spots':
-      g.globalAlpha = 0.7;
-      for (let k = 0; k < count * 12; k++) {
-        const u = 0.3 + rnd() * 0.4, v = 0.12 + rnd() * 0.75, r = 3 + rnd() * 6;
-        g.beginPath(); g.arc(u * W, Y(v), r, 0, Math.PI * 2); g.fill();
+    case 'spots': // irregular spots of mixed size, densest over the back
+      for (let i = 0; i < count * 12; i++) {
+        g.globalAlpha = 0.55 + rnd() * 0.3;
+        const r = (2.2 + rnd() * rnd() * 7) * k;
+        blob(flankU(0.24, 0.7), 0.12 + rnd() * 0.75, r, r * (0.75 + rnd() * 0.4), rnd() * 3, 0.28);
       }
       break;
-    case 'mottled':
-      for (let k = 0; k < 90; k++) {
-        g.globalAlpha = 0.15 + rnd() * 0.25;
-        const u = 0.22 + rnd() * 0.56, v = rnd();
-        g.beginPath(); g.ellipse(u * W, Y(v), 10 + rnd() * 30, 6 + rnd() * 16, rnd() * 3, 0, Math.PI * 2); g.fill();
-      }
+    case 'mottled': // organic blotches from noise, strongest over the back
+      noiseMask(128, 64, 13, 4, 1.3, (n, up) => smooth(0.5, 0.66, n) * 0.75 * (0.3 + 0.7 * smooth(0.1, 0.3, up)));
       break;
     case 'glow': // soft luminous patches and sparkles
-      for (let k = 0; k < 14; k++) {
+      for (let i = 0; i < 14; i++) {
         const u = 0.25 + rnd() * 0.5, v = 0.1 + rnd() * 0.8;
-        const rg = g.createRadialGradient(u * W, Y(v), 0, u * W, Y(v), 40 + rnd() * 50);
-        rg.addColorStop(0, pat.color); rg.addColorStop(1, 'rgba(255,255,255,0)');
+        const rg = g.createRadialGradient(X(u), Y(v), 0, X(u), Y(v), (40 + rnd() * 50) * k);
+        rg.addColorStop(0, color); rg.addColorStop(1, 'rgba(255,255,255,0)');
         g.globalAlpha = 0.5; g.fillStyle = rg; g.fillRect(0, 0, W, Hh);
       }
       g.fillStyle = '#ffffff';
-      for (let k = 0; k < 160; k++) {
+      for (let i = 0; i < 160; i++) {
         g.globalAlpha = 0.4 + rnd() * 0.6;
-        g.beginPath(); g.arc(rnd() * W, rnd() * Hh, 0.8 + rnd() * 1.6, 0, Math.PI * 2); g.fill();
+        g.beginPath(); g.arc(rnd() * W, rnd() * Hh, (0.8 + rnd() * 1.6) * k, 0, Math.PI * 2); g.fill();
       }
       break;
   }
-}
-
-function paintDetails(g, W, Hh, Y) {
   g.globalAlpha = 1;
-  // lateral line
-  g.strokeStyle = 'rgba(255,255,255,0.35)'; g.lineWidth = 2;
-  for (const u of [0.31, 0.69]) {
-    g.beginPath(); g.moveTo(u * W, Y(0.8));
-    g.quadraticCurveTo((u + (u < 0.5 ? 0.03 : -0.03)) * W, Y(0.5), u * W, Y(0.08)); g.stroke();
-  }
-  // gill covers
-  g.strokeStyle = 'rgba(0,0,0,0.35)'; g.lineWidth = 3;
-  for (const u0 of [0.06, 0.56]) {
-    g.beginPath(); g.moveTo(u0 * W, Y(0.76));
-    g.quadraticCurveTo((u0 + 0.19) * W, Y(0.8), (u0 + 0.38) * W, Y(0.78)); g.stroke();
-  }
-  // mouth
-  g.strokeStyle = 'rgba(30,15,10,0.75)'; g.lineWidth = 4;
-  g.beginPath(); g.moveTo(W * 0.0, Y(0.975)); g.lineTo(W * 0.1, Y(0.985)); g.stroke();
-  g.beginPath(); g.moveTo(W * 0.9, Y(0.985)); g.lineTo(W * 1.0, Y(0.975)); g.stroke();
-
-  // scales: rows of small overlapping arcs
-  g.strokeStyle = 'rgba(0,0,0,0.12)'; g.lineWidth = 1.2;
-  const cs = 14;
-  for (let row = 0; row * cs * 0.7 < Hh * 0.8; row++) {
-    for (let x = (row % 2) * cs / 2; x < W; x += cs) {
-      g.beginPath(); g.arc(x, Hh * 0.18 + row * cs * 0.7, cs * 0.55, 0.15 * Math.PI, 0.85 * Math.PI); g.stroke();
-    }
-  }
 }
 
-/** Shared normal map of overlapping scales, for shimmer. */
-function getScaleNormals() {
-  if (scaleNormals) return scaleNormals;
-  const S = 256, cells = 16;
-  const h = new Float32Array(S * S);
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      let fy = (y / S) * cells, fx = (x / S) * cells + (Math.floor(fy) % 2) * 0.5;
-      fx -= Math.floor(fx); fy -= Math.floor(fy);
-      const d = Math.hypot(fx - 0.5, fy * 0.9);
-      h[y * S + x] = Math.max(0, 1 - d) * (1 - fy * 0.4);
+function paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy) {
+  const X = (u) => u * W;
+  g.globalAlpha = 1; g.lineCap = 'round';
+  const op = anatomy.op, opC = anatomy.c ?? 0.045, [ynLo, ynHi] = anatomy.yn || [-0.9, 0.72], mouth = anatomy.mouth;
+  // lateral line: a fine pale line of pores along the body's groove, from the gill cover to the tail
+  const vEnd = Math.min(0.8, (op ?? 0.72) - 0.015);
+  for (const side of [0, 1]) {
+    const U = (v) => X(side ? 1 - LATERAL(v) : LATERAL(v));
+    g.strokeStyle = 'rgba(255,255,255,0.2)'; g.lineWidth = 1.5 * k;
+    g.beginPath(); g.moveTo(U(vEnd), Y(vEnd));
+    for (let v = vEnd; v > 0.05; v -= 0.01) g.lineTo(U(v), Y(v));
+    g.stroke();
+    g.fillStyle = 'rgba(20,20,20,0.26)';
+    for (let v = vEnd; v > 0.06; v -= 0.011) { g.beginPath(); g.ellipse(U(v), Y(v), 1.1 * k, 1.6 * k, 0, 0, Math.PI * 2); g.fill(); }
+  }
+  for (const side of [0, 1]) {
+    g.save();
+    if (side) { g.translate(W, 0); g.scale(-1, 1); } // the other flank, mirrored
+    if (op) {
+      // gill cover: a shadowed rear edge with a bright rim just ahead of it (the modelled lip catches light
+      // too), a sheen on the cheek and the faint preopercle line
+      const u0 = upOfYn(ynLo), u1 = upOfYn(ynHi);
+      const cheek = g.createRadialGradient(X(0.24), Y(op + 0.06), 0, X(0.24), Y(op + 0.06), Hh * 0.07);
+      cheek.addColorStop(0, 'rgba(255,255,255,0.13)'); cheek.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = cheek; g.fillRect(X(0.08), Y(op + 0.16), X(0.32), Hh * 0.2);
+      const edge = (dv, style, width, until = 1) => {
+        g.strokeStyle = style; g.lineWidth = width;
+        for (let up = u0; up < u1; up += 0.008) {
+          const yn = ynOfUp(up); if (yn > until) break;
+          g.globalAlpha = smooth(ynLo - 0.05, ynLo + 0.15, yn) * (1 - smooth(ynHi - 0.17, ynHi, yn));
+          g.beginPath(); g.moveTo(X(up), Y(gillEdge(up, op, opC) + dv)); g.lineTo(X(up + 0.008), Y(gillEdge(up + 0.008, op, opC) + dv)); g.stroke();
+        }
+        g.globalAlpha = 1;
+      };
+      edge(-0.004, 'rgba(0,0,0,0.38)', 3.2 * k);
+      edge(0.0025, 'rgba(255,255,255,0.32)', 1.5 * k);
+      edge(0.05, 'rgba(0,0,0,0.1)', 1.8 * k, 0.45);
+    }
+    // eye socket: a soft darker ring under the eye, and the nostrils just ahead of it
+    g.save(); g.translate(X(eyeU), Y(EYE_V)); g.scale(1, 0.42);
+    const sock = g.createRadialGradient(0, 0, Hh * 0.03, 0, 0, Hh * 0.085);
+    sock.addColorStop(0, 'rgba(0,0,0,0.28)'); sock.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = sock; g.beginPath(); g.arc(0, 0, Hh * 0.085, 0, Math.PI * 2); g.fill();
+    g.restore();
+    const nv = EYE_V + (1 - EYE_V) * 0.42, nu = Math.min(0.45, eyeU + 0.04);
+    g.fillStyle = 'rgba(10,8,6,0.5)';
+    g.beginPath(); g.ellipse(X(nu), Y(nv), 2 * k, 1.5 * k, 0, 0, Math.PI * 2); g.fill();
+    g.beginPath(); g.ellipse(X(nu - 0.005), Y(nv + 0.013), 1.6 * k, 1.2 * k, 0, 0, Math.PI * 2); g.fill();
+    if (mouth) {
+      // mouth: the gape along the body's mouth line, a darker upper lip and a pale chin below it
+      const [sg, tip, drop] = mouth;
+      const pts = [];
+      for (let s = 1; s >= sg - 0.001; s -= (1 - sg) / 12) pts.push([upOfYn(Math.max(-0.95, Math.min(0.95, tip - drop * Math.min((1 - s) / (1 - sg), 1.2)))), s]);
+      const strip = (d0, d1, fill) => {
+        g.fillStyle = fill; g.beginPath();
+        pts.forEach(([u, s], j) => (j ? g.lineTo(X(u + d0), Y(s)) : g.moveTo(X(u + d0), Y(s))));
+        for (let j = pts.length - 1; j >= 0; j--) g.lineTo(X(pts[j][0] + d1), Y(pts[j][1]));
+        g.closePath(); g.fill();
+      };
+      strip(0.004, 0.05, 'rgba(0,0,0,0.2)');
+      strip(0.004, 0.022, 'rgba(0,0,0,0.12)');
+      strip(-0.06, -0.004, rgba(col.belly, 0.35));
+      g.strokeStyle = 'rgba(28,14,10,0.72)'; g.lineWidth = 2.4 * k;
+      g.beginPath(); pts.forEach(([u, s], j) => (j ? g.lineTo(X(u), Y(s)) : g.moveTo(X(u), Y(s)))); g.stroke();
+      g.strokeStyle = 'rgba(255,255,255,0.16)'; g.lineWidth = 1.1 * k;
+      g.beginPath(); pts.forEach(([u, s], j) => (j ? g.lineTo(X(u + 0.008), Y(s)) : g.moveTo(X(u + 0.008), Y(s)))); g.stroke();
+    }
+    g.restore();
+  }
+  // snout tip a little darker all round
+  const tip = g.createLinearGradient(0, Y(1), 0, Y(0.965));
+  tip.addColorStop(0, 'rgba(0,0,0,0.2)'); tip.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = tip; g.fillRect(0, 0, W, Y(0.965));
+}
+
+// ---------------------------------------------------------------- shared detail maps
+
+/**
+ * Lay the scales out once in body UV space (u round the body, v tail to nose), as every species'
+ * body shares that layout. Overlapping rows, each scale lifting toward its free rear edge; rows are
+ * finer near the head and on the tail stalk, there are none on the head (the gill cover edge is
+ * raised instead), and the lateral line runs as a groove of pores. Returns height, the top scale's
+ * id per texel and how far along that scale the texel is (0 under the scale in front, 1 at its edge).
+ */
+function buildScaleField(N) {
+  const rnd = seeded('fish-scales');
+  const Hf = new Float32Array(N * N), T = new Float32Array(N * N).fill(1), id = new Uint16Array(N * N);
+  const upOf = new Float32Array(N), gillOf = new Float32Array(N);
+  for (let x = 0; x < N; x++) { upOf[x] = upOfU((x + 0.5) / N); gillOf[x] = GILL(upOf[x]); }
+  // head: smooth skin, faintly pitted, with the gill cover plate standing proud along its rear edge
+  const HN = 256, hn = fbm(HN, HN, rnd, 6, 3);
+  for (let y = 0; y < N; y++) {
+    const v = (y + 0.5) / N;
+    for (let x = 0; x < N; x++) {
+      const up = upOf[x], e = v - gillOf[x];
+      const plate = smooth(-0.003, 0.003, e) * (1 - smooth(0.01, 0.09, e)) * smooth(0.04, 0.09, up) * (1 - smooth(0.42, 0.47, up));
+      Hf[y * N + x] = 0.95 + 0.4 * plate + 0.12 * hn[((y * HN / N) | 0) * HN + ((x * HN / N) | 0)];
     }
   }
-  const data = new Uint8Array(S * S * 4);
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      const i = y * S + x;
-      const dx = h[y * S + ((x + 1) % S)] - h[y * S + ((x - 1 + S) % S)];
-      const dy = h[((y + 1) % S) * S + x] - h[((y - 1 + S) % S) * S + x];
-      const n = new THREE.Vector3(-dx * 6, -dy * 6, 1).normalize();
-      data.set([(n.x * 0.5 + 0.5) * 255, (n.y * 0.5 + 0.5) * 255, (n.z * 0.5 + 0.5) * 255, 255], i * 4);
+  const NU = 100, rows = [];
+  for (let v = 0.006; v < 0.8;) {
+    const dv = (0.64 + 0.52 * Math.pow(Math.sin(Math.PI * clamp01((v - 0.02) / 0.74)), 0.7)) / 90;
+    rows.push([v, dv]); v += dv;
+  }
+  const rough = [0.3], metal = [0.8]; // per scale; index 0 = the head
+  rows.forEach(([vr, dv], r) => {
+    for (let kk = 0; kk < NU; kk++) {
+      const sid = rough.length;
+      rough.push(0.3 + rnd() * 0.18); metal.push(0.45 + rnd() * 0.55);
+      const uc = (kk + (r % 2) * 0.5 + (rnd() - 0.5) * 0.22) / NU, vc = vr + (rnd() - 0.5) * dv * 0.2;
+      const ru = (0.66 + rnd() * 0.1) / NU, rv = dv * (1.4 + rnd() * 0.15), amp = 0.8 + rnd() * 0.4, tilt = (rnd() - 0.5) * 0.3;
+      const x0 = Math.floor((uc - ru) * N), x1 = Math.ceil((uc + ru) * N);
+      const y0 = Math.max(0, Math.floor((vc - rv) * N)), y1 = Math.min(N - 1, Math.ceil((vc + rv) * N));
+      for (let y = y0; y <= y1; y++) {
+        const v = (y + 0.5) / N, dy = (v - vc) / rv, dy2 = dy * dy;
+        if (dy2 >= 1) continue;
+        const t = (1 - dy) * 0.5;
+        for (let xi = x0; xi <= x1; xi++) {
+          const dx = ((xi + 0.5) / N - uc) / ru, d2 = dx * dx + dy2;
+          if (d2 >= 1) continue;
+          const x = xi < 0 ? xi + N : xi >= N ? xi - N : xi, i = y * N + x;
+          const a = clamp01((1 - Math.sqrt(d2)) * 9) * (1 - smooth(-0.004, 0.003, v - gillOf[x]));
+          if (a <= 0) continue;
+          const h = amp * (0.2 + 0.8 * t) * (1 - 0.3 * dx * dx) + tilt * dx;
+          Hf[i] += (h - Hf[i]) * a; T[i] += (t - T[i]) * a;
+          if (a > 0.5) id[i] = sid;
+        }
+      }
+    }
+  });
+  // lateral line: a shallow groove with a pore on each scale row
+  for (let y = 0; y < N; y++) {
+    const v = (y + 0.5) / N, ll = LATERAL(v);
+    if (v < 0.03 || v > GILL(ll)) continue;
+    const pore = 0.6 + 0.4 * Math.cos(v * 76 * Math.PI * 2), w = 0.0028 * N;
+    for (const su of [ll, 1 - ll]) {
+      const xc = su * N;
+      for (let x = Math.floor(xc - 3 * w); x <= Math.ceil(xc + 3 * w); x++) {
+        const d = (x + 0.5 - xc) / w;
+        Hf[y * N + ((x + N) % N)] -= 0.22 * Math.exp(-d * d) * pore;
+      }
     }
   }
-  scaleNormals = new THREE.DataTexture(data, S, S);
-  scaleNormals.wrapS = scaleNormals.wrapT = THREE.RepeatWrapping;
-  scaleNormals.repeat.set(3, 2);
-  scaleNormals.magFilter = THREE.LinearFilter;
-  scaleNormals.minFilter = THREE.LinearMipmapLinearFilter;
-  scaleNormals.generateMipmaps = true;
-  scaleNormals.needsUpdate = true;
-  return scaleNormals;
+  return { Hf, T, id, rough, metal, upOf };
+}
+
+/** The shared body detail: normal map of scales, and a map of iridescence (R), roughness (G) and silver (B). */
+function getDetailMaps(low) {
+  if (detailMaps) return detailMaps;
+  if (!HAS_DOM) return null; // Node/tests: plain materials
+  const N = low ? 1024 : 2048;
+  const { Hf, T, id, rough, metal, upOf } = buildScaleField(N);
+  const nrm = new Uint8Array(N * N * 4), orm = new Uint8Array(N * N * 4);
+  const S = (3.6 * N) / 2048;
+  for (let y = 0; y < N; y++) {
+    const yd = y ? y - 1 : 0, yu = y < N - 1 ? y + 1 : N - 1;
+    for (let x = 0; x < N; x++) {
+      const i = y * N + x, o = i * 4, xl = x ? x - 1 : N - 1, xr = x < N - 1 ? x + 1 : 0;
+      const dx = (Hf[y * N + xr] - Hf[y * N + xl]) * S, dy = (Hf[yu * N + x] - Hf[yd * N + x]) * S;
+      const inv = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+      nrm[o] = (0.5 - dx * inv * 0.5) * 255; nrm[o + 1] = (0.5 - dy * inv * 0.5) * 255; nrm[o + 2] = (0.5 + inv * 0.5) * 255; nrm[o + 3] = 255;
+      // silver where fish are silver: flanks and gill covers, much less along the back, none on the belly
+      const up = upOf[x], mask = smooth(0.015, 0.1, up) * (1 - 0.62 * smooth(0.33, 0.49, up));
+      const s = id[i], m = metal[s];
+      orm[o] = 255 * mask * (0.55 + 0.45 * m);
+      orm[o + 1] = 255 * clamp01(rough[s] + (1 - T[i]) * 0.1);
+      orm[o + 2] = 255 * mask * m;
+      orm[o + 3] = 255;
+    }
+  }
+  const tex = (data) => {
+    const t = new THREE.DataTexture(data, N, N);
+    t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.ClampToEdgeWrapping; // round the body it wraps, along it it doesn't
+    t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+    t.generateMipmaps = true; t.anisotropy = 8; t.needsUpdate = true;
+    return t;
+  };
+  // the scale pockets, in the skin canvas layout (top row = nose), for every species' colour
+  const PW = 1024, PH = 512;
+  scalePockets = pixelCanvas(PW, PH, (i, x, y) => {
+    let s = 0;
+    for (let a = 0; a < 4; a++) {
+      const u = (x + 0.25 + (a & 1) * 0.5) / PW, v = 1 - (y + 0.25 + (a >> 1) * 0.5) / PH;
+      const j = Math.min(N - 1, Math.floor(v * N)) * N + Math.min(N - 1, Math.floor(u * N));
+      s += id[j] ? 0.5 + 0.5 * smooth(0.55, 0.95, T[j]) : 0.84; // the head: the average shade of the scaled skin
+    }
+    const val = 255 * (s / 4);
+    return [val, val, val, 255];
+  });
+  detailMaps = { normal: tex(nrm), orm: tex(orm) };
+  return detailMaps;
+}
+
+function getScalePockets() {
+  if (!scalePockets && HAS_DOM) getDetailMaps(lowTier());
+  return scalePockets;
+}
+
+/**
+ * Shared fin texture for the Blender fins (u along the base, front 0 .. back 1; v from the base 0 to the
+ * edge 1). One ray spacing wide, repeated once per ray: a jointed ray that forks toward the edge, thin
+ * membrane either side, a fleshy base and a ragged edge whose alpha fades out. Grey, so each species
+ * tints it with its fin colour. getFinRayTexture(rays) is a copy repeated to lie on a fin's modelled rays.
+ */
+function getFinRayTexture(rays = 0) {
+  if (!HAS_DOM) return null;
+  if (!finRayTex) {
+    const W = 64, Hf = 256, data = new Uint8Array(W * Hf * 4), rnd = seeded('fin-rays');
+    const edge = fbm(W, 1, rnd, 16, 2), grain = fbm(W, Hf, rnd, 4, 2);
+    for (let y = 0; y < Hf; y++) {
+      const v = (y + 0.5) / Hf;
+      const split = smooth(0.45, 0.95, v) * 0.13;     // the soft ray forks toward the edge
+      const seg = 0.05 + 0.05 * v, jt = (v / seg) % 1; // joints, further apart outward
+      const joint = jt < 0.12 ? 0.55 : 1;
+      const base = 1 - smooth(0, 0.12, v);
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x, f = (x + 0.5) / W;
+        const d = Math.min(Math.abs(f - 0.5 - split), Math.abs(f - 0.5 + split));
+        const w = (0.075 - 0.03 * v) * (1 - split * 2);
+        const ray = smooth(w, w * 0.35, d) * joint;
+        let a = 0.62 - 0.22 * v;
+        a += (0.9 - a) * ray;
+        a += (1 - a) * base * 0.6;
+        a *= smooth(1.0, 0.82, v + (edge[x] - 0.5) * 0.1); // ragged, fading edge
+        const lum = (0.98 - 0.2 * ray) * (1 - 0.18 * base) * (0.95 + 0.08 * grain[i]);
+        data[i * 4] = data[i * 4 + 1] = data[i * 4 + 2] = 255 * clamp01(lum);
+        data[i * 4 + 3] = 255 * clamp01(a);
+      }
+    }
+    finRayTex = new THREE.DataTexture(data, W, Hf);
+    finRayTex.colorSpace = THREE.SRGBColorSpace;
+    finRayTex.wrapS = THREE.RepeatWrapping;
+    finRayTex.magFilter = THREE.LinearFilter; finRayTex.minFilter = THREE.LinearMipmapLinearFilter;
+    finRayTex.generateMipmaps = true; finRayTex.anisotropy = 4; finRayTex.needsUpdate = true;
+  }
+  if (rays < 2) return finRayTex;
+  const by = finRayByCount;
+  if (!by.has(rays)) {
+    const t = finRayTex.clone(); // shares the image; only the repeat differs
+    t.repeat.set(rays - 1, 1); t.offset.set(0.5, 0); // rays sit at u = k / (rays - 1)
+    by.set(rays, t);
+  }
+  return by.get(rays);
+}
+
+/**
+ * Shared eye texture (grey, tinted by the species' iris colour): a black pupil with a slight
+ * forward notch, a bright metallic ring round it, a fibred iris darkening to the rim.
+ */
+function getEyeTexture() {
+  if (eyeTex) return eyeTex;
+  const S = 128, data = new Uint8Array(S * S * 4), rnd = seeded('fish-eye');
+  const fib = Array.from({ length: 120 }, () => rnd());
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const px = ((x + 0.5) / S) * 2 - 1, py = ((y + 0.5) / S) * 2 - 1, r = Math.hypot(px, py), a = Math.atan2(py, px);
+      const rp = 0.36 * (1 + 0.14 * Math.pow(Math.max(0, Math.cos(a)), 3)); // u = forward: the notch faces the snout
+      const fa = (a / (Math.PI * 2) + 1) % 1, fi = fib[Math.floor(fa * 120) % 120] * 0.6 + fib[Math.floor(fa * 120 + 1) % 120] * 0.4;
+      const pupil = smooth(rp + 0.03, rp - 0.005, r);
+      const t = clamp01((r - rp) / (0.86 - rp));
+      const ring = Math.exp(-(((r - rp - 0.05) / 0.035) ** 2));
+      const iris = (0.92 - 0.5 * t) * (0.78 + 0.22 * fi) + 0.25 * ring;
+      const lum = iris * (1 - 0.85 * smooth(0.74, 0.95, r)) * (1 - pupil) + 0.012;
+      const o = (y * S + x) * 4;
+      data[o] = data[o + 1] = data[o + 2] = 255 * clamp01(lum); data[o + 3] = 255;
+    }
+  }
+  eyeTex = new THREE.DataTexture(data, S, S);
+  eyeTex.colorSpace = THREE.SRGBColorSpace;
+  eyeTex.magFilter = THREE.LinearFilter; eyeTex.minFilter = THREE.LinearMipmapLinearFilter;
+  eyeTex.generateMipmaps = true; eyeTex.needsUpdate = true;
+  return eyeTex;
+}
+
+/** Eye ball with the iris mapped flat on its outward (+x) side: u forward (+z), v up. */
+function eyeGeometry(r) {
+  const g = new THREE.SphereGeometry(r, 22, 14);
+  const p = g.attributes.position, uv = g.attributes.uv;
+  for (let i = 0; i < p.count; i++) uv.setXY(i, 0.5 + p.getZ(i) / (2 * r), 0.5 + p.getY(i) / (2 * r));
+  return g;
 }
 
 /** Shared fin texture: fine rays radiating along the fin, tinted by the material colour. */
@@ -675,7 +1181,7 @@ export function setFishOpacity(model, a) {
   const [bodyMat, finMat, iris, pupil, ...extra] = model.userData.mats;
   bodyMat.opacity = iris.opacity = pupil.opacity = a;
   for (const m of extra) m.opacity = a;
-  finMat.opacity = model.userData.finOpacity * a;
+  for (const m of model.userData.finMats || [finMat]) m.opacity = model.userData.finOpacity * a;
   model.visible = a > 0.01;
 }
 

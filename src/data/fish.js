@@ -88,7 +88,7 @@ export const FISH = [
     color: '#ff7a2a', habitat: 'Coral Reef', blurb: 'Small, bright, and very sure of itself.',
     look: { shape: 'deep', colors: { back: '#e2501a', side: '#ff7d2c', belly: '#ffb26e' },
       pattern: { type: 'bars', color: '#ffffff', count: 3 },
-      fins: { color: '#ff8a34', tail: 'round', dorsal: 'long' }, eye: '#3a1c0c', iridescence: 0.2 } },
+      fins: { color: '#ff8a34', tail: 'round', dorsal: 'long' }, eye: '#c4702e', iridescence: 0.2 } },
   { id: 'azure_tang', name: 'Azure Tang', rarity: 'common', weight: 30, size: [12, 26],
     zones: ['reef'], minRodLevel: 3,
     color: '#2f7ff0', habitat: 'Coral Reef', blurb: 'A splash of deep blue with a lemon-yellow wave.',
