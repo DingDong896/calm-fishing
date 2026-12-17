@@ -8,6 +8,7 @@ import { heightAt } from './terrain.js';
 import { setBuiltHooks } from './walk.js';
 import { PostFX } from '../core/PostFX.js';
 import { surface, boxMapped, fitSurfaceUVs } from './surfaces.js';
+import { Smoke } from '../fx/Smoke.js';
 
 /**
  * Draws everything built with home/Structure.js and keeps it in sync.
@@ -286,7 +287,7 @@ export class StructureView {
       const key = `${p.type}:${p.furn || ''}:${p.x}:${p.z}:${p.rot}`;
       const have = this.models.get(p.id);
       if (have && have.key === key) continue;
-      if (have) this.extras.remove(have.model);
+      if (have) this._drop(have);
       const model = p.type === 'furn' ? createFurnitureModel(p.furn, ctx) : decorModel(p.type);
       if (p.type === 'furn') {
         const f = furnitureById(p.furn);
@@ -305,7 +306,15 @@ export class StructureView {
       this.extras.add(model);
       this.models.set(p.id, { model, key, piece: p });
     }
-    for (const [id, m] of this.models) if (!live.has(id)) { this.extras.remove(m.model); this.models.delete(id); }
+    for (const [id, m] of this.models) if (!live.has(id)) { this._drop(m); this.models.delete(id); }
+  }
+
+  /** Take a decor or furniture model away and free what it owns (a chimney's smoke, a decor piece's shapes). */
+  _drop({ model, piece }) {
+    this.extras.remove(model);
+    model.userData.dispose?.();
+    // decor models are made fresh for each piece; furniture may share its shapes, so it is left alone
+    if (piece.type !== 'furn') model.traverse((o) => { if (o.isMesh && !o.userData.ownDispose) o.geometry?.dispose(); });
   }
 
   musicPositions() {
@@ -422,14 +431,13 @@ function decorModel(type) {
     box(0.7, 4.6, 0.7, surface('stone', new THREE.Color('#c4bcae').multiplyScalar(1.6)), 0, 2.3);
     box(0.8, 0.15, 0.8, surface('stone', new THREE.Color('#9a948a').multiplyScalar(1.6)), 0, 4.6);
     cyl(0.12, 0.12, 0.3, surface('plaster', '#a8583a'), 0.1, 4.8);
-    const smoke = new THREE.Group(); g.add(smoke);
-    const sm = new THREE.MeshStandardMaterial({ color: '#eeeeee', transparent: true, opacity: 0.35, depthWrite: false });
-    const puffs = Array.from({ length: 5 }, () => { const s = new THREE.Mesh(new THREE.SphereGeometry(0.18, 8, 6), sm); smoke.add(s); return s; });
-    g.userData.update = (t) => puffs.forEach((s, i) => {
-      const u = (t * 0.25 + i / 5) % 1;
-      s.position.set(0.1 + Math.sin(t + i) * 0.1 + u * 0.5, 5 + u * 2.2, u * 0.2);
-      s.scale.setScalar(0.6 + u * 1.6);
-    });
+    // a thin curl of wood smoke from the pot (fx/Smoke.js: one draw call per chimney)
+    const smoke = new Smoke({ size: 0.7, rise: 0.85, opacity: 0.8, glow: 0 });
+    smoke.mesh.position.set(0.1, 4.97, 0);
+    smoke.mesh.userData.ownDispose = true;
+    g.add(smoke.mesh);
+    g.userData.update = (t, dt) => smoke.update(dt);
+    g.userData.dispose = () => smoke.dispose();
   } else if (type === 'path') {
     const m = surface('stone', new THREE.Color('#c9c2b4').multiplyScalar(1.6));
     for (const [x, z, r] of [[-0.2, -0.22, 0.2], [0.18, 0.05, 0.22], [-0.12, 0.3, 0.17]]) cyl(r, r * 1.05, 0.06, m, x, 0.03, z, 9);

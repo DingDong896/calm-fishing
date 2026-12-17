@@ -22,6 +22,9 @@ import { WIND_DIR, windUniforms } from '../world/wind.js';
  *
  *   const smoke = new Smoke({ rate: 1 });   // smoke.mesh goes in the scene, at the top of the flames
  *   smoke.update(dt);                       // every frame, seconds
+ *   smoke.dispose();                        // when its fire or chimney is taken away
+ *
+ * The card list is in world axes: a turned parent moves the smoke but does not turn it.
  */
 
 const MAX = 32; // size of the uniform lists (the most any setting uses)
@@ -92,6 +95,7 @@ function makeSmokeTexture() {
 }
 
 let sharedTexture = null;
+const _wp = new THREE.Vector3();
 
 // ------------------------------------------------------------------ shaders
 const VERT = /* glsl */ `
@@ -226,6 +230,19 @@ export class Smoke {
     this.mesh.userData.noCameraHit = true;
     this.mesh.userData.keepUV = true;
     this.mesh.onBeforeRender = (renderer, scene, camera) => this._sort(camera);
+    // the smoke lives in world axes: only the parent's position counts, so a built piece turned to
+    // face another way does not turn the wind with it
+    const mesh = this.mesh;
+    mesh.updateMatrixWorld = function () {
+      _wp.copy(this.position);
+      if (this.parent) _wp.applyMatrix4(this.parent.matrixWorld);
+      this.matrixWorld.makeTranslation(_wp.x, _wp.y, _wp.z);
+      this.matrixWorldNeedsUpdate = false;
+    };
+    mesh.updateWorldMatrix = function (updateParents) {
+      if (updateParents && this.parent) this.parent.updateWorldMatrix(true, false);
+      this.updateMatrixWorld();
+    };
 
     this._off = Quality.on('effects', (v) => this._setTier(TIERS[v] || TIERS.medium));
     this._prewarm();
@@ -324,8 +341,10 @@ export class Smoke {
     this.mesh.geometry.instanceCount = n;
   }
 
+  /** Take it out of the scene and free its GPU buffers (the shared smoke texture stays). Safe to call twice. */
   dispose() {
     this._off?.();
+    this._off = null;
     this.mesh.parent?.remove(this.mesh);
     this.mesh.geometry.dispose();
     this.mesh.material.dispose();
