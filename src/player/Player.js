@@ -275,8 +275,11 @@ export class Player {
     // up and away toward the middle of the view; the shadow and the water's mirror keep the third-person hold
     if (fk > 0.001) {
       this._fpHold(_holdF, ac);
-      pitch += fk * ac * (THREE.MathUtils.clamp(pitch, FP_PITCH.most, FP_PITCH.least) - pitch);
-      swing += fk * ac * FP_PITCH.swing;
+      // (looking down at the water the rod comes down with the view, its tip out toward the water, so it never stands
+      // up the middle of the view like a pole)
+      const rl = smooth01(((this._fpPitch ?? 0.2) - FP_PITCH.lookFrom) / FP_PITCH.lookSpan), dn = FP_PITCH.down * rl;
+      pitch += fk * ac * (THREE.MathUtils.clamp(pitch, FP_PITCH.most + dn, FP_PITCH.least + dn) - pitch);
+      swing += fk * ac * (FP_PITCH.swing + FP_PITCH.across * rl);
       const fh = STEER.fpHold[sDir > 0 ? 0 : 1];
       _holdF.x += fh[0] * sw2; _holdF.y += fh[1] * sw2; _holdF.z += fh[2] * sw2;
       _holdE.lerpVectors(_holdT, _holdF, fk);
@@ -337,7 +340,7 @@ export class Player {
    */
   _keyPose(rig, dt, ac) {
     const s = rig?.state;
-    const k = s === 'fight' || s === 'retrieve' ? KEY.fight : s === 'lift' ? KEY.lift
+    const k = s === 'fight' ? KEY.fight : s === 'retrieve' ? KEY.retrieve : s === 'lift' ? KEY.lift
       : s === 'charge' || s === 'cast' || s === 'present' ? KEY.cast : KEY.ready;
     const S = this._key || (this._key = { x: k.at[0], y: k.at[1], z: k.at[2], p: k.p, s: k.s, v: [0, 0, 0, 0, 0] });
     // (the cast's own strokes are the rig's: no key spring in the way of the whip, only a quick one)
@@ -964,9 +967,11 @@ const EYE_W = { side: 20, up: 11 };
 const FP_HOLD = { at: [0.2, -0.25, 0.42], down: [0.0, -0.17, -0.07], lookFrom: 0.2, lookSpan: 0.6, carry: 0.06 };
 /**
  * First person, fishing: the rod's pitch is kept between `most` and `least` (rad, < 0 raises: never bolt upright in the
- * middle of the view, never down out of it) and its tip turned `swing` (rad) toward the middle of the view.
+ * middle of the view, never down out of it) and its tip turned `swing` (rad) toward the middle of the view. Looking down
+ * (the view's pitch from lookFrom over lookSpan, rad) both limits come down by up to `down` (rad) and the tip turns
+ * `across` (rad) more toward the middle, so the rod lies out over the water across the view instead of standing up it.
  */
-const FP_PITCH = { most: -0.7, least: -0.35, swing: -0.3 };
+const FP_PITCH = { most: -0.7, least: -0.35, swing: -0.3, down: 0.7, across: -0.3, lookFrom: 0.3, lookSpan: 1.0 };
 /** First person: the shadow and the water's reflection show the third-person hold, not the raised one (Player._outerHold). */
 const OUTER_HOLD = true;
 /**
@@ -993,14 +998,16 @@ const CARRY = [0.21, 0.97, 0.24], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -
 /**
  * The key poses while fishing (third person, standing, and the shadow's; Player._keyPose): at, the rod fist's hold
  * (angler space, m) in front of the belly to the rod hand's side; p and s, the rod's pitch and swing (rad) on top of the
- * rig's. ready (waiting, the bite, landed): the rod a little higher (about 33 degrees up), its tip turned a touch toward
- * the middle so the butt runs back past the hip under the forearm, the other hand on the reel knob; fight (and the
- * retrieve): the fist a little higher and tucked in, the rod up as the rig lifts it; lift: higher still; cast (charge,
- * cast, present): the fist low in front, the rig's strokes as they are.
+ * rig's. ready (waiting, the bite, landed): the fist at the waist by the rod hand's side, the rod about 33 degrees up and
+ * its tip turned out over the water to that side (held straight ahead from the middle of the body it stands up in front
+ * of the chest like a flagpole seen from the front or behind), the other hand on the reel knob; retrieve: the same a
+ * little higher, winding; fight: the fist a little higher and further in, the tip less far out, the rod up as the rig
+ * lifts it; lift: higher still; cast (charge, cast, present): the fist low in front, the rig's strokes as they are.
  */
 const KEY = {
-  ready: { at: [0.13, 1.03, 0.32], p: -0.12, s: -0.2 },
-  fight: { at: [0.13, 1.07, 0.3], p: 0, s: -0.18 },
+  ready: { at: [0.19, 0.97, 0.3], p: -0.12, s: 0.32 },
+  retrieve: { at: [0.18, 1.02, 0.3], p: -0.06, s: 0.26 },
+  fight: { at: [0.16, 1.05, 0.3], p: 0, s: 0.1 },
   lift: { at: [0.14, 1.16, 0.3], p: 0, s: -0.04 },
   cast: { at: [0.12, 1.0, 0.3], p: 0, s: 0 },
 };
