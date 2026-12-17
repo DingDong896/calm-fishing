@@ -6,6 +6,7 @@ import { fishById } from '../data/fish.js';
 import { mergeStatic } from '../render/staticBatch.js';
 import { surface, fitSurfaceUVs, bakeInto, crateParts, signBoard } from './surfaces.js';
 import { Quality } from '../render/Quality.js';
+import { Smoke } from '../fx/Smoke.js';
 
 /**
  * The village on the terrace above the dock: a market stall, an open-air kitchen,
@@ -75,9 +76,9 @@ export function createVillage() {
     return { bed, plants: bed.userData.plants, glow: bed.userData.glow, key: '' };
   });
 
-  const smoke = buildSmoke();
-  smoke.position.set(KITCHEN.x, ground(KITCHEN.x, KITCHEN.z) + 0.4, KITCHEN.z);
-  group.add(smoke);
+  const smoke = new Smoke();
+  smoke.mesh.position.set(KITCHEN.x, ground(KITCHEN.x, KITCHEN.z) + 0.62, KITCHEN.z); // just above the grate
+  group.add(smoke.mesh);
 
   const stations = [
     { id: 'market', x: MARKET.x, z: MARKET.z + 1.4, r: 2.6, screen: 'market', label: () => '[E] Market · sell fish and food' },
@@ -135,7 +136,7 @@ export function createVillage() {
           p.plants.position.y = Math.sin(t * 2 + i) * 0.015;
         }
       });
-      smoke.userData.update(t - lastT);
+      smoke.update(t - lastT);
       fire.update(t);
       lastT = t;
     },
@@ -502,26 +503,4 @@ function beet(p, stage, rand) {
     leaf.scale.set(0.6, 0.15, 1.3); leaf.position.set(Math.cos(a) * 0.16, 0.32, Math.sin(a) * 0.16); leaf.rotation.y = -a + Math.PI / 2; p.add(leaf);
   }
   if (stage >= 3) { const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.08, 10, 8), M.beet); bulb.position.y = 0.02; bulb.scale.y = 0.8; p.add(bulb); }
-}
-
-/** Soft smoke puffs drifting up from the kitchen fire. */
-function buildSmoke() {
-  const g = new THREE.Group();
-  const mat = new THREE.MeshBasicMaterial({ color: '#e9e4dc', transparent: true, opacity: 0.35, depthWrite: false });
-  const puffs = Array.from({ length: 10 }, (_, i) => {
-    const m = new THREE.Mesh(new THREE.SphereGeometry(0.18, 8, 6), mat.clone());
-    m.userData.t = i / 10;
-    g.add(m);
-    return m;
-  });
-  g.userData.update = (dt) => {
-    for (const m of puffs) {
-      m.userData.t = (m.userData.t + dt * 0.18) % 1;
-      const k = m.userData.t;
-      m.position.set(Math.sin(k * 6 + m.id) * 0.25 * k, 0.4 + k * 3.2, Math.cos(k * 5 + m.id) * 0.2 * k);
-      m.scale.setScalar(0.5 + k * 2.2);
-      m.material.opacity = 0.32 * Math.sin(k * Math.PI);
-    }
-  };
-  return g;
 }
