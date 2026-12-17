@@ -14,11 +14,14 @@ import { Quality } from '../render/Quality.js';
  *   }
  *
  * The skin colour is painted onto a canvas per species (countershading, mottling, soft
- * organic markings, lateral line, gill cover, lips, scale pockets). Every species shares
- * one detail set laid out in body UV space, so it never tiles: a normal map of fine
- * overlapping scales (smaller toward head and tail, none on the head) and a map of
- * iridescence / roughness / silver per scale. A wet clearcoat sits on top. Fins share a
- * ray texture whose alpha fades at the edge, and eyes share an iris texture.
+ * organic markings, lateral line, gill cover, lips, scale pockets; on the head darker crown,
+ * mottling and pigment dots). Detail is laid out in body UV space, so it never tiles: a normal
+ * map of overlapping scales (smaller toward head and tail, fading in behind the soft gill
+ * cover, small ones on the cheek, none elsewhere on the head) and a map of iridescence /
+ * roughness / silver per scale, satin and much less silver on the head. There is one such set
+ * per scale size (fine, average, large; see scaleClass), shared by every species of that size.
+ * A thin wet clearcoat sits on top. Fins share a ray texture (rays tinted per species, alpha
+ * fading at the edge and at the root), and eyes share an iris texture.
  * Low quality uses half-size skins and detail maps and no iridescence.
  *
  * Model space: length 1, nose at +z 0.5, tail at -0.5, back toward +y.
@@ -54,9 +57,22 @@ export async function loadFishParts(url = `${import.meta.env?.BASE_URL ?? '/'}mo
   try {
     const gltf = await loadGLTF(url);
     const parts = {};
+    gltf.scene.updateMatrixWorld(true);
     gltf.scene.traverse((o) => {
       if (!o.isMesh) return;
       const g = o.geometry;
+      // a compressed (meshopt, quantized) file stores small integers plus a scale and offset on the node:
+      // back to plain floats, with the node's placement baked in, so every part is in model space
+      for (const k of Object.keys(g.attributes)) {
+        const a = g.attributes[k];
+        if (a.isInterleavedBufferAttribute || !(a.array instanceof Float32Array) || a.normalized) {
+          const f = new Float32Array(a.count * a.itemSize);
+          for (let i = 0; i < a.count; i++) for (let c = 0; c < a.itemSize; c++) f[i * a.itemSize + c] = a.getComponent(i, c);
+          g.setAttribute(k, new THREE.BufferAttribute(f, a.itemSize));
+        }
+      }
+      o.updateMatrixWorld();
+      g.applyMatrix4(o.matrixWorld);
       // glTF stores V flipped; our painted skins (canvas textures) use the original orientation
       const uv = g.attributes.uv;
       if (uv) { for (let i = 0; i < uv.count; i++) uv.setY(i, 1 - uv.getY(i)); uv.needsUpdate = true; }
@@ -67,8 +83,12 @@ export async function loadFishParts(url = `${import.meta.env?.BASE_URL ?? '/'}mo
   } catch (e) {
     console.warn('Fish parts not loaded, using built-in shapes', e);
   }
-  // the shared skin detail is a few hundred ms of work: do it while the game loads, not at the first bite
-  try { getDetailMaps(lowTier()); getFinRayTexture(); getEyeTexture(); } catch (e) { console.warn('Fish skin detail failed', e); }
+  // the shared skin detail (one set per scale size) is a few hundred ms of work each: do it while the game
+  // loads, in slices that let the other downloads and the loading screen carry on, not at the first bite
+  try {
+    for (const c of Object.keys(SCALE_SIZE)) await buildDetailMapsSliced(lowTier(), c);
+    getFinRayTexture(); getEyeTexture();
+  } catch (e) { console.warn('Fish skin detail failed', e); }
   return !!PARTS;
 }
 
@@ -109,7 +129,8 @@ function bentFin(name, zFront, zBack, height, baseFn, down = false) {
 }
 
 const skinCache = new Map();
-let detailMaps = null, finTex = null, finRayTex = null, eyeTex = null, scalePockets = null;
+const detailMaps = new Map(); // per scale size
+let finTex = null, finRayTex = null, eyeTex = null;
 const finRayByCount = new Map();
 
 const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
@@ -158,7 +179,8 @@ const EYE_V = 0.86;
 function skinLook(fish, shapeKey) {
   const look = fish.look || {};
   const scaleless = shapeKey === 'eel' || shapeKey === 'shark' || (shapeKey === 'flat' && /ray/.test(fish.id));
-  const smoothSkin = scaleless || !!look.barbels; // catfish, burbot, cod and friends: tiny buried scales
+  // catfish, burbot, cod and friends: tiny buried scales (a carp has barbels too, but big scales)
+  const smoothSkin = scaleless || (!!look.barbels && scaleClass(fish) !== 'coarse');
   const side = new THREE.Color(look.colors?.side || fish.color || '#8899aa'), hsl = {};
   side.getHSL(hsl);
   const irid = look.iridescence ?? 0.3;
@@ -168,7 +190,18 @@ function skinLook(fish, shapeKey) {
     relief: scaleless ? 0.14 : smoothSkin ? 0.28 : shapeKey === 'flat' ? 0.4 : 0.75,
     pockets: scaleless ? 0 : smoothSkin ? 0.12 : 0.32,
     metal, irid,
+    scales: scaleClass(fish),
   };
+}
+
+/**
+ * Scale size: look.scaleSize (1 = average, < 1 finer, > 1 larger), else salmon-like fish, mackerel and tuna
+ * have fine scales and carp and perch large ones. Every species shares one of three scale layouts.
+ */
+const SCALE_SIZE = { fine: 0.62, mid: 1, coarse: 1.4 };
+function scaleClass(fish) {
+  const f = fish.look?.scaleSize ?? (/trout|char|salmon|mackerel|tuna/.test(fish.id) ? 0.62 : /carp|perch/.test(fish.id) ? 1.4 : 1);
+  return f < 0.85 ? 'fine' : f > 1.18 ? 'coarse' : 'mid';
 }
 
 function bodyRadius(s, sh) {
@@ -221,14 +254,16 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
   // where the eye meets the skin (u' round from the belly), so the painted socket sits under the real eye
   const eyeTop = Math.max(rad(EYE_V) * H0, 1e-3);
   const eyeU = upOfYn(Math.min(0.18 * H0 / eyeTop, 0.95));
-  const skin = getSkin(fish, { eyeU, pockets: sk.pockets, low, anatomy: ANATOMY[shapeKey] || ANATOMY.torpedo });
-  const maps = getDetailMaps(low);
+  const skin = getSkin(fish, { eyeU, pockets: sk.pockets, low, anatomy: ANATOMY[shapeKey] || ANATOMY.torpedo, scales: sk.scales });
+  const maps = getDetailMaps(low, sk.scales);
   const bodyMat = new THREE.MeshPhysicalMaterial({
     map: skin, color: skin ? '#ffffff' : (look.colors?.side || fish.color || '#8899aa'),
-    // roughness and silver come per scale from the shared map (G = roughness, B = silver mask)
-    roughness: maps ? 1 : 0.34, roughnessMap: maps?.orm || null,
-    metalness: maps ? sk.metal : sk.metal * 0.5, metalnessMap: maps?.orm || null,
-    clearcoat: 1, clearcoatRoughness: 0.09, // the slime: a smooth wet layer over the scales
+    // roughness and silver come per scale from the shared map (G = roughness, B = silver mask); the head
+    // is satin skin there (rougher, far less silver), so it reads as wet skin rather than chrome
+    roughness: maps ? 1 : 0.45, roughnessMap: maps?.orm || null,
+    metalness: maps ? sk.metal : sk.metal * 0.4, metalnessMap: maps?.orm || null,
+    // the slime: a thin wet sheen, its roughness following the map's (G): crisp on the scales, soft on the head
+    clearcoat: 0.55, clearcoatRoughness: maps ? 0.42 : 0.16, clearcoatRoughnessMap: maps?.orm || null,
     iridescence: low ? 0 : sk.irid * 0.8, iridescenceIOR: 1.33, iridescenceMap: maps?.orm || null,
     // thickness follows each scale's roughness (G), so neighbouring scales shimmer in slightly different colours
     iridescenceThicknessMap: maps?.orm || null, iridescenceThicknessMinimum: 150, iridescenceThicknessMaximum: maps ? 650 : 380,
@@ -241,19 +276,22 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
   const finColor = new THREE.Color(fins.color || look.colors?.side || '#aaaaaa');
   const rayTex = PARTS ? getFinRayTexture() : null; // Blender fins: shared rays, membrane and soft edge (alpha)
   const finMat = new THREE.MeshPhysicalMaterial({
-    color: finColor, map: rayTex || getFinTexture(), roughness: 0.42, metalness: 0,
-    clearcoat: rayTex ? 0.5 : 0, clearcoatRoughness: 0.15,
+    color: finColor, map: rayTex || getFinTexture(), roughness: 0.45, metalness: 0,
+    clearcoat: rayTex ? 0.35 : 0, clearcoatRoughness: 0.18,
     transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: !transparent,
     alphaTest: rayTex ? 0.03 : 0,
     emissive: glow ? finColor : new THREE.Color(0), emissiveIntensity: glow ? 0.3 : 0,
   });
+  // the rays: their own colour per species (look.fins.rays, else a deeper, darker shade of the fin colour)
+  const rayColor = fins.rays ? new THREE.Color(fins.rays) : rayShade(finColor);
+  if (rayTex) tintFinRays(finMat, rayColor);
   // one fin material per ray count, so the texture's rays lie on the modelled ones
   const finMats = new Map();
   const finFor = (name) => {
     const r = PARTS?.[name]?.rays;
     if (!rayTex || !r) return finMat;
     if (!finMats.size) { finMat.map = getFinRayTexture(r); finMats.set(r, finMat); }
-    if (!finMats.has(r)) { const m = finMat.clone(); m.map = getFinRayTexture(r); finMats.set(r, m); }
+    if (!finMats.has(r)) { const m = finMat.clone(); m.map = getFinRayTexture(r); tintFinRays(m, rayColor); finMats.set(r, m); }
     return finMats.get(r);
   };
 
@@ -337,15 +375,15 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
   for (const sx of [1, -1]) {
     if (isRay) continue; // no separate side fins on a ray
     if (PARTS?.fin_pectoral) {
-      // side fin swept back and angled out-and-down from just behind the gill cover
+      // side fin swept back and down from just behind the gill cover, held out a little from the flank
       const pec = new THREE.Mesh(PARTS.fin_pectoral.geo, finFor('fin_pectoral'));
-      pec.scale.set(0.7, Math.max(H * 0.65, 0.05), Math.max(H * 0.65, 0.05) * 1.1);
-      pec.rotation.set(0, 0, -sx * (Math.PI / 2 + 0.45));
+      pec.scale.set(0.7, Math.max(H * 0.74, 0.055), Math.max(H * 0.74, 0.055) * 1.1);
+      pec.rotation.set(0, 0, -sx * (Math.PI - 0.62));
       pec.position.set(sx * sideAt * 0.92, -H * 0.18, 0.2);
       body.add(pec);
       const pelName = PARTS.fin_pelvic ? 'fin_pelvic' : 'fin_pectoral';
       const pel = new THREE.Mesh(PARTS[pelName].geo, finFor(pelName));
-      pel.scale.set(0.7, Math.max(H * 0.42, 0.035), Math.max(H * 0.42, 0.035));
+      pel.scale.set(0.7, Math.max(H * 0.48, 0.04), Math.max(H * 0.48, 0.04));
       pel.rotation.set(0, 0, -sx * (Math.PI - 0.55));
       pel.position.set(sx * sideW(0.6) * 0.5, -bellyAt(0.62) * 0.85, 0.08);
       body.add(pel);
@@ -457,6 +495,31 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
     if (rayTex) for (const m of allFins) m.alphaTest = 0.3; // solid fins: the soft edge becomes a cut-out
   }
   return group;
+}
+
+/** A fin's rays: the fin colour, more saturated and darker. */
+function rayShade(c) {
+  const hsl = {}; c.getHSL(hsl);
+  return new THREE.Color().setHSL(hsl.h, Math.min(1, hsl.s * 1.2 + 0.08), hsl.l * 0.5);
+}
+
+/**
+ * The shared fin texture is grey (R) with a ray mask (G) and alpha (A): the membrane takes the material
+ * colour, the rays their own tint. One small shader change, the same for every fin (one program).
+ */
+function tintFinRays(m, rayColor) {
+  const u = { value: rayColor.clone() };
+  m.userData.rayTint = u.value;
+  m.onBeforeCompile = (shader) => {
+    shader.uniforms.rayTint = u;
+    shader.fragmentShader = 'uniform vec3 rayTint;\n' + shader.fragmentShader.replace('#include <map_fragment>', `
+#ifdef USE_MAP
+  vec4 finTexel = texture2D( map, vMapUv );
+  diffuseColor.rgb = mix( diffuseColor.rgb, rayTint, finTexel.g ) * pow( finTexel.r, 2.2 );
+  diffuseColor.a *= finTexel.a;
+#endif`);
+  };
+  m.customProgramCacheKey = () => 'fin-rays-1';
 }
 
 // ---------------------------------------------------------------- fin shapes
@@ -592,7 +655,7 @@ const upOfU = (u) => (u < 0.5 ? u : 1 - u);
  * 0.75 other side, 1 belly); canvas y = along the body (top row = nose).
  * The relief (scales) comes from the shared detail maps; here only colour.
  */
-function getSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANATOMY.torpedo } = {}) {
+function getSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANATOMY.torpedo, scales = 'mid' } = {}) {
   if (skinCache.has(fish.id)) return skinCache.get(fish.id);
   if (!HAS_DOM) return null; // Node/tests: no canvas, the material falls back to plain colour
   const look = fish.look || {};
@@ -651,11 +714,13 @@ function getSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANAT
     if ('filter' in g) g.filter = 'none';
   }
 
-  // 5) anatomy: lateral line, gill cover, eye socket, nostril, lips
+  // 5) the head: the skin carried on forward (darker on top, uneven tone, mottling, pigment speckles), then
+  // anatomy: lateral line, gill cover, eye socket, nostril, lips
+  paintHead(g, W, Hh, Y, k, rnd, col, pat, anatomy);
   paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy);
 
   // 6) scale pockets: each scale is a little darker where it emerges from under the one in front
-  const pk = getScalePockets();
+  const pk = getScalePockets(scales);
   if (pk && pockets > 0) {
     g.globalCompositeOperation = 'multiply'; g.globalAlpha = pockets;
     g.drawImage(pk, 0, 0, W, Hh);
@@ -860,6 +925,42 @@ function paintPattern(g, pat, W, Hh, Y, rnd, k) {
   g.globalAlpha = 1;
 }
 
+/**
+ * Real heads are skin, not lacquer: a darker crown, a tone that wanders, mottling and fine dark pigment
+ * dots (thickest on top), all fading out over the gill cover into the scaled body's own markings.
+ */
+function paintHead(g, W, Hh, Y, k, rnd, col, pat, anatomy) {
+  const op = anatomy.op ?? 0.76, v0 = op - 0.07, rowsH = Y(v0);
+  const back = new THREE.Color(col.back), dark = back.clone().multiplyScalar(0.45), side = new THREE.Color(col.side);
+  const warm = side.clone().lerp(back, 0.35).offsetHSL(0.015, 0.06, 0);
+  const PWh = 256, PHh = 64, n1 = fbm(PWh, PHh, rnd, 9, 4, 1.4), n2 = fbm(PWh, PHh, rnd, 20, 3);
+  const vOf = (y) => 1 - ((y + 0.5) / PHh) * (1 - v0);
+  const [dr, dg, db] = hexRgb('#' + dark.getHexString()), [wr, wg, wb] = hexRgb('#' + warm.getHexString());
+  // darker crown and blotches
+  g.drawImage(pixelCanvas(PWh, PHh, (i, x, y) => {
+    const up = upOfU((x + 0.5) / PWh), v = vOf(y), hw = smooth(op - 0.05, op + 0.015, v);
+    const top = smooth(0.28, 0.5, up), mott = smooth(0.5, 0.74, n1[i]) * (0.35 + 0.65 * smooth(0.12, 0.34, up));
+    return [dr, dg, db, 255 * hw * clamp01(0.3 * top + 0.26 * mott)];
+  }), 0, 0, W, rowsH);
+  // the tone wanders: warmer and cooler patches on the cheeks and gill cover
+  g.drawImage(pixelCanvas(PWh, PHh, (i, x, y) => {
+    const up = upOfU((x + 0.5) / PWh), v = vOf(y), hw = smooth(op - 0.05, op + 0.015, v);
+    return [wr, wg, wb, 255 * hw * 0.3 * smooth(0.45, 0.7, n2[i]) * smooth(0.05, 0.15, up)];
+  }), 0, 0, W, rowsH);
+  // pigment speckles, in the species' own marking colour when it has spots or speckles
+  const pats = Array.isArray(pat) ? pat : [pat];
+  const spotCol = pats.find((p) => /spots|speckles/.test(p.type))?.color || '#' + dark.getHexString();
+  g.fillStyle = spotCol;
+  for (let i = 0; i < 420; i++) {
+    const up = 0.16 + 0.34 * Math.sqrt(rnd()), v = op - 0.02 + rnd() * (0.985 - op);
+    if (rnd() > 0.35 + 0.65 * smooth(0.22, 0.45, up)) continue; // most of them on top
+    const u = rnd() < 0.5 ? up : 1 - up, r = (0.6 + rnd() * rnd() * 1.6) * k;
+    g.globalAlpha = (0.18 + rnd() * 0.32) * smooth(op - 0.02, op + 0.02, v);
+    g.beginPath(); g.ellipse(u * W, Y(v), r, r * (0.8 + rnd() * 0.4), rnd() * 3, 0, Math.PI * 2); g.fill();
+  }
+  g.globalAlpha = 1;
+}
+
 function paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy) {
   const X = (u) => u * W;
   g.globalAlpha = 1; g.lineCap = 'round';
@@ -875,9 +976,12 @@ function paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy) {
     g.fillStyle = 'rgba(20,20,20,0.26)';
     for (let v = vEnd; v > 0.06; v -= 0.011) { g.beginPath(); g.ellipse(U(v), Y(v), 1.1 * k, 1.6 * k, 0, 0, Math.PI * 2); g.fill(); }
   }
+  // soft shading (the shadow under the gill flap and the lips) goes on its own layer, blurred once at the end
+  const soft = makeCanvas(W, Hh), sg = soft.getContext('2d');
+  sg.lineCap = 'round';
   for (const side of [0, 1]) {
-    g.save();
-    if (side) { g.translate(W, 0); g.scale(-1, 1); } // the other flank, mirrored
+    g.save(); sg.save();
+    if (side) { g.translate(W, 0); g.scale(-1, 1); sg.translate(W, 0); sg.scale(-1, 1); } // the other flank, mirrored
     if (op) {
       // gill cover: a shadowed rear edge with a bright rim just ahead of it (the modelled lip catches light
       // too), a sheen on the cheek and the faint preopercle line
@@ -885,18 +989,20 @@ function paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy) {
       const cheek = g.createRadialGradient(X(0.24), Y(op + 0.06), 0, X(0.24), Y(op + 0.06), Hh * 0.07);
       cheek.addColorStop(0, 'rgba(255,255,255,0.13)'); cheek.addColorStop(1, 'rgba(255,255,255,0)');
       g.fillStyle = cheek; g.fillRect(X(0.08), Y(op + 0.16), X(0.32), Hh * 0.2);
-      const edge = (dv, style, width, until = 1) => {
-        g.strokeStyle = style; g.lineWidth = width;
+      const edge = (c, dv, style, width, until = 1) => {
+        c.strokeStyle = style; c.lineWidth = width;
         for (let up = u0; up < u1; up += 0.008) {
           const yn = ynOfUp(up); if (yn > until) break;
-          g.globalAlpha = smooth(ynLo - 0.05, ynLo + 0.15, yn) * (1 - smooth(ynHi - 0.17, ynHi, yn));
-          g.beginPath(); g.moveTo(X(up), Y(gillEdge(up, op, opC) + dv)); g.lineTo(X(up + 0.008), Y(gillEdge(up + 0.008, op, opC) + dv)); g.stroke();
+          c.globalAlpha = smooth(ynLo - 0.05, ynLo + 0.15, yn) * (1 - smooth(ynHi - 0.17, ynHi, yn));
+          c.beginPath(); c.moveTo(X(up), Y(gillEdge(up, op, opC) + dv)); c.lineTo(X(up + 0.008), Y(gillEdge(up + 0.008, op, opC) + dv)); c.stroke();
         }
-        g.globalAlpha = 1;
+        c.globalAlpha = 1;
       };
-      edge(-0.004, 'rgba(0,0,0,0.38)', 3.2 * k);
-      edge(0.0025, 'rgba(255,255,255,0.32)', 1.5 * k);
-      edge(0.05, 'rgba(0,0,0,0.1)', 1.8 * k, 0.45);
+      // only a soft shadow just under the flap's edge, a faint catch-light on the flap and the preopercle
+      edge(sg, -0.005, 'rgba(0,0,0,0.12)', 6 * k);
+      edge(sg, -0.0015, 'rgba(0,0,0,0.1)', 2.5 * k);
+      edge(sg, 0.004, 'rgba(255,255,255,0.12)', 2.5 * k);
+      edge(sg, 0.05, 'rgba(0,0,0,0.08)', 2 * k, 0.45);
     }
     // eye socket: a soft darker ring under the eye, and the nostrils just ahead of it
     g.save(); g.translate(X(eyeU), Y(EYE_V)); g.scale(1, 0.42);
@@ -909,26 +1015,33 @@ function paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy) {
     g.beginPath(); g.ellipse(X(nu), Y(nv), 2 * k, 1.5 * k, 0, 0, Math.PI * 2); g.fill();
     g.beginPath(); g.ellipse(X(nu - 0.005), Y(nv + 0.013), 1.6 * k, 1.2 * k, 0, 0, Math.PI * 2); g.fill();
     if (mouth) {
-      // mouth: the gape along the body's mouth line, a darker upper lip and a pale chin below it
-      const [sg, tip, drop] = mouth;
+      // mouth: along the body's mouth line
+      const [gape, tip, drop] = mouth;
       const pts = [];
-      for (let s = 1; s >= sg - 0.001; s -= (1 - sg) / 12) pts.push([upOfYn(Math.max(-0.95, Math.min(0.95, tip - drop * Math.min((1 - s) / (1 - sg), 1.2)))), s]);
-      const strip = (d0, d1, fill) => {
-        g.fillStyle = fill; g.beginPath();
-        pts.forEach(([u, s], j) => (j ? g.lineTo(X(u + d0), Y(s)) : g.moveTo(X(u + d0), Y(s))));
-        for (let j = pts.length - 1; j >= 0; j--) g.lineTo(X(pts[j][0] + d1), Y(pts[j][1]));
-        g.closePath(); g.fill();
+      for (let s = 1; s >= gape - 0.001; s -= (1 - gape) / 12) pts.push([upOfYn(Math.max(-0.95, Math.min(0.95, tip - drop * Math.min((1 - s) / (1 - gape), 1.2)))), s]);
+      const strip = (d0, d1, fill, c = g) => {
+        c.fillStyle = fill; c.beginPath();
+        pts.forEach(([u, s], j) => (j ? c.lineTo(X(u + d0), Y(s)) : c.moveTo(X(u + d0), Y(s))));
+        for (let j = pts.length - 1; j >= 0; j--) c.lineTo(X(pts[j][0] + d1), Y(pts[j][1]));
+        c.closePath(); c.fill();
       };
-      strip(0.004, 0.05, 'rgba(0,0,0,0.2)');
-      strip(0.004, 0.022, 'rgba(0,0,0,0.12)');
-      strip(-0.06, -0.004, rgba(col.belly, 0.35));
-      g.strokeStyle = 'rgba(28,14,10,0.72)'; g.lineWidth = 2.4 * k;
-      g.beginPath(); pts.forEach(([u, s], j) => (j ? g.lineTo(X(u), Y(s)) : g.moveTo(X(u), Y(s)))); g.stroke();
-      g.strokeStyle = 'rgba(255,255,255,0.16)'; g.lineWidth = 1.1 * k;
-      g.beginPath(); pts.forEach(([u, s], j) => (j ? g.lineTo(X(u + 0.008), Y(s)) : g.moveTo(X(u + 0.008), Y(s)))); g.stroke();
+      // a lip line: a fine dark line, a slight shadow under the upper lip, the lip's own edge a touch
+      // darker and catching light along its rim, and a pale chin
+      const line = (du, style, width) => {
+        g.strokeStyle = style; g.lineWidth = width;
+        g.beginPath(); pts.forEach(([u, s], j) => (j ? g.lineTo(X(u + du), Y(s)) : g.moveTo(X(u + du), Y(s)))); g.stroke();
+      };
+      strip(-0.05, -0.004, rgba(col.belly, 0.25), sg);
+      strip(-0.012, 0, 'rgba(0,0,0,0.2)', sg);
+      strip(0.002, 0.016, 'rgba(0,0,0,0.1)', sg);
+      line(0, 'rgba(30,18,12,0.6)', 1.8 * k);
+      line(0.01, 'rgba(255,255,255,0.13)', 1.2 * k);
     }
-    g.restore();
+    g.restore(); sg.restore();
   }
+  if ('filter' in g) g.filter = `blur(${(1.6 * k).toFixed(2)}px)`;
+  g.drawImage(soft, 0, 0);
+  if ('filter' in g) g.filter = 'none';
   // snout tip a little darker all round
   const tip = g.createLinearGradient(0, Y(1), 0, Y(0.965));
   tip.addColorStop(0, 'rgba(0,0,0,0.2)'); tip.addColorStop(1, 'rgba(0,0,0,0)');
@@ -940,32 +1053,53 @@ function paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy) {
 /**
  * Lay the scales out once in body UV space (u round the body, v tail to nose), as every species'
  * body shares that layout. Overlapping rows, each scale lifting toward its free rear edge; rows are
- * finer near the head and on the tail stalk, there are none on the head (the gill cover edge is
- * raised instead), and the lateral line runs as a groove of pores. Returns height, the top scale's
- * id per texel and how far along that scale the texel is (0 under the scale in front, 1 at its edge).
+ * finer near the head and on the tail stalk. Behind the gill cover the scales fade in over a few rows
+ * (the cover is a soft flap, not a seam), the cheek carries a patch of small faint scales, the head is
+ * otherwise smooth, and the lateral line runs as a groove of pores. size: 1 = average scales, < 1 finer.
+ * Returns height, the top scale's id per texel and how far along that scale the texel is (0 under the
+ * scale in front, 1 at its edge), plus the head's noise for its skin.
  */
-function buildScaleField(N) {
+const SCALE_FADE = 0.038; // how far behind the gill cover edge (in v) the scales reach full relief
+const scaleFadeIn = (v, gill) => smooth(0.002, SCALE_FADE, gill - v);
+function* buildScaleField(N, size = 1) {
   const rnd = seeded('fish-scales');
   const Hf = new Float32Array(N * N), T = new Float32Array(N * N).fill(1), id = new Uint16Array(N * N);
   const upOf = new Float32Array(N), gillOf = new Float32Array(N);
   for (let x = 0; x < N; x++) { upOf[x] = upOfU((x + 0.5) / N); gillOf[x] = GILL(upOf[x]); }
-  // head: smooth skin, faintly pitted, with the gill cover plate standing proud along its rear edge
+  const B0 = 0.6; // the scales' average height: the head sits level with it, so there is no step at the edge
+  // head: smooth skin, faintly pitted, the gill cover a soft flap over its rear edge, small scales on the cheek
   const HN = 256, hn = fbm(HN, HN, rnd, 6, 3);
+  const cu = 1 / Math.round(220 / size), cv = 0.0062 * size; // cheek scale cell
+  let gMin = 1; for (let x = 0; x < N; x++) gMin = Math.min(gMin, gillOf[x]);
+  const vNear = gMin - SCALE_FADE - 0.01; // behind this every texel is plain scaled body (no gill cover, no fade)
   for (let y = 0; y < N; y++) {
-    const v = (y + 0.5) / N;
+    if ((y & 63) === 63) yield;
+    const v = (y + 0.5) / N, hrow = ((y * HN / N) | 0) * HN;
+    if (v < vNear) { for (let x = 0; x < N; x++) Hf[y * N + x] = B0 + 0.1 * hn[hrow + ((x * HN / N) | 0)]; continue; }
     for (let x = 0; x < N; x++) {
       const up = upOf[x], e = v - gillOf[x];
-      const plate = smooth(-0.003, 0.003, e) * (1 - smooth(0.01, 0.09, e)) * smooth(0.04, 0.09, up) * (1 - smooth(0.42, 0.47, up));
-      Hf[y * N + x] = 0.95 + 0.4 * plate + 0.12 * hn[((y * HN / N) | 0) * HN + ((x * HN / N) | 0)];
+      const band = smooth(0.04, 0.09, up) * (1 - smooth(0.42, 0.47, up));
+      const plate = smooth(-0.001, 0.007, e) * (1 - smooth(0.02, 0.1, e)) * band;
+      let h = B0 + 0.22 * plate + 0.1 * hn[((y * HN / N) | 0) * HN + ((x * HN / N) | 0)];
+      const hv = hn[((y * HN / N) | 0) * HN + ((x * HN / N) | 0)];
+      const cheek = smooth(0.004, 0.016, e) * (1 - smooth(0.02 + 0.03 * hv, 0.075, e)) * smooth(0.06, 0.13, up) * (1 - smooth(0.2, 0.28, up)) * (0.5 + 0.5 * hv);
+      if (cheek > 0) {
+        const u = (x + 0.5) / N, row = Math.floor(v / cv), lx = (u / cu + (row & 1) * 0.5) % 1;
+        const t = (v / cv + 0.4 * (2 * lx - 1) ** 2) % 1; // scalloped rows, each scale rising to its rear edge
+        h += 0.24 * cheek * (0.5 - t);
+      }
+      Hf[y * N + x] = h;
     }
   }
-  const NU = 100, rows = [];
+  const NU = Math.round(100 / size), rows = [];
   for (let v = 0.006; v < 0.8;) {
-    const dv = (0.64 + 0.52 * Math.pow(Math.sin(Math.PI * clamp01((v - 0.02) / 0.74)), 0.7)) / 90;
+    const dv = size * (0.64 + 0.52 * Math.pow(Math.sin(Math.PI * clamp01((v - 0.02) / 0.74)), 0.7)) / 90;
     rows.push([v, dv]); v += dv;
   }
   const rough = [0.3], metal = [0.8]; // per scale; index 0 = the head
-  rows.forEach(([vr, dv], r) => {
+  for (let r = 0; r < rows.length; r++) {
+    const [vr, dv] = rows[r];
+    if ((r & 3) === 3) yield;
     for (let kk = 0; kk < NU; kk++) {
       const sid = rough.length;
       rough.push(0.3 + rnd() * 0.18); metal.push(0.45 + rnd() * 0.55);
@@ -976,25 +1110,28 @@ function buildScaleField(N) {
       for (let y = y0; y <= y1; y++) {
         const v = (y + 0.5) / N, dy = (v - vc) / rv, dy2 = dy * dy;
         if (dy2 >= 1) continue;
-        const t = (1 - dy) * 0.5;
+        const t = (1 - dy) * 0.5, near = v >= vNear;
         for (let xi = x0; xi <= x1; xi++) {
           const dx = ((xi + 0.5) / N - uc) / ru, d2 = dx * dx + dy2;
           if (d2 >= 1) continue;
           const x = xi < 0 ? xi + N : xi >= N ? xi - N : xi, i = y * N + x;
-          const a = clamp01((1 - Math.sqrt(d2)) * 9) * (1 - smooth(-0.004, 0.003, v - gillOf[x]));
-          if (a <= 0) continue;
-          const h = amp * (0.2 + 0.8 * t) * (1 - 0.3 * dx * dx) + tilt * dx;
+          let a = d2 < 0.79 ? 1 : clamp01((1 - Math.sqrt(d2)) * 9), h = amp * (0.2 + 0.8 * t) * (1 - 0.3 * dx * dx) + tilt * dx;
+          if (near) {
+            a *= 1 - smooth(-0.004, 0.003, v - gillOf[x]);
+            if (a <= 0) continue;
+            h = B0 + (h - B0) * scaleFadeIn(v, gillOf[x]);
+          }
           Hf[i] += (h - Hf[i]) * a; T[i] += (t - T[i]) * a;
           if (a > 0.5) id[i] = sid;
         }
       }
     }
-  });
+  }
   // lateral line: a shallow groove with a pore on each scale row
   for (let y = 0; y < N; y++) {
     const v = (y + 0.5) / N, ll = LATERAL(v);
     if (v < 0.03 || v > GILL(ll)) continue;
-    const pore = 0.6 + 0.4 * Math.cos(v * 76 * Math.PI * 2), w = 0.0028 * N;
+    const pore = 0.6 + 0.4 * Math.cos((v * 76 / size) * Math.PI * 2), w = 0.0028 * N;
     for (const su of [ll, 1 - ll]) {
       const xc = su * N;
       for (let x = Math.floor(xc - 3 * w); x <= Math.ceil(xc + 3 * w); x++) {
@@ -1003,33 +1140,66 @@ function buildScaleField(N) {
       }
     }
   }
-  return { Hf, T, id, rough, metal, upOf };
+  return { Hf, T, id, rough, metal, upOf, gillOf, hn, HN };
 }
 
-/** The shared body detail: normal map of scales, and a map of iridescence (R), roughness (G) and silver (B). */
-function getDetailMaps(low) {
-  if (detailMaps) return detailMaps;
+/**
+ * The shared body detail for one scale size: normal map of scales, and a map of iridescence (R),
+ * roughness (G) and silver (B). Built once per scale size ('fine', 'mid', 'coarse'), at start-up.
+ */
+function getDetailMaps(low, cls = 'mid') {
+  if (detailMaps.has(cls)) return detailMaps.get(cls);
   if (!HAS_DOM) return null; // Node/tests: plain materials
+  const steps = buildDetailMaps(low, cls);
+  let r = steps.next();
+  while (!r.done) r = steps.next();
+  return r.value;
+}
+
+/** The same, a slice of about 12 ms at a time, so the loading screen and downloads carry on meanwhile. */
+async function buildDetailMapsSliced(low, cls) {
+  if (detailMaps.has(cls) || !HAS_DOM) return;
+  const steps = buildDetailMaps(low, cls);
+  for (let t = performance.now(); !steps.next().done;) {
+    if (performance.now() - t > 12) { await new Promise((ok) => setTimeout(ok, 0)); t = performance.now(); }
+  }
+}
+
+function* buildDetailMaps(low, cls) {
   const N = low ? 1024 : 2048;
-  const { Hf, T, id, rough, metal, upOf } = buildScaleField(N);
+  const { Hf, T, id, rough, metal, upOf, gillOf, hn, HN } = yield* buildScaleField(N, SCALE_SIZE[cls] || 1);
   const nrm = new Uint8Array(N * N * 4), orm = new Uint8Array(N * N * 4);
   const S = (3.6 * N) / 2048;
+  // per column: the silver mask (flanks and gill covers, much less along the back, none on the belly) and the
+  // head skin's extra roughness on top; per row: where the scales start fading toward the gill cover
+  const maskOf = new Float32Array(N), topOf = new Float32Array(N), hx = new Int32Array(N);
+  let gMin = 1;
+  for (let x = 0; x < N; x++) {
+    const up = upOf[x]; maskOf[x] = smooth(0.015, 0.1, up) * (1 - 0.62 * smooth(0.33, 0.49, up));
+    topOf[x] = 0.06 * smooth(0.3, 0.48, up); hx[x] = (x * HN / N) | 0; gMin = Math.min(gMin, gillOf[x]);
+  }
   for (let y = 0; y < N; y++) {
-    const yd = y ? y - 1 : 0, yu = y < N - 1 ? y + 1 : N - 1;
+    const yd = y ? y - 1 : 0, yu = y < N - 1 ? y + 1 : N - 1, v = (y + 0.5) / N, hrow = ((y * HN / N) | 0) * HN;
+    const near = v > gMin - SCALE_FADE - 0.01;
+    if ((y & 63) === 63) yield;
     for (let x = 0; x < N; x++) {
       const i = y * N + x, o = i * 4, xl = x ? x - 1 : N - 1, xr = x < N - 1 ? x + 1 : 0;
       const dx = (Hf[y * N + xr] - Hf[y * N + xl]) * S, dy = (Hf[yu * N + x] - Hf[yd * N + x]) * S;
       const inv = 1 / Math.sqrt(dx * dx + dy * dy + 1);
       nrm[o] = (0.5 - dx * inv * 0.5) * 255; nrm[o + 1] = (0.5 - dy * inv * 0.5) * 255; nrm[o + 2] = (0.5 + inv * 0.5) * 255; nrm[o + 3] = 255;
-      // silver where fish are silver: flanks and gill covers, much less along the back, none on the belly
-      const up = upOf[x], mask = smooth(0.015, 0.1, up) * (1 - 0.62 * smooth(0.33, 0.49, up));
-      const s = id[i], m = metal[s];
-      orm[o] = 255 * mask * (0.55 + 0.45 * m);
-      orm[o + 1] = 255 * clamp01(rough[s] + (1 - T[i]) * 0.1);
+      // silver where fish are silver; the head is satin skin, rougher and much less silver than the
+      // scales and a little uneven, and the scales blend into it over the rows behind the gill cover
+      const mask = maskOf[x], n = hn[hrow + hx[x]];
+      const hr = 0.5 + 0.16 * n + topOf[x], hm = 0.22 + 0.16 * n;
+      const f = near ? scaleFadeIn(v, gillOf[x]) : 1, s = id[i];
+      const m = hm + (metal[s] - hm) * f, r = hr + (rough[s] + (1 - T[i]) * 0.1 - hr) * f;
+      orm[o] = 255 * mask * (0.55 + 0.45 * m) * (0.6 + 0.4 * f);
+      orm[o + 1] = 255 * clamp01(r);
       orm[o + 2] = 255 * mask * m;
       orm[o + 3] = 255;
     }
   }
+  yield;
   const tex = (data) => {
     const t = new THREE.DataTexture(data, N, N);
     t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.ClampToEdgeWrapping; // round the body it wraps, along it it doesn't
@@ -1039,23 +1209,26 @@ function getDetailMaps(low) {
   };
   // the scale pockets, in the skin canvas layout (top row = nose), for every species' colour
   const PW = 1024, PH = 512;
-  scalePockets = pixelCanvas(PW, PH, (i, x, y) => {
+  const pockets = pixelCanvas(PW, PH, (i, x, y) => {
     let s = 0;
     for (let a = 0; a < 4; a++) {
       const u = (x + 0.25 + (a & 1) * 0.5) / PW, v = 1 - (y + 0.25 + (a >> 1) * 0.5) / PH;
-      const j = Math.min(N - 1, Math.floor(v * N)) * N + Math.min(N - 1, Math.floor(u * N));
-      s += id[j] ? 0.5 + 0.5 * smooth(0.55, 0.95, T[j]) : 0.84; // the head: the average shade of the scaled skin
+      const xi = Math.min(N - 1, Math.floor(u * N)), j = Math.min(N - 1, Math.floor(v * N)) * N + xi;
+      const sc = id[j] ? 0.5 + 0.5 * smooth(0.55, 0.95, T[j]) : 0.84; // the head: the average shade of the scaled skin
+      s += 0.84 + (sc - 0.84) * scaleFadeIn(v, gillOf[xi]);
     }
     const val = 255 * (s / 4);
     return [val, val, val, 255];
   });
-  detailMaps = { normal: tex(nrm), orm: tex(orm) };
-  return detailMaps;
+  if (detailMaps.has(cls)) return detailMaps.get(cls); // built meanwhile by a direct call
+  const maps = { normal: tex(nrm), orm: tex(orm), pockets };
+  detailMaps.set(cls, maps);
+  return maps;
 }
 
-function getScalePockets() {
-  if (!scalePockets && HAS_DOM) getDetailMaps(lowTier());
-  return scalePockets;
+function getScalePockets(cls = 'mid') {
+  if (!HAS_DOM) return null;
+  return getDetailMaps(lowTier(), cls).pockets;
 }
 
 /**
@@ -1078,19 +1251,21 @@ function getFinRayTexture(rays = 0) {
       for (let x = 0; x < W; x++) {
         const i = y * W + x, f = (x + 0.5) / W;
         const d = Math.min(Math.abs(f - 0.5 - split), Math.abs(f - 0.5 + split));
-        const w = (0.075 - 0.03 * v) * (1 - split * 2);
-        const ray = smooth(w, w * 0.35, d) * joint;
-        let a = 0.62 - 0.22 * v;
-        a += (0.9 - a) * ray;
-        a += (1 - a) * base * 0.6;
+        const w = (0.11 - 0.04 * v) * (1 - split * 2); // wide enough to survive mipmapping at normal distance
+        const ray = smooth(w, w * 0.3, d) * joint;
+        let a = 0.78 - 0.24 * v;                  // the membrane: clearly there, still see-through
+        a += (0.97 - a) * ray;
         a *= smooth(1.0, 0.82, v + (edge[x] - 0.5) * 0.1); // ragged, fading edge
-        const lum = (0.98 - 0.2 * ray) * (1 - 0.18 * base) * (0.95 + 0.08 * grain[i]);
-        data[i * 4] = data[i * 4 + 1] = data[i * 4 + 2] = 255 * clamp01(lum);
+        a *= smooth(0.0, 0.1, v);                 // and fading into the body at the root: no overlap line
+        const lum = (0.98 - 0.12 * ray) * (1 - 0.12 * base) * (0.95 + 0.08 * grain[i]);
+        // R: brightness, G: ray mask (the shader tints it), B: brightness, A: alpha
+        data[i * 4] = data[i * 4 + 2] = 255 * clamp01(lum);
+        data[i * 4 + 1] = 255 * clamp01(ray * 0.85);
         data[i * 4 + 3] = 255 * clamp01(a);
       }
     }
     finRayTex = new THREE.DataTexture(data, W, Hf);
-    finRayTex.colorSpace = THREE.SRGBColorSpace;
+    finRayTex.colorSpace = THREE.NoColorSpace; // decoded in the fin shader (tintFinRays)
     finRayTex.wrapS = THREE.RepeatWrapping;
     finRayTex.magFilter = THREE.LinearFilter; finRayTex.minFilter = THREE.LinearMipmapLinearFilter;
     finRayTex.generateMipmaps = true; finRayTex.anisotropy = 4; finRayTex.needsUpdate = true;

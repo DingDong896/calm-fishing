@@ -6,7 +6,10 @@ Build public/models/fish_parts.glb (run from the project folder):
 
   blender --background --factory-startup --python tools/blender/fishlab_lib.py -- [out.glb]
 
-Without an output path it writes public/models/fish_parts.glb.
+Without an output path it writes public/models/fish_parts.glb. The shipped file is then compressed
+(meshopt; the game bakes each node's transform back into its mesh):
+
+  node tools/compress-assets.mjs public/models/fish_parts.glb public/models/fish_parts.glb
 
 Parts (object names are what src/fishing/fishModel.js looks up):
   body_<shape>   one per body shape: slim deep torpedo tall long eel shark round disc needle flat
@@ -343,8 +346,9 @@ class Body:
             ds = s - self.op_edge(phis)
             fade = (1 - smooth(o['hi'] - .18, o['hi'], yn)) * (1 - smooth(-o['lo'] - .18, -o['lo'], -yn)) * o['a']
             if fade > 0:
-                lip = smooth(-.0045, -.0005, ds) * (1 - smooth(.015, .12, ds))
-                d += w * fade * (.055 * lip - .03 * gauss(ds + .006, .0045))
+                # a soft flap: it rises gradually over its rear edge, with only a shallow dip just behind it
+                lip = smooth(-.014, -.001, ds) * (1 - smooth(.015, .12, ds))
+                d += w * fade * (.038 * lip - .01 * gauss(ds + .009, .008))
                 d -= w * fade * .018 * gauss(ds - .05, .007) * (1 - smooth(.1, .45, yn))  # preopercle
         for sl in self.sp.get('slits', ()):
             fade = (1 - smooth(.2, .45, yn)) * (1 - smooth(.45, .7, -yn))
@@ -359,9 +363,11 @@ class Body:
             act = self.mouth_act(s)
             if act > 0:
                 pm = self.mouth_phi(s)
-                d -= w * m['depth'] * act * gauss(phis - pm, .045)
-                below = 1 - smooth(pm - .05, pm + .01, phis)
-                d -= w * .03 * act * below                           # upper lip overhangs the lower jaw
+                # a lip line, not a gash: a narrow shallow crease, the upper lip's edge rolled slightly over it
+                d -= w * m['depth'] * .3 * act * gauss(phis - pm, .022)
+                d += w * .014 * act * gauss(phis - pm - .035, .022)    # upper lip edge
+                below = 1 - smooth(pm - .06, pm + .005, phis)
+                d -= w * .01 * act * below                           # upper lip overhangs the lower jaw
                 d += w * .04 * gauss(s - (m['sg'] + .03), .025) * gauss(phis - pm - .16, .12)  # maxilla
                 S = smooth(m['sg'] - .02, 1.0, s) ** 1.5
                 below_z = 1 - smooth(pm - .12, pm + .02, phis)
