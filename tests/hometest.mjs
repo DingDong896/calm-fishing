@@ -48,7 +48,10 @@ const v3 = {
 store.clear(); store.set(KEY, JSON.stringify(v3));
 ({ s, c, p, e, h, d, b } = boot());
 const keep = ['catalog', 'loadout', 'stats', 'progression', 'coins', 'inventory', 'farm', 'supplies', 'createdAt'];
-ok(s.data.saveVersion === SAVE_VERSION && keep.every((k) => k === 'stats' ? Object.entries(v3.stats).every(([sk, sv]) => s.data.stats[sk] === sv) : JSON.stringify(s.data[k]) === JSON.stringify(v3[k])), 'v3 -> latest keeps catalog, stats, progression, coins, bag, farm, order');
+// zones added since (open from the start, like Pine Isle lake) join the unlocked list; nothing else changes
+const { STARTING_ZONES } = await import(root + '/src/data/unlocks.js');
+const v3Prog = { ...v3.progression, unlockedZones: [...v3.progression.unlockedZones, ...STARTING_ZONES.filter((z) => !v3.progression.unlockedZones.includes(z))] };
+ok(s.data.saveVersion === SAVE_VERSION && keep.every((k) => k === 'stats' ? Object.entries(v3.stats).every(([sk, sv]) => s.data.stats[sk] === sv) : JSON.stringify(s.data[k]) === JSON.stringify(k === 'progression' ? v3Prog : v3[k])), 'v3 -> latest keeps catalog, stats, progression, coins, bag, farm, order');
 ok(h.stored('speaker') === 1 && h.stored('bed_single') === 1 && h.placed().length === 0, 'migrated: starter furniture added');
 ok(d.level === 1 && s.data.music.on && b.equippedBoat.id === 'skiff' && s.data.boats.owned.join() === 'skiff', 'migrated: dock 1, music settings, skiff');
 store.clear(); store.set(KEY, JSON.stringify({ saveVersion: 1, catalog: v3.catalog, stats: { totalCatches: 30 } }));

@@ -47,6 +47,24 @@ e.wallet.spend(10); e.inventory.addFish(fishOf('perch'));
 ({ s, c, p, e } = boot());
 ok(e.wallet.coins === STARTING.coins - 10 && e.inventory.fish().length === 1, 'economy state persists across reload (no double starter grant)');
 
+// Pine Isle lake fish: no save format change. A save from before the lake (no 'pine' zone, no lake fish)
+// loads as it was, the lake opens, and a lake catch is kept in the catalog and the bag across a reload.
+({ s, c, p, e } = fresh());
+const before = JSON.parse(store.get(KEY));
+before.progression.unlockedZones = ['shallows', 'sea', 'cove'];
+before.catalog = { minnow: { count: 3, bestKg: 0.01, bestCm: 9, first: 1, last: 2 } };
+store.set(KEY, JSON.stringify(before));
+({ s, c, p, e } = boot());
+ok(s.data.saveVersion === SAVE_VERSION && SAVE_VERSION === 7 && p.isZoneUnlocked('pine') && s.data.catalog.minnow.count === 3, 'pre-lake save: same version, catalog kept, Pine Isle lake open');
+let lake = 0;
+for (let i = 0; i < 400; i++) if (p.rollFish({ zone: 'pine', depth: 3 }).zones.includes('pine')) lake++;
+ok(lake === 400, `starter rod at Pine Isle: every bite is a lake fish (${lake}/400)`);
+const lf = fishOf('lake_trout', 0.7);
+c.record(lf.id, lf.cm, lf.kg); e.inventory.addFish(lf);
+({ s, c, p, e } = boot());
+ok(c.get('lake_trout')?.count === 1 && e.inventory.fish().some((f) => f.id === 'lake_trout') && JSON.parse(store.get(KEY)).catalog.lake_trout.bestCm === lf.cm,
+  'a lake trout stays in the catalog and the bag after a reload');
+
 // ---------------------------------------------------------------- inventory
 ({ s, c, p, e } = fresh());
 const a = e.inventory.addFish(fishOf('minnow')), b = e.inventory.addFish(fishOf('bass'));
@@ -64,6 +82,10 @@ ok(m.priceOf(fishOf('bass', 1)) > m.priceOf(fishOf('bass', 0)), `heavier bass se
 const sameKg = 1;
 ok(m.priceOf({ id: 'moonfin', kg: sameKg }) > m.priceOf({ id: 'bass', kg: sameKg }) && m.priceOf({ id: 'bass', kg: sameKg }) > m.priceOf({ id: 'perch', kg: sameKg }),
   'at equal weight: rare > uncommon > common');
+const pineFish = FISH.filter((f) => f.zones.includes('pine'));
+const top = (rar) => Math.max(...FISH.filter((f) => f.rarity === rar && !f.zones.includes('pine')).map((f) => m.priceOf(fishOf(f.id, 1))));
+ok(pineFish.every((f) => m.priceOf(fishOf(f.id, 1)) <= top(f.rarity)), 'no lake fish outprices the best fish of its rarity elsewhere: '
+  + pineFish.map((f) => `${f.id} ${m.priceOf(fishOf(f.id, 0))}-${m.priceOf(fishOf(f.id, 1))} (best ${f.rarity} ${top(f.rarity)})`).join(', '));
 console.log('     prices (min..max size): ' + FISH.map((f) => `${f.id} ${m.priceOf(fishOf(f.id, 0))}-${m.priceOf(fishOf(f.id, 1))}`).join(', '));
 ok(RECIPES.every((r) => r.price > 0) && ITEMS.filter((i) => i.kind === 'crop').every((i) => i.sellPrice > 0), 'meals and crops have prices');
 

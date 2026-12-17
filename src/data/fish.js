@@ -6,7 +6,7 @@
  *
  * look: how the fish is drawn; see fishModel.js for every option.
  * habitat: shown in the catalog as a hint for where to find it.
- * zones: where it swims, from 'shallows' | 'sea' | 'cove' | 'reef' (see data/unlocks.js).
+ * zones: where it swims, from 'shallows' | 'sea' | 'cove' | 'reef' | 'pine' (see data/unlocks.js).
  * minRodLevel: the equipped rod must be at least this level or the fish never bites.
  * weightK (optional): body bulk for the weight formula; defaults by look.shape.
  *
@@ -15,6 +15,8 @@
  * fight: strength = pull during a run (reeling adds 0.55; over 1 the drag slips),
  *        stamina = seconds of running before it tires, jumpy = leaps per second while running,
  *        shakeRate/shakeAmp = head shakes per second while running / size of the tension spike.
+ *        A species may give its own `fight: { ... }` with any of these keys; they replace its rarity's
+ *        numbers (e.g. a pike that shakes its head more, a burbot that never jumps).
  */
 export const RARITY = {
   common:   { label: 'Common',   color: '#8fb8c9', window: 1.6,  deepBonus: 0,
@@ -338,6 +340,54 @@ export const FISH = [
     { shape: 'torpedo', ...L('#e8a01a', '#ffd84a', '#fff4d0', { type: 'blobs', color: '#ff4a2a', count: 5 },
       { color: '#ffe8a0', tail: 'round', dorsal: 'long', opacity: 0.55 }, { eye: '#2a1a0a', iridescence: 1, glow: true }),
       barbels: { count: 2, length: 0.08, color: '#ffe8a0' } }, { value: 2 }),
+
+  // ---------------------------------------------------------- Pine Isle lake (cool, bottle-green water round the second island)
+  sp('ringed_perch', 'Ringed Lake Perch', 'common', 40, [12, 32], ['pine'], 1, '#b8a648', 'Pine Isle lake, round the jetty posts',
+    'Wears dark rings like a woolly jumper and bites at almost anything.',
+    { shape: 'deep', ...L('#3e4a26', '#b6a84e', '#f2ecc8', { type: 'bars', color: '#26301a', count: 6 },
+      { color: '#d8743a', tail: 'square', dorsal: 'spiky' }, { eye: '#e8b040', iridescence: 0.15 }) },
+    { fight: { shakeRate: 0.8 } }),
+  sp('lake_whitefish', 'Silver Whitefish', 'common', 34, [25, 55], ['pine'], 1, '#c8d0cc', 'Pine Isle lake, open water',
+    'A quiet silver fish with a small, polite mouth.',
+    { shape: 'slim', ...L('#5a6a66', '#c8d0cc', '#f6f8f6', { type: 'band', color: '#e6eeea' },
+      { color: '#aab6b2', tail: 'forked', dorsal: 'small' }, { eye: '#d8d4b8', iridescence: 0.7 }), eyeSize: 1.15 }),
+  sp('pebble_dace', 'Pebble Dace', 'common', 26, [6, 15], ['pine'], 1, '#a8a888', 'Pine Isle lake, over the pebble beach',
+    'Darts about in little crowds over the stones.',
+    { shape: 'slim', ...L('#4a5240', '#a8a888', '#eeeee0', [{ type: 'band', color: '#d8dcc8' }, { type: 'speckles', color: '#3a4030', count: 3 }],
+      { color: '#c09868', tail: 'forked', dorsal: 'small', opacity: 0.75 }, { iridescence: 0.6 }) }),
+  sp('lake_trout', 'Grey Lake Trout', 'uncommon', 14, [35, 80], ['pine'], 2, '#7a8a7a', 'Pine Isle lake, cold deep water',
+    'Grey-green and freckled with pale stars, it likes the cold bottom best.',
+    { shape: 'torpedo', ...L('#34403a', '#7c8c7e', '#eeeee4', { type: 'spots', color: '#e6ead6', count: 10 },
+      { color: '#6a7466', tail: 'forked', dorsal: 'small' }, { eye: '#d8c27a', iridescence: 0.35 }) },
+    { weightK: 1.0, fight: { stamina: 7, jumpy: 0.12 } }),
+  sp('lake_burbot', 'Lake Burbot', 'uncommon', 10, [35, 80], ['pine'], 3, '#7a6a44', 'Pine Isle lake, under the rocks',
+    'A shy, whiskered night fish that wriggles rather than runs.',
+    { shape: 'long', ...L('#3a3220', '#7a6a44', '#e8dcb8', { type: 'mottled', color: '#2a2416' },
+      { color: '#5e5236', tail: 'round', dorsal: 'long' }, { iridescence: 0.1 }),
+      barbels: { count: 1, length: 0.08, color: '#c8b080' } },
+    { weightK: 0.55, fight: { jumpy: 0, shakeRate: 1.6, shakeAmp: 0.16 } }),
+  sp('sailfin_grayling', 'Sailfin Grayling', 'uncommon', 11, [25, 50], ['pine'], 3, '#8a8aa0', 'Pine Isle lake, where the stream runs in',
+    'Raises a great violet dorsal fin like a little flag.',
+    { shape: 'slim', ...L('#3a4250', '#8e90a6', '#f0eef4', { type: 'speckles', color: '#1e2230', count: 4 },
+      { color: '#8a5a9a', tail: 'forked', dorsal: 'sail', opacity: 0.8 }, { eye: '#e0c070', iridescence: 0.9 }) },
+    { fight: { jumpy: 0.7 } }),
+  sp('arctic_char', 'Arctic Char', 'rare', 5, [35, 75], ['pine'], 4, '#d8603a', 'Pine Isle lake, deep and cold',
+    'Olive above and ember-red below, with fins edged in white.',
+    { shape: 'torpedo', ...L('#3a4a32', '#9a7a52', '#e85a32', { type: 'spots', color: '#f4c8a0', count: 8 },
+      { color: '#e05a36', tail: 'forked', dorsal: 'small' }, { eye: '#e8c060', iridescence: 0.4 }) },
+    { weightK: 1.0 }),
+  sp('northern_pike', 'Northern Pike', 'rare', 4, [60, 130], ['pine'], 5, '#5a7040', 'Pine Isle lake, along the weedy shelf',
+    'A long green ambusher with a grin full of needles.',
+    { shape: 'long', ...L('#263620', '#5e7444', '#eeeed0', { type: 'spots', color: '#dce0a0', count: 12 },
+      { color: '#8a6a3a', tail: 'forked', dorsal: 'small' }, { eye: '#e8d060', iridescence: 0.2 }),
+      snout: { type: 'bill', length: 0.09, color: '#30402a' } },
+    { weightK: 0.65, fight: { shakeRate: 1.8, shakeAmp: 0.32, jumpy: 0.25 } }),
+  sp('old_mossback', 'Old Mossback', 'legendary', 0.6, [140, 220], ['pine'], 7, '#4a6a3a', 'Pine Isle lake, the deepest water, rarely',
+    'An enormous old pike with moss growing on its back. It has outlived every pine on the island.',
+    { shape: 'long', ...L('#1e2e16', '#4e6a38', '#d8dcb0', [{ type: 'mottled', color: '#7a9a3a' }, { type: 'spots', color: '#c8d090', count: 10 }],
+      { color: '#5a5a2e', tail: 'forked', dorsal: 'small' }, { eye: '#f0c040', iridescence: 0.25 }),
+      snout: { type: 'bill', length: 0.1, color: '#24341c' } },
+    { weightK: 0.6, value: 1.2, fight: { stamina: 13, shakeRate: 1.9 } }),
 ];
 
 

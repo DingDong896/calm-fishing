@@ -30,7 +30,8 @@ const rand = (a, b) => a + Math.random() * (b - a);
 
 export class FishFight {
   constructor(fish, sizeCm, distance, gear = null) {
-    const f = RARITY[fish.rarity].fight;
+    // the rarity sets the fight; a species may tweak single numbers of it (fish.fight, data/fish.js)
+    const f = fish.fight ? { ...RARITY[fish.rarity].fight, ...fish.fight } : RARITY[fish.rarity].fight;
     // gear: a stronger rod tames the fish; a better reel winds faster and adds less strain;
     // a stronger line takes more pull before it reaches its limit (all 1.0 on the starter kit)
     this.rodK = 0.65 + 0.35 * (gear?.rod?.stats?.power ?? 1);

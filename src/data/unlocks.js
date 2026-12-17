@@ -31,6 +31,8 @@ export const ZONES = [
       ],
     },
   },
+  // open from the start: the boat (or ferry) trip out there is the only way in
+  { id: 'pine', name: 'Pine Isle Lake', blurb: 'Cool, bottle-green water round Pine Isle, home to northern lake fish.', unlock: null },
 ];
 
 /** Rod unlocks (rod ids from data/gear.js RODS). Rods are earned, never bought. */
