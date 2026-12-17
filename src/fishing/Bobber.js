@@ -29,7 +29,8 @@ const _wind = { x: 0, z: 0 };
  *  - update(t, dt, pos, dip, tip, tension)       the float sits at `pos` (the old, scripted way).
  *  - update(t, dt, pos, dip, tip, tension, rig)  with a FishRig the float moves itself: `pos` is only where the
  *    rules say it is. launch(target, time) at the release starts a real flight from the tip (gravity and line
- *    drag, landing on `target` exactly `time` later, no dead stop); it lands with a plunge and bobs to rest;
+ *    drag, landing on `target` exactly `time` later, no dead stop); it rides the tip through the stroke, leaves it
+ *    with the tip's own velocity and eases into the arc (no jolt at the hand-over); it lands with a plunge and bobs to rest;
  *    nibbles and bites dunk it (rig events + `dip`); in the fight it is dragged after rig.fishPos and leans
  *    over toward the rod with the tension; the retrieve glides it over the water toward the angler and
  *    then swings it up to the tip. Lift / present / landed follow `pos` (blended in, no pop).
@@ -103,7 +104,11 @@ export class Bobber {
     this._stT = 0;
     this._heave = { x: 0, v: 0 };       // height off the water surface (spring: plunge, bob, dunk)
     this._tiltX = { x: 0, v: 0 }; this._tiltZ = { x: 0, v: 0 };
-    this._fly = { from: new THREE.Vector3(), to: new THREE.Vector3(), T: 1, tau: 0, vy: 0, g: GRAVITY, c: 1, pending: false, delay: 0, wait: 0 };
+    this._fly = {
+      from: new THREE.Vector3(), to: new THREE.Vector3(), T: 1, tau: 0, vy: 0, g: GRAVITY, c: 1, pending: false, delay: 0, wait: 0,
+      total: 1, age: 0,                                   // launch to landing (s), and the time since the launch
+      lag: new THREE.Vector3(), dv: new THREE.Vector3(),  // where it hung off the tip at the launch; its velocity off the plain arc at the release
+    };
     this._ret = { start: new THREE.Vector3(), T: 1 };
     this._off = new THREE.Vector3();    // blends out a jump when the float changes who drives it
     this._offT = 0;
@@ -140,6 +145,7 @@ export class Bobber {
     f.to.copy(target); f.power = power; f.pending = true;
     f.delay = Math.max(0, Math.min(delay, time - 0.2));   // it rides the tip through the stroke, then lets go
     f.T = Math.max(0.2, time - f.delay);
+    f.total = f.delay + f.T;
   }
 
   setFish(fish, sizeCm) {
@@ -261,16 +267,26 @@ export class Bobber {
     this._stT += dt;
     const tension = rig.tension ?? 0;
     const f = this._fly, started = f.pending;
-    if (started) this._startFlight(t, tip);   // it leaves the tip this frame and moves from the next (in step with the rules' timer)
+    if (started) {
+      // it is launched this frame and its clock runs from the next (in step with the rules' timer); a dangling
+      // float swings on this frame as before, so it doesn't stop dead
+      if (this._mode === 'dangle' && this.group.visible) this._dangle(dt, tip);
+      this._startFlight(t, tip);
+    }
 
     let ride = 1;   // 1 on the water, 0 in the air
     const fp = this.fp, fv = this.fv, gp = this.group.position;
     if (this._mode === 'fly' && f.wait > 0) {
-      // still on the tip through the forward stroke; lets go when the stroke does
+      // still on the tip through the forward stroke; lets go when the stroke does. The bit it hung below the tip
+      // is taken up on the way (eased at both ends), so it neither snaps onto the tip nor jolts as it leaves
       ride = 0;
-      f.wait -= started ? 0 : dt;
-      fv.subVectors(tip, fp).divideScalar(Math.max(dt, 1e-4)); fp.copy(tip);
-      if (f.wait <= 0) { f.from.copy(tip); this._aim(t); }
+      const step = started ? 0 : dt;
+      f.age += step;
+      f.wait = f.delay - f.age;
+      _v.copy(tip).addScaledVector(f.lag, 1 - smooth(Math.min(1, f.age / f.delay)));
+      if (step > 0) fv.subVectors(_v, fp).divideScalar(step);
+      fp.copy(_v);
+      if (f.wait <= 1e-6) this._release(t);
       gp.copy(fp);
     } else if (this._mode === 'fly') {
       ride = 0;
@@ -337,17 +353,33 @@ export class Bobber {
     f.pending = false;
     f.from.copy(this._mode === 'dangle' && this.group.visible ? this.fp : tip);
     this.fp.copy(f.from);
+    f.lag.subVectors(f.from, tip);
     this._offT = 0;
     this._mode = 'fly';
     f.wait = f.delay || 0;
-    f.tau = 0;
+    f.tau = 0; f.age = 0;
     if (f.wait <= 0) this._aim(t);
+  }
+
+  /**
+   * It lets go of the tip (this frame's position, this.fv the tip's velocity): the flight takes what is left of the
+   * cast time, so it still lands when the rules say. It leaves at the tip's own velocity; how far that is off the
+   * plain arc's dies out over the flight (see _flyStep), so the hand-over has no jolt.
+   */
+  _release(t) {
+    const f = this._fly;
+    f.from.copy(this.fp);
+    f.T = Math.max(0.1, f.total - f.age);
+    this._aim(t);
+    const ds = f.c / (1 - Math.exp(-f.c * f.T));
+    f.dv.set(this.fv.x - (f.to.x - f.from.x) * ds, this.fv.y - f.vy, this.fv.z - (f.to.z - f.from.z) * ds);
   }
 
   /** Work out the flight from f.from to f.to in f.T seconds. */
   _aim(t) {
     const f = this._fly;
     f.wait = 0;
+    f.dv.set(0, 0, 0);
     // land on the swell as it will be when the float gets there
     f.to.y = surf(f.to.x, f.to.z, t + f.T);
     // gravity steep enough for a cast's arc in the rules' flight time (heavier than 1 g for short, hard casts)
@@ -362,12 +394,19 @@ export class Bobber {
   _flyStep(t, dt) {
     const f = this._fly, fp = this.fp, fv = this.fv;
     f.tau = Math.min(f.T, f.tau + dt);
+    if (f.T - f.tau < 1e-6) f.tau = f.T;   // (not a frame late over a rounding error)
     const tau = f.tau, den = 1 - Math.exp(-f.c * f.T);
     const s = (1 - Math.exp(-f.c * tau)) / den, ds = (f.c * Math.exp(-f.c * tau)) / den;
     fp.x = f.from.x + (f.to.x - f.from.x) * s;
     fp.z = f.from.z + (f.to.z - f.from.z) * s;
     fp.y = f.from.y + f.vy * tau - 0.5 * f.g * tau * tau;
     fv.set((f.to.x - f.from.x) * ds, f.vy - f.g * tau, (f.to.z - f.from.z) * ds);
+    // the release's velocity off the arc, eased out well before the landing: tau (1 - u)^3 starts at that velocity
+    // and is nothing, moving at nothing and no longer turning, at the landing (so it lands on the spot, on time,
+    // on the plain arc)
+    const u = tau / f.T, du = 1 - u;
+    fp.addScaledVector(f.dv, tau * du * du * du);
+    fv.addScaledVector(f.dv, du * du * (1 - 4 * u));
     if (tau >= f.T) {
       // splashdown: the float plunges, then bobs back up; it slides on a little and the line draws it back
       const speed = fv.length();

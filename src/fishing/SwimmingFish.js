@@ -5,6 +5,7 @@ import { waveAt } from '../world/waves.js';
 import { waterState } from '../world/Water.js';
 import { fired } from './FishRig.js';
 import { fishSurface, fishSlap, fishFlap, fishDrip } from '../fx/FishFx.js';
+import { springTo } from '../core/motion.js';
 
 const DEPTH = -0.3;   // cruising depth under the surface
 const NEAR_FAR = 9, NEAR_CLOSE = 2.5; // on the line: metres out where it starts to show / shows clearly
@@ -294,6 +295,8 @@ const _x = new THREE.Vector3(), _y = new THREE.Vector3(), _u = new THREE.Vector3
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
 const _z = new THREE.Vector3(0, 0, 1), _xAxis = new THREE.Vector3(1, 0, 0);
 const _hPos = new THREE.Vector3(), _hQuat = new THREE.Quaternion();
+const _qa = new THREE.Quaternion(), _qb = new THREE.Quaternion();
+const flip = (q) => q.set(-q.x, -q.y, -q.z, -q.w);
 const AWAY_STATES = new Set(['idle', 'charge', 'cast', 'wait', 'bite', 'retrieve']);
 
 /**
@@ -327,6 +330,9 @@ class CatchFish {
     this.bag = new THREE.Vector3();
     this.flapT = 0; this.flap = 0; this.dripT = 0; this.age = 0; this.seed = 1;
     this.w = 0;                     // late in the lift: 0 on the line .. 1 in the off hand
+    this.flank = 0;                 // in hand: which side faces the view (+1 / -1; 0 not chosen yet)
+    this.turn = { x: null, v: 0 };  // ... and the turn in the fist toward it (eased, rad)
+    this.keep = { on: false, a: new THREE.Quaternion(), b: new THREE.Quaternion() };   // _blend's last frame
   }
 
   _rand() { this.seed = (this.seed * 16807) % 2147483647; return this.seed / 2147483647; }
@@ -346,7 +352,7 @@ class CatchFish {
     if (heading != null) this.T.set(this.P.x - Math.sin(heading) * L, this.P.y, this.P.z - Math.cos(heading) * L);
     else this.T.set(this.P.x, this.P.y - L, this.P.z);
     this.Tp.copy(this.T);
-    this.phase = 'line'; this.k = 0; this.age = 0; this.w = 0;
+    this.phase = 'line'; this.k = 0; this.age = 0; this.w = 0; this.flank = 0; this.turn.x = null; this.keep.on = false;
     this.flapT = 0.25; this.flap = 1; this.dripT = 0;
     this.root.visible = true;
     // breaking the surface (unless the Splash does it itself on the 'surface' event)
@@ -376,11 +382,13 @@ class CatchFish {
         const w = rig?.state === 'lift' && ctx.hand?.isObject3D
           ? THREE.MathUtils.smoothstep(rig.phase ?? 0, GRAB_FROM, 1) : 0;
         this.w = Math.max(this.w * (w > 0 ? 1 : 0), w);
-        if (this.w > 0) {
+        if (!(this.w > 0)) this.keep.on = false;
+        else {
           this._handPose(dt, t, rig, ctx);
-          this.pos.lerp(_hPos, this.w); this.quat.slerp(_hQuat, this.w);
+          this._blend(this.w);
           this.offset = -0.5 + (0.5 + HOLD_AT) * this.w;
           scale = 1 + (this.handScale - 1) * this.w;
+          this._hang(this.w, scale);
           tail = tail + (0.4 + 1.2 * this.flap - tail) * this.w;
         }
         break;
@@ -391,10 +399,10 @@ class CatchFish {
         const e = this.k * this.k * (3 - 2 * this.k);
         this._swing(dt, t, rig, ctx);
         this._handPose(dt, t, rig, ctx);
-        this.pos.copy(this.P).lerp(_hPos, e);
-        this.quat.copy(_q).slerp(_hQuat, e);
+        this._blend(e);
         this.offset = -0.5 + (0.5 + HOLD_AT) * e;
         scale = 1 + (this.handScale - 1) * e;
+        this._hang(e, scale);
         tail = 0.4 + 1.2 * this.flap;
         if (this.k >= 1) this.phase = 'hand';
         break;
@@ -446,6 +454,38 @@ class CatchFish {
   mouth(out) {
     this.root.updateMatrixWorld();
     return out.set(0, 0, this.offset + 0.5).applyMatrix4(this.root.matrixWorld);
+  }
+
+  /**
+   * The pose k of the way from the line's (_q) to the hand's (_hQuat), into this.quat. The two can be about half a
+   * turn apart (the fish swung tail up on the line, head up in the hand), where a plain slerp flips from turning one
+   * way round to the other from one frame to the next and the body snaps over. So it keeps turning the way it went
+   * last frame: the quaternions' signs are followed from frame to frame instead of taking the shortest way anew
+   * (the hand pose itself turns smoothly too; see the flank turn in _handPose). The mouth is placed by _hang.
+   */
+  _blend(k) {
+    const kp = this.keep;
+    _qa.copy(_q); _qb.copy(_hQuat);
+    if (kp.on) { if (_qa.dot(kp.a) < 0) flip(_qa); if (_qb.dot(kp.b) < 0) flip(_qb); }
+    else if (_qa.dot(_qb) < 0) flip(_qb);
+    kp.a.copy(_qa); kp.b.copy(_qb); kp.on = true;
+    const c = Math.min(1, Math.max(-1, _qa.dot(_qb))), th = Math.acos(c), s = Math.sin(th);
+    if (s < 1e-4) this.quat.copy(_qa).slerp(_qb, k);
+    else {
+      const wa = Math.sin((1 - k) * th) / s, wb = Math.sin(k * th) / s;
+      this.quat.set(wa * _qa.x + wb * _qb.x, wa * _qa.y + wb * _qb.y, wa * _qa.z + wb * _qb.z, wa * _qa.w + wb * _qb.w).normalize();
+    }
+  }
+
+  /**
+   * Between the line and the hand (k): the mouth, where the line ends, goes straight from the line's end to where
+   * the hand holds it, and the body (this.quat, this.offset, scale) hangs from it, into this.pos. So however the
+   * body turns on the way (the two poses can be half a turn apart), the line's end never swings about with it.
+   */
+  _hang(k, scale) {
+    _c.set(0, 0, HOLD_AT + 0.5).applyQuaternion(_hQuat).multiplyScalar(this.len * this.handScale).add(_hPos);
+    _a.copy(this.P).lerp(_c, k);
+    this.pos.set(0, 0, this.offset + 0.5).applyQuaternion(this.quat).multiplyScalar(-this.len * scale).add(_a);
   }
 
   _end(phase) {
@@ -548,9 +588,17 @@ class CatchFish {
       if (_w.lengthSq() > 1e-6) {
         _w.normalize();
         _y.crossVectors(_u, _w);
-        if (_y.y < 0) _w.negate();
-        const a = Math.atan2(_c.crossVectors(_x, _w).dot(_u), _x.dot(_w));
-        _q2.setFromAxisAngle(_z, a * FLANK);
+        // back up. As the back passes level the side shown would flip from frame to frame (turning the fish over
+        // in the fist, and swinging its mouth about while it comes off the line), so the side changes only once
+        // the back is clearly the wrong way, and then it turns over smoothly
+        if (!this.flank) this.flank = _y.y < 0 ? -1 : 1;
+        else if (_y.y * this.flank < -0.15) this.flank = -this.flank;
+        const a = Math.atan2(_c.crossVectors(_x, _w).dot(_u), _x.dot(_w));   // to show the +_w side
+        const want = this.flank > 0 ? 0 : a > 0 ? -Math.PI : Math.PI;        // the other side: half a turn on, the short way
+        const s = this.turn;
+        if (s.x == null) { s.x = want; s.v = 0; } else if (Math.abs(want - s.x) > Math.PI) s.x += want > s.x ? 2 * Math.PI : -2 * Math.PI;
+        springTo(s, want, 0.07, dt);
+        _q2.setFromAxisAngle(_z, (a + s.x) * FLANK);
         _hQuat.multiply(_q2);
       }
       _q2.setFromAxisAngle(_z, roll);
