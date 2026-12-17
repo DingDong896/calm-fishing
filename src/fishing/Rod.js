@@ -6,6 +6,8 @@ const RADIAL = 10;
 /** Reel seat radius (m): a hand-sized handle, whatever the blank's (exaggerated) butt thickness. */
 const SEAT_R = 0.018;
 const GRIP_END = 0.27;  // the fore grip ends here (m along the blank)
+/** The rear grip's length (m) behind the reel seat; the butt cap ends 0.02 m further back (0.37 m behind the seat's middle). */
+const REAR_LEN = 0.24;
 
 // Spring that smooths the load: gives the rod weight and a little overshoot. Damping ratio 0.7: one soft
 // overshoot of about 5 % and it is settled, instead of ringing three times. Solved exactly for any dt.
@@ -177,10 +179,11 @@ export class Rod {
     const rubber = new THREE.MeshStandardMaterial({ color: '#1a1a1a', roughness: 0.7 });
     const R = SEAT_R;
 
-    const rear = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.004, R + 0.008, 0.34, 16)), gripMat);
-    rear.position.z = -0.26;
+    // the rear grip and butt cap: REAR_LEN behind the reel seat's end, so the butt lies along the forearm and clears the body
+    const rear = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.004, R + 0.008, REAR_LEN, 16)), gripMat);
+    rear.position.z = -0.09 - REAR_LEN / 2;
     const cap = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.009, R + 0.004, 0.04, 16)), rubber);
-    cap.position.z = -0.45;
+    cap.position.z = -0.11 - REAR_LEN;
     const seat = new THREE.Mesh(along(new THREE.CylinderGeometry(R, R, 0.17, 16)), metal);
     const hood1 = new THREE.Mesh(along(new THREE.CylinderGeometry(R + 0.003, R + 0.003, 0.022, 16)), trimMat);
     hood1.position.z = -0.085;

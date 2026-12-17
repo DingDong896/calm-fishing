@@ -77,6 +77,8 @@ const ONCE = new Set(['cast', 'chop']);
 const LOOK = { yaw: 1.2, up: 0.6, down: 0.7 };
 /** The most a held hand's roll on the forearm is followed round (rad, either way), see _solveArm's twist. */
 const TWIST_MOST = 1.3 * Math.PI;
+/** A forearm wound round past half a turn unwinds (`step` rad a frame) once the wanted roll is within `within` (rad). */
+const UNWIND = { within: 0.6 * Math.PI, step: 0.08 };
 
 export function createRealAngler(opts) {
   return SRC ? new RealAngler(opts) : null;
@@ -147,10 +149,11 @@ export class RealAngler {
     // fingers: the clips carry one closed fist; the hands are posed here instead (see grip())
     this._hands = {};
     this._restHand = {};       // the hand bones' rest turn on the forearm (the wrist straight): see _solveArm's twist
+    this._unwind = {};         // per side and pose: true while a wound-round forearm unwinds (_solveArm's twist)
     this._twistAt = {};        // per side and pose (reach's face.pose): the hand's last wanted roll on the forearm (rad)
     for (const s of ['Left', 'Right']) {
       const hr = handRig(this.bones, s);
-      this._hands[s] = { rig: hr, want: 0, q: hr.list.map((b) => b.quaternion.clone()), at: hr.grip0.clone(), fresh: true, frame: gripFrame(hr) };
+      this._hands[s] = { rig: hr, want: 0, q: hr.list.map((b) => b.quaternion.clone()), at: hr.grip0.clone(), fresh: true, frame: gripFrame(hr), rods: [], oblique: 1 };
       this._restHand[s] = this.bones[`${s}Hand`].quaternion.clone();
     }
     this._setBase('idle', 0);
@@ -172,9 +175,9 @@ export class RealAngler {
   }
 
   /** Close the hand round a handle of radius r (m), or relax it (0 / null). See the header. */
-  grip(hand, r = 0, pinch = false, thumb = false) {
+  grip(hand, r = 0, pinch = false, thumb = false, oblique = 1) {
     const s = hand === 'Left' || hand === 'Right' ? hand : this._side[hand];
-    if (this._hands[s]) { const h = this._hands[s]; h.want = r > 0 ? r : 0; h.pinch = r > 0 && pinch; h.thumb = r > 0 && !pinch && thumb; }
+    if (this._hands[s]) { const h = this._hands[s]; h.want = r > 0 ? r : 0; h.pinch = r > 0 && pinch; h.thumb = r > 0 && !pinch && thumb; h.oblique = oblique; }
   }
 
   /**
@@ -188,9 +191,24 @@ export class RealAngler {
     return this._hands[s].frame;
   }
 
+  /**
+   * How a rod hand (grip(..., thumb)) holds the rod: the handle runs diagonally across the fist, from the index finger's
+   * base out toward the rod's tip to the heel of the hand toward the wrist, so the butt lies back under the forearm.
+   * In the grip bone's own space: axis, the rod's way toward its tip (unit); top, the thumb's side across it (unit,
+   * at right angles to axis). In the hand bone's space: fore, the way the forearm runs (elbow to wrist) for a rod
+   * hand's wrist, a little bent toward the little finger (reach's face.fore). tip is always +1 (axis is the tip's way).
+   * w (0..1): how much of the diagonal grip (0: square across the fist, as a carried rod hangs from a lowered arm);
+   * give grip() the same as its oblique.
+   */
+  rodFrame(hand, w = 1) {
+    const s = hand === 'Left' || hand === 'Right' ? hand : this._side[hand];
+    const h = this._hands[s], i = Math.round(THREE.MathUtils.clamp(w, 0, 1) * ROD_STEPS);
+    return h.rods[i] || (h.rods[i] = rodFrame(h.rig, i / ROD_STEPS));
+  }
+
   _poseHands(k) {
     for (const s in this._hands) {
-      const h = this._hands[s], pose = gripPose(h.rig, h.want, h.pinch, this._running, h.thumb ? h.frame : null);
+      const h = this._hands[s], pose = gripPose(h.rig, h.want, h.pinch, this._running, h.thumb ? this.rodFrame(s, h.oblique) : null);
       const t = h.fresh ? 1 : k;
       h.fresh = false;
       h.rig.list.forEach((b, i) => { h.q[i].slerp(pose.q[i], t); b.quaternion.copy(h.q[i]); });
@@ -434,7 +452,9 @@ export class RealAngler {
    * The face may carry elbow (0..1): the elbow goes that far toward where the forearm runs on straight back from
    * the fist, so the wrist stays nearly straight (a rod hand), and twist (0..1): the forearm's share of the hand's
    * roll about it (the rest stays in the wrist), and pose: a name for this arm pose when one arm is posed more than
-   * once a frame (the roll is followed from the last frame's pose of the same name).
+   * once a frame (the roll is followed from the last frame's pose of the same name). A rod hand's face also carries
+   * axis, the held thing's way in the grip bone's space (default its +y; rodFrame's axis for the diagonal rod grip),
+   * and fore, the hand-space way the forearm runs from the elbow for that elbow pull (default straight on).
    * Call after animate() each frame; the next animate() restores the clip pose.
    */
   reach(targets = {}) {
@@ -449,19 +469,20 @@ export class RealAngler {
       if (face) _F.copy(face.dir).transformDirection(this.root.matrixWorld);
       this._solveArm(side, _T.copy(t).applyMatrix4(this.root.matrixWorld), _P,
         dir ? _dir.copy(dir).transformDirection(this.root.matrixWorld) : null,   // own vector: _d is scratch below
-        face ? face.local : null, face?.elbow ?? 0, face?.twist ?? 0, side + (face?.pose ?? ''));
+        face ? face.local : null, face?.elbow ?? 0, face?.twist ?? 0, side + (face?.pose ?? ''), face?.axis, face?.fore);
     }
   }
 
-  _solveArm(side, T, pole, dir, faceLocal = null, elbow = 0, twist = 0, track = side) {
+  _solveArm(side, T, pole, dir, faceLocal = null, elbow = 0, twist = 0, track = side, axis = null, fore = null) {
     const up = this.bones[`${side}Arm`], lo = this.bones[`${side}ForeArm`];
     const hand = this.bones[`${side}Hand`], grip = this.bones[`${side}HandGrip`];
     // with a direction, the hand's final world rotation is fixed up front (the clip's hand, turned so the grip
-    // runs along dir); the wrist target follows from it, so the grip lands on T and lies along dir exactly
+    // (its axis, default +y) runs along dir); the wrist target follows from it, so the grip lands on T and lies along dir
     let Qh = null;
     if (dir) {
       grip.getWorldQuaternion(_q);
-      _y.set(0, 1, 0).applyQuaternion(_q);
+      if (axis) _y.copy(axis); else _y.set(0, 1, 0);
+      _y.applyQuaternion(_q);
       _qp.setFromUnitVectors(_y.normalize(), _c.copy(dir).normalize());
       Qh = hand.getWorldQuaternion(new THREE.Quaternion()).premultiply(_qp);
       if (faceLocal) { // then twist about dir until the grip's faceLocal axis points along _F (both seen across dir)
@@ -488,7 +509,7 @@ export class RealAngler {
       _b.copy(pole);
       if (Qh && elbow > 0) {
         // elbow: toward where the forearm runs on straight back from the knuckles, so the wrist stays near straight
-        _a.copy(this._hands[side].rig.along).applyQuaternion(Qh).multiplyScalar(-b).add(_Tw).sub(_S);
+        _a.copy(fore || this._hands[side].rig.along).applyQuaternion(Qh).multiplyScalar(-b).add(_Tw).sub(_S);
         _a.addScaledVector(_d, -_a.dot(_d));
         if (_a.lengthSq() > 1e-8) _b.lerp(_a.normalize(), elbow);
       }
@@ -515,9 +536,15 @@ export class RealAngler {
       let ang = 2 * Math.atan2(d, _tq.w);
       ang = Math.atan2(Math.sin(ang), Math.cos(ang));
       // a turn past half a turn either way stays on the side it came from (no flip of the forearm from one end of
-      // its roll to the other in a frame), up to TWIST_MOST
+      // its roll to the other in a frame), up to TWIST_MOST; but a forearm left wound round the far way while the
+      // wanted roll is back within UNWIND.within of straight unwinds to it, UNWIND.step a frame, instead of staying wound
       const last = this._twistAt[track];
-      if (last !== undefined) ang = THREE.MathUtils.clamp(ang + 2 * Math.PI * Math.round((last - ang) / (2 * Math.PI)), -TWIST_MOST, TWIST_MOST);
+      if (last !== undefined) {
+        const wound = THREE.MathUtils.clamp(ang + 2 * Math.PI * Math.round((last - ang) / (2 * Math.PI)), -TWIST_MOST, TWIST_MOST);
+        if (Math.abs(ang) < UNWIND.within && Math.abs(wound - ang) > 1e-3) this._unwind[track] = true;
+        if (this._unwind[track] && Math.abs(ang - last) > UNWIND.step) ang = last + Math.sign(ang - last) * UNWIND.step;
+        else { this._unwind[track] = false; ang = wound; }
+      }
       this._twistAt[track] = ang;
       lo.quaternion.multiply(_tr.setFromAxisAngle(ax, ang * twist));
       lo.updateMatrixWorld(true);
@@ -615,6 +642,14 @@ const PINCH_SHIFT = 0.018; // a pinched knob sits this far toward the index fing
  */
 const THUMB_LAY = [[28, 0.011], [74, 0.0095], [94, 0.008]];
 const INDEX_LAY = [[-66, 0.0095], [-100, 0.0095], [-126, 0.008]];
+/**
+ * The rod hand's grip (degrees): the handle turned this far off square across the fist toward the fingers (oblique),
+ * and the wrist this far toward the little finger (ulnar); the rod then runs 90 - oblique - ulnar off the forearm. back:
+ * how far (m) behind the knuckles the handle crosses the palm's middle.
+ */
+const ROD_GRIP = { oblique: 45, ulnar: 15, back: 0.025 };
+/** The diagonal grip's share is taken in this many steps (each a fist pose of its own, eased between as poses are). */
+const ROD_STEPS = 40;
 const POSES = new Map();
 const _m = new THREE.Matrix4(), _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
 
@@ -659,7 +694,7 @@ function gripFrame(rig) {
 
 /** Local quaternions of every finger bone (hand.list order) and the socket position for a handle radius r. */
 function gripPose(rig, r, pinch = false, running = false, along = null) {
-  const key = `${rig.key}:${Math.round(r * 1000)}:${pinch ? 'p' : r > 0 ? (along ? 't' : 'g') : running ? 'run' : 'rest'}`;
+  const key = `${rig.key}:${Math.round(r * 1000)}:${pinch ? 'p' : r > 0 ? (along ? 't' + along.key : 'g') : running ? 'run' : 'rest'}`;
   let p = POSES.get(key);
   if (p) return p;
   if (!(r > 0)) {
@@ -671,22 +706,94 @@ function gripPose(rig, r, pinch = false, running = false, along = null) {
     p = solveGrip(rig, r, PINCH_SHIFT);
     const loose = solveGrip(rig, RELAX_R);
     for (let i = 9; i < 15; i++) p.q[i] = rig.rest[i].clone().slerp(loose.q[i], 0.8);   // ring and little finger
-  } else {
-    p = solveGrip(rig, r);
-    if (along) { layAlong(rig, p, along, r, 0, THUMB_LAY); layAlong(rig, p, along, r, 1, INDEX_LAY); }
-  }
+  } else if (along) {   // a rod hand (rodFrame): the diagonal grip, the thumb along the top, the index finger forward
+    p = solveRod(rig, r, along.T, along.back);
+    layAlong(rig, p, along, r, 0, THUMB_LAY); layAlong(rig, p, along, r, 1, INDEX_LAY);
+  } else p = solveGrip(rig, r);
   POSES.set(key, p);
   return p;
+}
+
+/**
+ * The rod hand's fist on the diagonal handle (rodFrame): the handle's axis runs along T (hand space, toward the rod's tip)
+ * through the palm's middle, back (m) behind the knuckles: over the index finger's base and the heel of the hand. The
+ * fingers curl about the knuckle line, as fingers do, each joint until the next one
+ * touches the handle (a finger's thickness out from its surface), so the handle lies obliquely across them. The
+ * thumb starts from the straight grip (layAlong then lays it along the top). Same shape as solveGrip's result.
+ */
+function solveRod(rig, r, T, back) {
+  const { chains, palm, k, tip } = rig, H = rig.axis;
+  const c = k.clone().addScaledVector(palm, PALM + r).addScaledVector(rig.along, -back);
+  const straight = solveGrip(rig, r);
+  const R = r + FINGER_HALF, q = [];
+  const w = new THREE.Vector3(), v = new THREE.Vector3(), Np = new THREE.Vector3(), rot = new THREE.Quaternion();
+  const off = (X) => { w.copy(X).sub(c); return w.addScaledVector(T, -w.dot(T)).length(); };   // from the handle's axis
+  chains.forEach((chain, ci) => {
+    if (ci === 0) { for (let i = 0; i < 3; i++) q.push(straight.q[i].clone()); return; }
+    const loc = chain.map((b, i) => rig.rest[ci * 3 + i].clone());
+    const M = [new THREE.Matrix4(), new THREE.Matrix4(), new THREE.Matrix4()];
+    const build = (from) => {
+      for (let i = from; i < 3; i++) {
+        _m.compose(chain[i].position, loc[i], chain[i].scale);
+        if (i === 0) M[0].copy(_m); else M[i].multiplyMatrices(M[i - 1], _m);
+      }
+    };
+    build(0);
+    for (let j = 0; j < 3; j++) {
+      const P = _v1.setFromMatrixPosition(M[j]);
+      v.copy(j < 2 ? chain[j + 1].position : tip[ci]).applyMatrix4(M[j]).sub(P);
+      // the curl's way about the knuckle line: the one that brings the finger round toward the palm's side
+      rot.setFromAxisAngle(H, 0.05);
+      const sg = Np.copy(v).applyQuaternion(rot).sub(v).dot(palm) >= 0 ? 1 : -1;
+      const Rj = R + 0.0025 * j;
+      let best = 0, bestErr = Infinity;
+      for (let d = 0; d <= 125; d++) {
+        rot.setFromAxisAngle(H, sg * THREE.MathUtils.degToRad(d));
+        const o = off(Np.copy(v).applyQuaternion(rot).add(P));
+        if (Math.abs(o - Rj) < bestErr) { bestErr = Math.abs(o - Rj); best = d; }
+        if (o <= Rj) break;        // touching the handle
+      }
+      const sw = rot.setFromAxisAngle(H, sg * THREE.MathUtils.degToRad(best));
+      const pq = new THREE.Quaternion();
+      if (j > 0) M[j - 1].decompose(_v2, pq, _v3.set(1, 1, 1));
+      loc[j] = pq.clone().invert().multiply(sw).multiply(pq).multiply(loc[j]);
+      build(j);
+    }
+    loc.forEach((l) => q.push(l.clone()));
+  });
+  return { q, at: c };
+}
+
+/**
+ * The rod hand's frame (RealAngler.rodFrame) for a share w (0..1) of the diagonal grip: T, the rod's way toward its tip in
+ * hand space, turned w * ROD_GRIP.oblique from the knuckle line toward the fingers; fore, the forearm's way, turned
+ * w * ROD_GRIP.ulnar from the hand's own line toward the index side (the wrist bent a little toward the little finger), so
+ * the rod runs that much off square with the forearm; top, away from where the middle and ring fingers wrap (as gripFrame).
+ */
+function rodFrame(rig, w = 1) {
+  const A = rig.along.clone().normalize();
+  const K = rig.toIndex.clone().addScaledVector(A, -rig.toIndex.dot(A)).normalize();
+  const th = THREE.MathUtils.degToRad(w * ROD_GRIP.oblique), de = THREE.MathUtils.degToRad(w * ROD_GRIP.ulnar), back = w * ROD_GRIP.back;
+  const T = K.clone().multiplyScalar(Math.cos(th)).addScaledVector(A, Math.sin(th)).normalize();
+  const fore = A.clone().multiplyScalar(Math.cos(de)).addScaledVector(K, Math.sin(de)).normalize();
+  const p = solveRod(rig, FRAME_R, T, back), m = new THREE.Matrix4();
+  const joint = (ci) => { const ch = rig.chains[ci]; return ch[1].position.clone().applyMatrix4(m.compose(ch[0].position, p.q[ci * 3], ch[0].scale)); };
+  const topH = joint(2).add(joint(3)).multiplyScalar(0.5).sub(p.at).negate();
+  topH.addScaledVector(T, -topH.dot(T));
+  if (topH.lengthSq() < 1e-10) topH.copy(rig.palm).negate();
+  topH.normalize();
+  const sInv = rig.socket.quaternion.clone().invert();
+  return { T, back, top: topH.clone().applyQuaternion(sInv), axis: T.clone().applyQuaternion(sInv), fore, tip: 1, key: Math.round(w * ROD_STEPS) };
 }
 
 /**
  * A rod hand's thumb or index finger (chain ci) laid along the handle instead of wrapped straight round it: joint by
  * joint, each bone swings so the next joint (or the tip) lands on the line along the handle given by plan
  * (THUMB_LAY, INDEX_LAY: the angle round it from the palm's side toward the top, frame.top, and the bone's axis
- * height over the surface), as far toward the rod's tip (the index finger's side) as the bone reaches. In place on p.
+ * height over the surface), as far toward the rod's tip (frame.T, hand space) as the bone reaches. In place on p.
  */
 function layAlong(rig, p, frame, r, ci, plan) {
-  const ch = rig.chains[ci], ax = rig.toIndex, c = p.at;
+  const ch = rig.chains[ci], ax = frame.T || rig.toIndex, c = p.at;
   const up = frame.top.clone().applyQuaternion(rig.socket.quaternion);
   up.addScaledVector(ax, -up.dot(ax)).normalize();
   const side = new THREE.Vector3().crossVectors(up, ax).normalize();
