@@ -13,6 +13,7 @@ import { Boombox } from './world/Boombox.js';
 import { StructureView } from './world/StructureView.js';
 import { ConstructMode } from './modes/ConstructMode.js';
 import { setDockLevel, DOCK } from './world/Dock.js';
+import { createSubmerged } from './world/submerged.js';
 import { VILLAGE } from './world/terrain.js';
 import { loadFishParts } from './fishing/fishModel.js';
 import { loadCharacterParts } from './player/Character.js';
@@ -170,6 +171,13 @@ PostFX.shadows(w.house.root);
 PostFX.shadows(w.ferry.group);
 PostFX.shadows(w.ferry.crate);
 PostFX.shadows(shore.player.object);
+
+// on Low, hulls, posts and rocks fade into the sea below the surface instead of stopping at it
+const ROCKS = /^(pine )?(rock_[abc]|driftwood|logs)$/;
+game.submerged = createSubmerged(game.scene, w.water, () => ({
+  meshes: [w.dock, w.ferry.group, boat.boat, game.scene.getObjectByName('pine isle detail')],
+  sets: [...(w.scenery.lod?.sets ?? []), ...(w.pineIsle.rockSets ?? [])].filter((s) => ROCKS.test(s.name)),
+}));
 game.updaters.push(() => {
   const p = (game.mode === boat ? boat.boat : shore.player.object).position;
   fx.followShadow(game.mode === gallery ? game.camera.position : p);

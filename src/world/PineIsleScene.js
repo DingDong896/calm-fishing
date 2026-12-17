@@ -254,6 +254,7 @@ export function createPineIsle(scene, scenery, fog) {
   let fogBase = fog?.density ?? 0, fogSet = fogBase, showDetail = null;
   return {
     group,
+    rockSets: rockLOD.sets, // the boulders, shore stones and logs (world/submerged.js)
     update(dt, t, cameraPos) {
       const camera = scenery?.lod?.camera ?? null;
       lod.camera = rockLOD.camera = camera;
