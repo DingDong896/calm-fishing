@@ -78,12 +78,14 @@ const LOOK = { yaw: 1.2, up: 0.6, down: 0.7 };
 /** The most a held hand's roll on the forearm is followed round (rad, either way), see _solveArm's twist. */
 const TWIST_MOST = 1.3 * Math.PI;
 /**
- * A hand on a reel's knob (knobReach): pole, where the elbow would rather be (root space for the person's left arm: out,
- * down, back; mirrored for the right); keep, how much that weighs against the hand lining up (per radian of tilt left over);
+ * A hand on a reel's knob (knobReach): pole, where the elbow would rather be (root space for the person's left arm: down
+ * and out; mirrored for the right); keep, how much that weighs against the hand lining up (per radian of tilt left over);
  * step, the most the elbow's place goes round in a frame (rad); tilt, how far the knob may lean in the pinch before the
- * wrist bends (rad).
+ * wrist bends (rad); body, a box round the torso (root space, m: its middle x, half width, front and back z, top) the
+ * elbow is kept out of, at cost (per metre inside).
  */
-const KNOB_ARM = { pole: [0.35, -1, -0.45], keep: 0.25, step: 0.06, tilt: 0.35 };
+const KNOB_ARM = { pole: [0.55, -1, -0.2], keep: 0.4, step: 0.06, tilt: 0.35,
+  body: { x: 0.015, half: 0.19, z: [-0.14, 0.15], top: 1.42, cost: 12 } };
 /** A forearm wound round past half a turn unwinds (`step` rad a frame) once the wanted roll is within `within` (rad). */
 const UNWIND = { within: 0.6 * Math.PI, step: 0.08 };
 /**
@@ -114,7 +116,7 @@ const _V = new THREE.Vector3(), _M = new THREE.Matrix4(), _M2 = new THREE.Matrix
 const _kK = new THREE.Vector3(), _kT = new THREE.Vector3(), _kO = new THREE.Vector3(), _kP = new THREE.Vector3(), _kW = new THREE.Vector3();
 const _kv = new THREE.Vector3(), _kd = new THREE.Vector3(), _kc = new THREE.Vector3(), _kr = new THREE.Vector3(), _ku = new THREE.Vector3();
 const _kn = new THREE.Vector3(), _kE = new THREE.Vector3(), _kf = new THREE.Vector3(), _kx = new THREE.Vector3();
-const _kQ = new THREE.Quaternion(), _kq = new THREE.Quaternion();
+const _kQ = new THREE.Quaternion(), _kq = new THREE.Quaternion(), _kM = new THREE.Matrix4();
 
 export class RealAngler {
   constructor({ hands = 'anatomical' } = {}) {
@@ -312,11 +314,19 @@ export class RealAngler {
       const u = _ku.copy(want).addScaledVector(d, -want.dot(d)).normalize(), v = _kn.crossVectors(d, u);
       const elbowAt = (t, out) => out.copy(C0).addScaledVector(u, a * sA * Math.cos(t)).addScaledVector(v, a * sA * Math.sin(t));
       const tiltAt = (t) => { elbowAt(t, _kE); _kf.copy(Wr).sub(_kE).normalize(); return Math.abs(Math.acos(THREE.MathUtils.clamp(_kf.dot(K), -1, 1)) - cone); };
-      if (it === 0) {   // the elbow's place round the line: least left-over tilt, not far from low and back
+      // (an elbow inside the torso, a box round the chest and belly in root space, costs by how deep it is: the arm
+      // never goes through the body or round behind the back to line the hand up)
+      const inBody = () => {
+        _kx.copy(_kE).applyMatrix4(_kM);
+        const B = KNOB_ARM.body, d = Math.min(B.half - Math.abs(_kx.x - B.x), _kx.z - B.z[0], B.z[1] - _kx.z, B.top - _kx.y);
+        return d > 0 ? B.cost * d : 0;
+      };
+      if (it === 0) {   // the elbow's place round the line: least left-over tilt, not far from low and out, out of the body
+        _kM.copy(this.root.matrixWorld).invert();
         let best = th, bc = Infinity;
         for (let i = 0; i < 36; i++) {
           const t = -Math.PI + (i / 36) * 2 * Math.PI;
-          const cost = tiltAt(t) + KNOB_ARM.keep * (1 - Math.cos(t));
+          const cost = tiltAt(t) + KNOB_ARM.keep * (1 - Math.cos(t)) + inBody();
           if (cost < bc) { bc = cost; best = t; }
         }
         let dt = Math.atan2(Math.sin(best - th), Math.cos(best - th));
@@ -600,7 +610,9 @@ export class RealAngler {
    * once a frame (the roll is followed from the last frame's pose of the same name). A rod hand's face also carries
    * axis, the held thing's way in the grip bone's space (default its +y; rodFrame's axis for the diagonal rod grip),
    * and fore, the hand-space way the forearm runs from the elbow for that elbow pull (default straight on), and swivel
-   * (true, or the most its turn changes in rad/s, for the rod arm): that pull kept to a steady elbow, down and out (SWIVEL).
+   * (true, or the most its turn changes in rad/s, for the rod arm): that pull kept to a steady elbow, down and out (SWIVEL);
+ * pole, the elbow's own way ([out, up, ahead] in root space for the person's left arm, mirrored for the right; default
+ * out, down and well back).
    * Call after animate() each frame; the next animate() restores the clip pose.
    */
   reach(targets = {}) {
@@ -610,8 +622,9 @@ export class RealAngler {
       if (!t) continue;
       const side = this._side[hand];
       const sx = side === 'Left' ? 1 : -1;
-      _P.set(0.8 * sx, -0.6, -1.2).transformDirection(this.root.matrixWorld);
       const dir = targets[`${hand}Dir`], face = targets[`${hand}Face`];
+      if (face?.pole) _P.set(face.pole[0] * sx, face.pole[1], face.pole[2]).transformDirection(this.root.matrixWorld);
+      else _P.set(0.8 * sx, -0.6, -1.2).transformDirection(this.root.matrixWorld);
       if (face) _F.copy(face.dir).transformDirection(this.root.matrixWorld);
       this._solveArm(side, _T.copy(t).applyMatrix4(this.root.matrixWorld), _P,
         dir ? _dir.copy(dir).transformDirection(this.root.matrixWorld) : null,   // own vector: _d is scratch below

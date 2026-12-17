@@ -20,6 +20,12 @@ const W_FOLLOW = 2.2, W_PULL = 1.8, W_SWAY = 4, W_FRAME = 3, W_KICK = 13, W_FAST
 const W_HOOK = 16;
 /** Without a fishing() call for this long, the fight framing eases home on its own. */
 const STALE = 0.25;
+/**
+ * Third person outdoors: the camera's least distance across the ground from the angler's middle (m), so a view
+ * dragged low or a short boom never puts it inside the body (it goes out round the angler, or, with something solid
+ * behind, up over the head: BODY_UP, m above the look point).
+ */
+const BODY_CLEAR = 1.15, BODY_UP = 0.6;
 
 /**
  * A critically damped spring (no overshoot): x chases a target with velocity v; a kick adds velocity, so it
@@ -329,9 +335,27 @@ export class CameraRig {
     this.camera.position.copy(aim).addScaledVector(dir, this._boom);
     // keep the camera above the ground (it can't sink into a hillside or the sea floor); over water
     // dragging the view low takes it under the surface, where the underwater view takes over
+    // (lifted to the floor, it keeps the boom's length by going out across the ground, not in toward the body)
     const cp2 = this.camera.position;
     const floor = heightAt(cp2.x, cp2.z) + 0.45;
-    if (cp2.y < floor) cp2.y = floor;
+    if (cp2.y < floor) {
+      const dy = floor - aim.y, h = Math.hypot(cp2.x - aim.x, cp2.z - aim.z);
+      const out = Math.sqrt(Math.max(0, this._boom * this._boom - dy * dy));
+      if (h > 1e-4 && out > h) { cp2.x = aim.x + (cp2.x - aim.x) * out / h; cp2.z = aim.z + (cp2.z - aim.z) * out / h; }
+      cp2.y = Math.max(floor, heightAt(cp2.x, cp2.z) + 0.45);
+    }
+    if (!this.bounds) {   // never inside the angler: out round them, or with no room behind, up over the head
+      const ox = cp2.x - focus.x, oz = cp2.z - focus.z, h = Math.hypot(ox, oz);
+      if (h < BODY_CLEAR) {
+        if (want < reach - 0.05) cp2.y = Math.max(cp2.y, aim.y + BODY_UP * (1 - h / BODY_CLEAR));
+        else {
+          const k = h > 1e-4 ? BODY_CLEAR / h : 0;
+          if (k) { cp2.x = focus.x + ox * k; cp2.z = focus.z + oz * k; }
+          else { cp2.x = focus.x - Math.sin(this.yaw) * BODY_CLEAR; cp2.z = focus.z - Math.cos(this.yaw) * BODY_CLEAR; }
+          cp2.y = Math.max(cp2.y, heightAt(cp2.x, cp2.z) + 0.45);
+        }
+      }
+    }
     this.camera.lookAt(aim);
     this._applyKicks(false);
   }
