@@ -276,10 +276,10 @@ export class Player {
     if (fk > 0.001) {
       this._fpHold(_holdF, ac);
       // (looking down at the water the rod comes down with the view, its tip out toward the water, so it never stands
-      // up the middle of the view like a pole)
+      // up the middle of the view like a pole; the carried rod as well as the fishing hold, unless slung)
       const rl = smooth01(((this._fpPitch ?? 0.2) - FP_PITCH.lookFrom) / FP_PITCH.lookSpan), dn = FP_PITCH.down * rl;
-      pitch += fk * ac * (THREE.MathUtils.clamp(pitch, FP_PITCH.most + dn, FP_PITCH.least + dn) - pitch);
-      swing += fk * ac * (FP_PITCH.swing + FP_PITCH.across * rl);
+      pitch += fk * (THREE.MathUtils.clamp(pitch, FP_PITCH.most + dn, FP_PITCH.least + dn) - pitch);
+      swing += fk * (FP_PITCH.swing + FP_PITCH.across * rl);
       const fh = STEER.fpHold[sDir > 0 ? 0 : 1];
       _holdF.x += fh[0] * sw2; _holdF.y += fh[1] * sw2; _holdF.z += fh[2] * sw2;
       _holdE.lerpVectors(_holdT, _holdF, fk);
@@ -343,8 +343,9 @@ export class Player {
     const k = s === 'fight' ? KEY.fight : s === 'retrieve' ? KEY.retrieve : s === 'lift' ? KEY.lift
       : s === 'charge' || s === 'cast' || s === 'present' ? KEY.cast : KEY.ready;
     const S = this._key || (this._key = { x: k.at[0], y: k.at[1], z: k.at[2], p: k.p, s: k.s, v: [0, 0, 0, 0, 0] });
-    // (the cast's own strokes are the rig's: no key spring in the way of the whip, only a quick one)
-    const w = s === 'cast' || s === 'charge' ? KEY_W.cast : KEY_W.ease;
+    // (the cast's own strokes are the rig's: no key spring in the way of the whip, only a quick one; the hook set's
+    // lift goes straight into the fight's lower, wider hold, so the rod never stands up over the head on the way)
+    const w = s === 'cast' || s === 'charge' || s === 'fight' ? KEY_W.cast : KEY_W.ease;
     const to = [k.at[0], k.at[1], k.at[2], k.p, k.s], f = ['x', 'y', 'z', 'p', 's'];
     for (let i = 0; i < 5; i++) { S[f[i]] = spring(S[f[i]], S.v[i], to[i], w, dt); S.v[i] = _sp.v; }
     return S;
@@ -374,7 +375,8 @@ export class Player {
     const eye = this._eyeL ? _fe3.copy(this._eyeL).setY(this._eyeL.y + FP_EYE.up) : _fe3.set(0.03, 1.59, 0.16);
     const look = smooth01(((this._fpPitch ?? 0.2) - FP_HOLD.lookFrom) / FP_HOLD.lookSpan);
     const a = FP_HOLD.at, d = FP_HOLD.down;
-    out.set(eye.x + a[0] + d[0] * look, eye.y + a[1] + d[1] * look - FP_HOLD.carry * (1 - ac), eye.z + a[2] + d[2] * look);
+    const cr = FP_HOLD.carry, nc = 1 - ac;
+    out.set(eye.x + a[0] + d[0] * look + cr[0] * nc, eye.y + a[1] + d[1] * look + cr[1] * nc, eye.z + a[2] + d[2] * look + cr[2] * nc);
     return out;
   }
 
@@ -705,6 +707,10 @@ export class Player {
       const knob = this._knob();
       knob.getWorldPosition(out).applyMatrix4(_inv);
       dir.set(1, 0, 0).transformDirection(knob.matrixWorld).transformDirection(_inv);   // toward the reel
+      // (first person: the palm turned down over the knob as well as in toward the reel, so the back of the hand and the
+      // knuckles face the eye, the fingers round the knob, instead of an open palm held up under it)
+      const fk = this._fpK * this._fpK * (3 - 2 * this._fpK);
+      if (fk > 0.001) { dir.y -= FP_KNOB_DOWN * fk; dir.normalize(); }
       // the pinch: the palm toward the reel, the forearm in from below and behind, the wrist straight (RealAngler.knobReach)
       const k = this.character.knobReach?.('left', out, dir, KNOB_R, this._knobSt);
       if (k) { dir.copy(k.dir); face.copy(k.face); this._knobArm = k; }
@@ -962,9 +968,10 @@ const EYE_W = { side: 20, up: 11 };
  * First person, the eye's hold (Player._fpHold), from the eye (the head bone raised by FP_EYE.up; angler space, m):
  * at, looking ahead: to the rod hand's side, below and ahead, so the fists and the reel sit at the bottom of the view
  * and the knob is within the other arm's reach; down, added as the view looks down from lookFrom over lookSpan (rad):
- * the hands come down toward the waist; carry, how much lower a carried rod's fist is.
+ * the hands come down toward the waist; carry, where a carried rod's fist is from there (lower, further out to its side and
+ * a little nearer: the arm hangs easy instead of being raised across the view).
  */
-const FP_HOLD = { at: [0.2, -0.25, 0.42], down: [0.0, -0.17, -0.07], lookFrom: 0.2, lookSpan: 0.6, carry: 0.06 };
+const FP_HOLD = { at: [0.12, -0.13, 0.45], down: [0.0, -0.17, -0.07], lookFrom: 0.2, lookSpan: 0.6, carry: [0.07, -0.18, -0.04] };
 /**
  * First person, fishing: the rod's pitch is kept between `most` and `least` (rad, < 0 raises: never bolt upright in the
  * middle of the view, never down out of it) and its tip turned `swing` (rad) toward the middle of the view. Looking down
@@ -972,6 +979,8 @@ const FP_HOLD = { at: [0.2, -0.25, 0.42], down: [0.0, -0.17, -0.07], lookFrom: 0
  * `across` (rad) more toward the middle, so the rod lies out over the water across the view instead of standing up it.
  */
 const FP_PITCH = { most: -0.7, least: -0.35, swing: -0.3, down: 0.7, across: -0.3, lookFrom: 0.3, lookSpan: 1.0 };
+/** First person: how far the knob's way is turned down for the pinch (per unit; 1 = 45 degrees), the palm over it. */
+const FP_KNOB_DOWN = 0.8;
 /** First person: the shadow and the water's reflection show the third-person hold, not the raised one (Player._outerHold). */
 const OUTER_HOLD = true;
 /**
@@ -1001,13 +1010,14 @@ const CARRY = [0.21, 0.97, 0.24], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -
  * rig's. ready (waiting, the bite, landed): the fist at the waist by the rod hand's side, the rod about 33 degrees up and
  * its tip turned out over the water to that side (held straight ahead from the middle of the body it stands up in front
  * of the chest like a flagpole seen from the front or behind), the other hand on the reel knob; retrieve: the same a
- * little higher, winding; fight: the fist a little higher and further in, the tip less far out, the rod up as the rig
- * lifts it; lift: higher still; cast (charge, cast, present): the fist low in front, the rig's strokes as they are.
+ * little higher, winding; fight: the fist a little higher, the rod lowered from the rig's (its pump and the hook set
+ * top out about 45 degrees up instead of standing up over the head) and turned out over the water, so from behind it
+ * reads as a diagonal out to the side; lift: higher still; cast (charge, cast, present): the fist low in front, the rig's strokes as they are.
  */
 const KEY = {
   ready: { at: [0.19, 0.97, 0.3], p: -0.12, s: 0.32 },
   retrieve: { at: [0.18, 1.02, 0.3], p: -0.06, s: 0.26 },
-  fight: { at: [0.16, 1.05, 0.3], p: 0, s: 0.1 },
+  fight: { at: [0.17, 1.03, 0.3], p: 0.3, s: 0.48 },
   lift: { at: [0.14, 1.16, 0.3], p: 0, s: -0.04 },
   cast: { at: [0.12, 1.0, 0.3], p: 0, s: 0 },
 };
@@ -1023,7 +1033,7 @@ const STEER = {
   elev: 0.5, pump: 0.4, mean: -0.75, azim: [0.95, 1.05], hold: [[0.02, -0.06, 0.0], [-0.06, -0.08, 0.02]],
   fpElev: 0.35, fpAzim: [0.85, 0.8], fpHold: [[0.05, -0.06, -0.01], [-0.03, -0.04, 0.0]], w: 7, letGo: 2.5,
 };
-/** The key pose's spring (rad/s): changing state (ease, settles in about 0.6 s), and in the charge and cast (quicker). */
+/** The key pose's spring (rad/s): changing state (ease, settles in about 0.6 s), and into the charge, cast and fight (quicker). */
 const KEY_W = { ease: 7, cast: 14 };
 /** Seated (the boat): the fishing hold moved this far, higher and out over the rod hand's thigh, clear of the lap (m). */
 const SEAT_SHIFT = [0.08, 0.12, -0.04];

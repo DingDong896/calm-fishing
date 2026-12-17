@@ -834,9 +834,11 @@ const RUN_FIST = 0.7;      // running: a looser fist, further closed
 /**
  * A pinched reel knob (solvePinch): each finger's joints all curl this far (degrees, index to little finger), loosely
  * closed with the index finger in front; the knob is held between the index finger's pad (this far from its last joint
- * toward the tip, 0..1) and the thumb's, its axis out of the palm, leaning this far (degrees) toward the fingertips.
+ * toward the tip, 0..1) and the thumb's, its axis out of the palm, leaning this far (degrees) toward the fingertips;
+ * knuckle, more at the knuckle itself (degrees), so the middle, ring and little fingers fold in toward the palm in a
+ * stepped arc, the little finger tightest, instead of hanging straight from the knuckles as an open claw.
  */
-const PINCH = { curl: [0, 50, 56, 64, 70], at: 0.6, lean: 10 };
+const PINCH = { curl: [0, 50, 74, 82, 88], knuckle: [0, 8, 30, 40, 50], at: 0.6, lean: 10 };
 /**
  * A rod hand (layAlong): where the thumb's and the index finger's next joints and tip go, as [angle round the handle
  * (degrees, from the palm's side toward the top), the bone's axis this far out from the surface (m)], each as far
@@ -998,7 +1000,7 @@ function solvePinch(rig, r) {
       v.copy(f.end(j + 1)).sub(P);
       rot.setFromAxisAngle(H, 0.05);
       const sg = w.copy(v).applyQuaternion(rot).sub(v).dot(rig.palm) >= 0 ? 1 : -1;
-      f.turn(j, rot.setFromAxisAngle(H, sg * THREE.MathUtils.degToRad(PINCH.curl[ci])));
+      f.turn(j, rot.setFromAxisAngle(H, sg * THREE.MathUtils.degToRad(PINCH.curl[ci] + (j === 0 ? PINCH.knuckle[ci] : 0))));
     }
     fingers.push(f);
   }
