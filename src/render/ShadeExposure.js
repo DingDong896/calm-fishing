@@ -35,7 +35,8 @@ export class ShadeExposure {
       this._wait = CHECK;
       const p = camera.position;
       const below = Math.min(1, Math.max(0, (16 - p.y) / 5)); // flying above the treetops: full light
-      this.target = canopyAt(p.x, p.z, forestry.trees, this._standing) * below;
+      // the home island's trees only (forestry.trees also holds Pine Isle's, which keeps its own darker look)
+      this.target = canopyAt(p.x, p.z, this.game.world.scenery?.trees ?? forestry.trees, this._standing) * below;
     }
     this.value += (this.target - this.value) * (1 - Math.exp(-dt * 1.6));
     const gain = renderer.shadowMap.enabled ? MAX_GAIN : MAX_GAIN * 0.35; // without shadows the forest is light already

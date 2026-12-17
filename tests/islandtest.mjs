@@ -92,9 +92,26 @@ ok(L.trees.length > 150 && L.trees.every((t) => T.heightAt(t.x, t.z) > 1), `${L.
 ok(L.trees.filter((t) => t.kind === 'pine').length > L.trees.length * 0.8, 'mostly pines');
 ok(L.obstacles.every((o) => !P.onJetty(o.x, o.z)), 'nothing blocks the jetty');
 ok(walk.hitsScenery(L.trees[0].x, L.trees[0].z) && !walk.hitsScenery(J.x0, J.z0), 'trunks are solid, the head of the jetty is free');
+// choppable like the home trees: a stable id each (where it stands), and room to stand within chopping reach
+const ids = new Set(L.trees.map((t) => t.id));
+ok(ids.size === L.trees.length && L.trees.every((t) => t.id === P.pineTreeId(t.x, t.z) && /^pi:-?\d+\.\d,-?\d+\.\d$/.test(t.id)), `every tree has its own id from its position (${L.trees[0].id} ...)`);
+const reachable = (t) => { // Forestry.target offers the chop within 1.0 + 0.6 * s of the trunk
+  for (let r = 0.5; r <= 1.0 + 0.6 * t.s; r += 0.1) for (let a = 0; a < 6.283; a += 0.2) if (walk.isWalkable(t.x + Math.cos(a) * r, t.z + Math.sin(a) * r)) return true;
+  return false;
+};
+const stuck = L.trees.filter((t) => !reachable(t));
+ok(stuck.length === 0, `every tree can be walked up to and chopped (${stuck.length} out of reach)`);
 
-// 8. fishing there uses the existing zones (no new data)
-ok(['sea', 'shallows'].includes(zoneAt(ex, ez)) && zoneAt(C.x + 70, C.z) === 'sea', `fishing zones by the jetty: ${zoneAt(ex, ez)}, offshore: ${zoneAt(C.x + 70, C.z)}`);
+// 8. fishing there: the whole lake round the island is its own zone, from the jetty, the shore and a boat
+let notPine = 0, homeZones = new Set();
+for (let a = 0; a < 360; a += 4) for (const d of [C.r - 6, C.r + 5, C.r + 25, C.reach - 2]) {
+  const t = (a * Math.PI) / 180, x = C.x + Math.cos(t) * d, z = C.z + Math.sin(t) * d;
+  if (T.heightAt(x, z) < -0.5 && zoneAt(x, z) !== 'pine') notPine++;
+}
+for (let x = -140; x <= 140; x += 4) for (let z = -140; z <= 140; z += 4) homeZones.add(zoneAt(x, z));
+const [jx, jz] = along(J.length + 1.5);
+ok(zoneAt(ex, ez) === 'pine' && zoneAt(jx, jz) === 'pine' && notPine === 0, `Pine Isle lake zone by the jetty (${zoneAt(ex, ez)}), off its end, and all round the shore`);
+ok(zoneAt(C.x + C.reach + 10, C.z) === 'sea' && !homeZones.has('pine'), `outside the lake it is open sea again (${zoneAt(C.x + C.reach + 10, C.z)}); none of it at home (${[...homeZones].join(', ')})`);
 
 // 9. the green water: none of it at home, all of it around the island, a gradual blend between
 const R = looks.LOOK_REGIONS[0];

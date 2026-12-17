@@ -151,10 +151,17 @@ export function rng(seed) {
   };
 }
 
+/**
+ * A Pine Isle tree's id in the save (world/Forestry.js keeps chopped trees by id): where it stands, to the
+ * decimetre. Trees stand more than a metre apart, so ids never clash; if the layout ever changes, a saved
+ * stump whose tree is gone is simply dropped instead of turning up on a different tree.
+ */
+export const pineTreeId = (x, z) => `pi:${x.toFixed(1)},${z.toFixed(1)}`;
+
 let layout = null;
 /**
  * Everything standing on the island, worked out once (deterministic):
- *   trees   { kind: 'pine' | 'broadleaf', variant 0..2, x, y, z, s, ry, color: [r, g, b] }
+ *   trees   { id, kind: 'pine' | 'broadleaf', variant 0..2, x, y, z, s, ry, color: [r, g, b] }   (id: pineTreeId)
  *   rocks   { x, y, z, sx, sy, sz, rx, ry, rz, color, big }   boulders, shore stones, outcrops
  *   logs    fallen trunks { x, y, z, s, ry, rz, color }
  *   obstacles { x, z, r } solid for walkers (trunks and big rocks)
@@ -186,7 +193,7 @@ export function pineLayout() {
     const s = 0.8 + rand() * 0.55 * smoothstep(1.5, 9, h);
     if (!free(x, z, 1.3 * s)) continue;
     const broad = h < 4.5 && rand() < 0.12;                     // a few leafy trees low down by the water
-    const t = { kind: broad ? 'broadleaf' : 'pine', variant: (rand() * 3) | 0, x, y: h - 0.08, z, s, ry: rand() * Math.PI * 2, color: tint(1) };
+    const t = { id: pineTreeId(x, z), kind: broad ? 'broadleaf' : 'pine', variant: (rand() * 3) | 0, x, y: h - 0.08, z, s, ry: rand() * Math.PI * 2, color: tint(1) };
     trees.push(t);
     obstacles.push({ x, z, r: 0.32 * s });
     canopy.push({ x, z, r: (broad ? 3.4 : 3.0) * s });

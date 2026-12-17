@@ -4,12 +4,14 @@ import { createTerrainMaterial } from './terrainMaterial.js';
 import { VegetationLOD } from './vegetationLOD.js';
 import { surface, fitSurfaceUVs } from './surfaces.js';
 import { mergeStatic } from '../render/staticBatch.js';
+import { simplePlant } from './Scenery.js';
 
 /**
  * What you see of Pine Isle (the ground itself and where things stand come from pineIsle.js):
  *   - the ground, in two levels of detail (a coarse one for the view from home)
  *   - pines and a few leafy trees through the same levels of detail as the home island's trees
- *     (vegetationLOD.js): from home they are the flat far pictures, a handful of draw calls
+ *     (vegetationLOD.js): from home they are the flat far pictures, a handful of draw calls.
+ *     They can be chopped like the home trees (`trees`, with a hidden stump each; world/Forestry.js)
  *   - boulders, shore stones and fallen trunks, using the home island's rock models and material
  *   - the jetty on its stone footing
  *   - banks of mist lying on the water around the island, and a little thicker air near it
@@ -215,15 +217,24 @@ export function createPineIsle(scene, scenery, fog) {
   detail.name = 'pine isle detail';
   const lod = new VegetationLOD(group);
   const tint = (c, k) => new THREE.Color(c[0] * k[0], c[1] * k[1], c[2] * k[2]);
-  const lists = new Map();
+  // every tree can be chopped like the home island's (world/Forestry.js): { id, kind, x, y, z, s, ry, mesh, index, stump }
+  const lists = new Map(), trees = [];
   for (const t of layout.trees) {
     const name = `${t.kind}_${'abc'[t.variant]}`;
     if (!lists.has(name)) lists.set(name, []);
-    lists.get(name).push({ x: t.x, y: t.y, z: t.z, s: t.s, ry: t.ry, color: tint(t.color, t.kind === 'pine' ? [0.86, 0.93, 0.9] : [0.95, 1, 0.92]) });
+    const list = lists.get(name);
+    trees.push({ id: t.id, kind: t.kind, x: t.x, y: t.y, z: t.z, s: t.s, ry: t.ry, mesh: name, index: list.length, stump: null });
+    list.push({ x: t.x, y: t.y, z: t.z, s: t.s, ry: t.ry, color: tint(t.color, t.kind === 'pine' ? [0.86, 0.93, 0.9] : [0.95, 1, 0.92]) });
   }
-  let planted = 0;
-  for (const [name, items] of lists) if (lod.addPlant('tree', name, items)) planted += items.length;
-  if (!planted && layout.trees.length) console.warn('Pine Isle: tree models not loaded, the island shows no trees');
+  // without the tree models (failed download, tests) the home island's simple stand-ins, so every tree still has a mesh
+  const plain = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }), shapes = {};
+  const plant = (name, kind, items) => lod.addPlant('tree', name, items)
+    ?? lod.add({ name: `pine isle ${name}`, items, near: shapes[kind] ||= simplePlant(kind), mid: shapes[kind], range: lod.ranges.rock, materials: { near: plain, mid: plain }, radius: 8 });
+  const sets = new Map([...lists].map(([name, items]) => [name, plant(name, name.split('_')[0], items)]));
+  for (const t of trees) t.mesh = sets.get(t.mesh);
+  // a hidden stump under every tree (shown once it is felled), one more set: hidden ones cost nothing to draw
+  const stumps = plant('stump', 'stump', trees.map((t) => ({ x: t.x, y: t.y + 0.05, z: t.z, s: 0, ry: t.ry })));
+  trees.forEach((t, i) => { t.stump = { mesh: stumps, index: i }; });
 
   // rocks and logs reuse the home island's models and material (already built by Scenery.js)
   const rockLOD = new VegetationLOD(detail);
@@ -254,6 +265,7 @@ export function createPineIsle(scene, scenery, fog) {
   let fogBase = fog?.density ?? 0, fogSet = fogBase, showDetail = null;
   return {
     group,
+    trees,                  // choppable trees, joined to the home island's by world/Forestry.js
     rockSets: rockLOD.sets, // the boulders, shore stones and logs (world/submerged.js)
     update(dt, t, cameraPos) {
       const camera = scenery?.lod?.camera ?? null;

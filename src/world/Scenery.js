@@ -85,8 +85,8 @@ function part(geo, color, { m = null, jitter = 0.05 } = {}) {
   return g;
 }
 
-/** Stand-ins for when the models are missing: right size and silhouette, nothing more. */
-function simplePlant(kind) {
+/** Stand-ins for when the models are missing: right size and silhouette, nothing more. Pine Isle uses them too. */
+export function simplePlant(kind) {
   const bark = '#5a4a3c', ball = (r, x, y, z, c) => part(new THREE.IcosahedronGeometry(r, 1).scale(1, 0.8, 1), c, { m: M4(x, y, z), jitter: 0.1 });
   const trunk = (h, r) => part(new THREE.CylinderGeometry(r * 0.6, r, h, 7).translate(0, h / 2, 0), bark);
   if (kind === 'pine') return mergeGeometries([trunk(3, 0.22), ...[0, 1, 2, 3].map((i) => part(new THREE.ConeGeometry(1.9 - i * 0.42, 3, 9), '#31472b', { m: M4(0, 2.4 + i * 1.6, 0) }))]);

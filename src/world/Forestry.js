@@ -6,7 +6,8 @@ import { OBSTACLES } from './Scenery.js';
 /**
  * Chop trees for wood, plant saplings that grow back, and collect driftwood that floats in.
  *
- * State (save.data.forest, added in save v6), keyed by stable tree ids from world/Scenery.js:
+ * State (save.data.forest, added in save v6), keyed by stable tree ids from world/Scenery.js (home) and
+ * world/pineIsle.js (Pine Isle, 'pi:x,z'; same list, so no change to the save format):
  *   { trees: { [treeId]: { choppedAt, plantedAt: null | ms } } }
  *   - not listed            a full tree
  *   - choppedAt, no planted a stump (sprouts by itself after FORESTRY.selfSeedMs)
@@ -25,7 +26,8 @@ export class Forestry {
     this.game = game;
     this.scenery = game.world.scenery;
     this.scenery.setCamera?.(game.camera); // trees pick their level of detail for this view
-    this.trees = this.scenery.trees;
+    // the home island's trees, then Pine Isle's (ids 'pi:x,z', see world/pineIsle.js): one list, the same rules
+    this.trees = [...this.scenery.trees, ...(game.world.pineIsle?.trees ?? [])];
     this.byId = new Map(this.trees.map((t) => [t.id, t]));
     const f = (game.save.data.forest ||= { trees: {} });
     f.trees = f.trees && typeof f.trees === 'object' ? f.trees : {};
@@ -232,9 +234,10 @@ export class Forestry {
     const stumpOn = stage === 'stump' || (stage === 'growing' && progress < 0.35) || !!extra;
     _e.set(0, tree.ry, 0); _q.setFromEuler(_e);
     _m.compose(_p.set(tree.x, tree.y + 0.05, tree.z), _q, _s.setScalar(stumpOn ? tree.s : 0.0001));
-    const i = this.trees.indexOf(tree);
-    this.scenery.stumps.setMatrixAt(i, _m);
-    this.scenery.stumps.instanceMatrix.needsUpdate = true;
+    // a tree may carry its own stump ({ mesh, index }, Pine Isle); the home trees share scenery.stumps in tree order
+    const stump = tree.stump?.mesh ?? this.scenery.stumps, i = tree.stump ? tree.stump.index : this.trees.indexOf(tree);
+    stump.setMatrixAt(i, _m);
+    stump.instanceMatrix.needsUpdate = true;
   }
 
   applyAll() {

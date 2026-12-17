@@ -17,11 +17,15 @@ const trees = [
   { id: 'm0', kind: 'palm', x: 10, y: 1, z: 0, s: 1, ry: 0, mesh: treeMesh, index: 1 },
 ];
 const scaleOf = (mesh, i) => Math.hypot(mesh.mats[i][0], mesh.mats[i][1], mesh.mats[i][2]);
+// Pine Isle: real layout ids, each tree with its own stump set (as world/PineIsleScene.js builds them)
+const { pineLayout, pineTreeId } = await import(root + '/src/world/pineIsle.js');
+const pineMesh = meshMock(), pineStumps = meshMock();
+const pineTrees = pineLayout().trees.slice(0, 2).map((t, i) => ({ id: t.id, kind: t.kind, x: t.x, y: t.y, z: t.z, s: t.s, ry: t.ry, mesh: pineMesh, index: i, stump: { mesh: pineStumps, index: i } }));
 let now = 1_000_000;
-const boot = () => {
+const boot = (pine = true) => {
   const save = SaveGame.load(); const c = new Catalog(save); const p = new Progression(save, c); const e = new Economy(save, c, p);
   const scene = { add() {}, remove() {} };
-  const game = { save, economy: e, scene, world: { scenery: { trees, stumps } }, modes: new Map(), sfx: {} };
+  const game = { save, economy: e, scene, world: { scenery: { trees, stumps }, ...(pine ? { pineIsle: { trees: pineTrees } } : {}) }, modes: new Map(), sfx: {} };
   const f = new Forestry(game); f.now = () => now;
   return { game, f, e };
 };
@@ -51,6 +55,40 @@ ok(f.stageOf('b0').stage === 'tree' && !game.save.data.forest.trees.b0 && Math.a
 for (let i = 0; i < FORESTRY.hits.palm; i++) f.chop('m0');
 now += FORESTRY.selfSeedMs + 1; f._applyT = 0; f.update(0.016, 5);
 ok(f.stageOf('m0').stage === 'growing', 'an unplanted stump sprouts by itself after a long while');
+// Pine Isle trees: the same rules, kept in the same list of the save
+const pt = pineTrees[0], pid = pt.id, wood1 = e.inventory.count('wood');
+ok(pid === pineTreeId(pt.x, pt.z) && pid.startsWith('pi:') && f.byId.get(pid) === pt && f.trees.length === trees.length + pineTrees.length, `Pine Isle trees join the forest (${pid})`);
+ok(f.target({ x: pt.x + 0.9, z: pt.z })?.label === `[E] Chop the ${FORESTRY.names[pt.kind]}`, `standing by a Pine Isle ${pt.kind} offers Chop`);
+let swings = 0, swungAt = null;
+f.swing = (tree, hit) => { swings++; swungAt = tree; hit(); };   // ShoreMode's hatchet swing, played at once
+const needP = FORESTRY.hits[pt.kind];
+for (let i = 0; i < needP - 1; i++) f.target({ x: pt.x + 0.9, z: pt.z }).act();
+ok(swings === needP - 1 && swungAt === pt && f.stageOf(pid).stage === 'tree' && f.target({ x: pt.x + 0.9, z: pt.z }).label.includes('1 more'), `swings go through the shared hatchet (${swings}), "1 more" before it falls`);
+f.target({ x: pt.x + 0.9, z: pt.z }).act();
+const gotP = e.inventory.count('wood') - wood1;
+ok(f.stageOf(pid).stage === 'stump' && gotP === Math.round(FORESTRY.wood[pt.kind] * (0.8 + pt.s * 0.3)), `felled on swing ${needP}: +${gotP} wood, a stump`);
+delete f.swing;
+for (let k = 0; k < 40; k++) f.update(0.05, 6 + k * 0.05);
+ok(scaleOf(pineMesh, 0) < 0.01 && scaleOf(pineStumps, 0) > 0.5 && !pineMesh.mats[1] && !pineStumps.mats[1], 'its own instance hides and its own stump shows; the next tree is untouched');
+ok(!stumps.mats[trees.length], 'the home stump set is not written for a Pine Isle tree');
+const raw = JSON.parse(store.get('island-fishing-save'));
+ok(raw.saveVersion === SAVE_VERSION && SAVE_VERSION === 7 && raw.forest.trees[pid]?.plantedAt === null, `saved in forest.trees under "${pid}", save version still ${SAVE_VERSION}`);
+({ game, f, e } = boot());
+ok(f.stageOf(pid).stage === 'stump' && scaleOf(pineStumps, 0) > 0.5, 'the Pine Isle stump survives a reload');
+ok(f.plant(pid) && f.stageOf(pid).stage === 'growing', 'plant a sapling on it');
+now += FORESTRY.growMs + 1; f._applyT = 0; f.update(0.016, 9);
+ok(f.stageOf(pid).stage === 'tree' && !game.save.data.forest.trees[pid] && Math.abs(scaleOf(pineMesh, 0) - pt.s) < 1e-6 && scaleOf(pineStumps, 0) < 0.01, 'grows back to its full size and leaves the save');
+// a stump that regrows by itself while the game is closed
+for (let i = 0; i < FORESTRY.hits[pineTrees[1].kind]; i++) f.chop(pineTrees[1].id);
+({ game, f, e } = boot());
+now += FORESTRY.selfSeedMs + FORESTRY.growMs + 2000; f._applyT = 0; f.update(0.016, 10); f._applyT = 0; f.update(0.016, 11);
+ok(f.stageOf(pineTrees[1].id).stage === 'growing', 'an untended Pine Isle stump sprouts after a long while away');
+now += FORESTRY.growMs + 1; f._applyT = 0; f.update(0.016, 12);
+ok(f.stageOf(pineTrees[1].id).stage === 'tree', '... and grows back');
+// a save from before Pine Isle trees could be chopped loads unchanged
+store.set('island-fishing-save', JSON.stringify({ ...raw, forest: { trees: { b0: { choppedAt: now, plantedAt: null } } } }));
+({ game, f, e } = boot());
+ok(f.stageOf('b0').stage === 'stump' && pineTrees.every((t) => f.stageOf(t.id).stage === 'tree') && game.save.data.saveVersion === 7, 'an older v7 save (home stumps only) loads as it was');
 // stoke the fire
 const wood0 = e.inventory.count('wood');
 e.inventory.add('potato', 3); e.inventory.add('butter', 1);
