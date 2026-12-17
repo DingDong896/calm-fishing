@@ -12,7 +12,8 @@
  * which would show the page background instead of the held picture (e.g. switching to Low lowers the resolution).
  * Safe to import in Node (no DOM access at module top level).
  */
-import { Vector2 } from 'three';
+import { Group, Vector2 } from 'three';
+import { runWarmups, nextFrame } from './warmup.js';
 
 export class RenderPipeline {
   /**
@@ -31,6 +32,7 @@ export class RenderPipeline {
     this._targets = new Set();       // objects with setSize(w, h) in drawing-buffer pixels
     this._pr = renderer.getPixelRatio();
     this._updateStyle = true;
+    this._warmJob = 0;               // the latest compileAsync; an older background warm-up stops
     const s = renderer.getSize(new Vector2());
     this._w = s.x || 1;
     this._h = s.y || 1;
@@ -107,6 +109,51 @@ export class RenderPipeline {
    * Works through the materials a few at a time, so the page never stalls for long in one go.
    */
   async compileAsync(sliceMs = 12) {
+    const r = this.renderer, scene = this.scene, camera = this.camera, ctx = { renderer: r, scene, camera };
+    const job = ++this._warmJob;
+    await runWarmups(ctx, { now: true });
+    // things that only show up later in play (render/warmup.js): compiled in the background once the game
+    // runs, where the driver can compile in parallel; otherwise right here with the scene
+    const parallel = r.extensions.has('KHR_parallel_shader_compile');
+    const extra = parallel ? [] : await runWarmups(ctx, { now: false });
+    const visiting = new Group();
+    visiting.name = 'warm-up';
+    for (const o of extra) visiting.add(o);
+    if (extra.length) scene.add(visiting);
+    try { await this._compileScene(sliceMs); } finally { if (extra.length) scene.remove(visiting); }
+    if (parallel) this._warmLater(job, ctx);
+  }
+
+  /**
+   * Compile the warm-up objects one at a time without drawing them, a moment after the game is running and
+   * not while the picture is held. A newer compileAsync (a graphics change) takes over from an older run.
+   */
+  async _warmLater(job, ctx) {
+    try {
+      for (let i = 0; i < 30; i++) await nextFrame(); // the first frames after loading or a change come first
+      while (this._hold) { if (job !== this._warmJob) return; await nextFrame(); }
+      if (job !== this._warmJob) return;
+      const objects = await runWarmups(ctx, { now: false });
+      // one mesh at a time, so the driver never has more than a shader or two on its hands at once
+      const meshes = [];
+      for (const o of objects) o.traverse((m) => { if (m.isMesh) meshes.push(m); });
+      const r = this.renderer;
+      for (const m of meshes) {
+        if (job !== this._warmJob) return;
+        while (this._hold) await nextFrame();
+        const previous = r.getRenderTarget();
+        r.setRenderTarget(this.composer?.sceneTarget ?? null);
+        let done;
+        try { done = r.compileAsync(m, this.camera, this.scene); } finally { r.setRenderTarget(previous); }
+        await done;
+        await nextFrame();
+      }
+    } catch (e) {
+      console.warn('Warm-up skipped', e);
+    }
+  }
+
+  async _compileScene(sliceMs) {
     const r = this.renderer, scene = this.scene, camera = this.camera;
     const seen = new Set(), owners = [];
     scene.traverse((o) => {

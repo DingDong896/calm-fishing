@@ -245,9 +245,9 @@ export class PostFX {
     this._lastT = now;
     if (!sun.castShadow) return;
     this._wideAge += dt;
-    // redraw after the sun has moved a little, or a long walk has swapped tree detail
-    if (this._wideDue <= 0 && this._wideAge > 10 && (this.readSunDir(_c).dot(this.sunDir) < 0.9995
-      || this._wideAt.distanceToSquared(camera.position) > 35 * 35)) this.refreshWideShadow();
+    // redraw after the sun has moved a little. (Not after a long walk: the plants draw the same shadow
+    // shapes from any distance, see vegetationLOD.js, and redrawing the whole island at once was a stall.)
+    if (this._wideDue <= 0 && this._wideAge > 10 && this.readSunDir(_c).dot(this.sunDir) < 0.9995) this.refreshWideShadow();
     if (this._wideDue <= 0) return;
     this._wideDue -= dt;
     if (this._wideDue > 0) return;
@@ -282,8 +282,8 @@ export class PostFX {
     this._lastT = now;
     if (!wide.castShadow) return;
     this._wideAge += dt;
-    // trees swap detail with distance, so a long walk or sail is worth a redraw too
-    if (this._wideDue <= 0 && this._wideAge > 10 && this._wideAt.distanceToSquared(camera.position) > 35 * 35) this.refreshWideShadow();
+    // (redrawn only when something that casts changed: the plants' shadow casters are the same from any
+    // distance, see vegetationLOD.js, so a long walk or sail no longer redraws the whole island at once)
     if (this._wideDue <= 0) return;
     this._wideDue -= dt;
     if (this._wideDue > 0) return;

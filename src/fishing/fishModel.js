@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { loadGLTF } from '../core/loadModel.js';
 import { Quality } from '../render/Quality.js';
+import { addWarmup } from '../render/warmup.js';
+import { FISH } from '../data/fish.js';
 
 /**
  * Procedural fish built from a species' `look` (see data/fish.js):
@@ -217,7 +219,7 @@ function bodyRadius(s, sh) {
  * hashed: it can be faded too, but every part stays a solid object (it thins out into fine grain instead).
  *   The sea looks through the picture of the solid things below it, so a fish under it has to be one of them.
  */
-export function createFishModel(fish, { transparent = false, hashed = false } = {}) {
+export function createFishModel(fish, { transparent = false, hashed = false, warm = false } = {}) {
   const look = fish.look || {};
   const sh = typeof look.shape === 'object' ? look.shape : SHAPES[look.shape] || SHAPES.torpedo;
   const fins = look.fins || {};
@@ -254,7 +256,9 @@ export function createFishModel(fish, { transparent = false, hashed = false } = 
   // where the eye meets the skin (u' round from the belly), so the painted socket sits under the real eye
   const eyeTop = Math.max(rad(EYE_V) * H0, 1e-3);
   const eyeU = upOfYn(Math.min(0.18 * H0 / eyeTop, 0.95));
-  const skin = getSkin(fish, { eyeU, pockets: sk.pockets, low, anatomy: ANATOMY[shapeKey] || ANATOMY.torpedo, scales: sk.scales });
+  // (warm: a stand-in skin with the same shader, for compiling ahead of time without painting; see warmFish below)
+  // (the same arguments as skinArgs(), which paints ahead of time)
+  const skin = warm ? warmSkin() : getSkin(fish, { eyeU, pockets: sk.pockets, low, anatomy: ANATOMY[shapeKey] || ANATOMY.torpedo, scales: sk.scales });
   const maps = getDetailMaps(low, sk.scales);
   const bodyMat = new THREE.MeshPhysicalMaterial({
     map: skin, color: skin ? '#ffffff' : (look.colors?.side || fish.color || '#8899aa'),
@@ -655,9 +659,64 @@ const upOfU = (u) => (u < 0.5 ? u : 1 - u);
  * 0.75 other side, 1 belly); canvas y = along the body (top row = nose).
  * The relief (scales) comes from the shared detail maps; here only colour.
  */
-function getSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANATOMY.torpedo, scales = 'mid' } = {}) {
+function getSkin(fish, opts) {
   if (skinCache.has(fish.id)) return skinCache.get(fish.id);
   if (!HAS_DOM) return null; // Node/tests: no canvas, the material falls back to plain colour
+  // painted ahead of time and not quite finished (see prepareSkins): finish that one
+  const steps = skinJobs.get(fish.id) || paintSkin(fish, opts);
+  skinJobs.delete(fish.id);
+  let r = steps.next();
+  while (!r.done) r = steps.next();
+  return r.value;
+}
+
+/** getSkin()'s arguments for a species, worked out from its body exactly as createFishModel() does. */
+function skinArgs(fish) {
+  const look = fish.look || {};
+  const sh = typeof look.shape === 'object' ? look.shape : SHAPES[look.shape] || SHAPES.torpedo;
+  const shapeKey = typeof look.shape === 'string' && PARTS?.['body_' + look.shape] ? look.shape : 'torpedo';
+  const part = PARTS?.['body_' + shapeKey] || null;
+  const H0 = sh.depth / 2, ky = part ? sh.depth / (part.prof.maxTop + part.prof.maxBot) : 1;
+  const rad = (s) => (part ? (part.prof.top(s) * ky) / H0 : bodyRadius(s, sh));
+  const sk = skinLook(fish, shapeKey);
+  const eyeTop = Math.max(rad(EYE_V) * H0, 1e-3);
+  const eyeU = upOfYn(Math.min(0.18 * H0 / eyeTop, 0.95));
+  return { eyeU, pockets: sk.pockets, low: lowTier(), anatomy: ANATOMY[shapeKey] || ANATOMY.torpedo, scales: sk.scales };
+}
+
+/**
+ * Painting a species' skin takes 20-30 ms (much more on integrated graphics) and used to happen on the frame
+ * that species first swam up to the float. prepareSkins(list) queues the species that may bite next (most
+ * likely first); pumpSkins(ms, renderer) then paints them a step at a time, a few milliseconds per frame, and
+ * sends each finished skin to the graphics card. A skin still half painted when its fish turns up is simply
+ * finished on the spot.
+ */
+const skinJobs = new Map();   // fish id -> painting in progress
+let skinQueue = [], skinUpload = [];
+export function prepareSkins(list) {
+  if (!HAS_DOM) return;
+  skinQueue = list.filter((f) => !skinCache.has(f.id));
+}
+export function pumpSkins(budgetMs = 3, renderer = null) {
+  if (!HAS_DOM || (!skinQueue.length && !skinUpload.length)) return;
+  const t0 = performance.now();
+  if (skinUpload.length) { // one upload per frame, in a frame of its own
+    const tex = skinUpload.shift();
+    try { renderer?.initTexture(tex); } catch { /* sent on first use instead */ }
+    return;
+  }
+  while (skinQueue.length && performance.now() - t0 < budgetMs) {
+    const fish = skinQueue[0];
+    if (skinCache.has(fish.id)) { skinQueue.shift(); continue; }
+    let job = skinJobs.get(fish.id);
+    if (!job) { job = paintSkin(fish, skinArgs(fish)); skinJobs.set(fish.id, job); }
+    const r = job.next();
+    if (r.done) { skinJobs.delete(fish.id); skinQueue.shift(); if (r.value && renderer) skinUpload.push(r.value); return; }
+  }
+}
+
+/** The skin painting, in steps of a few milliseconds each (it yields between them); returns the texture. */
+function* paintSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANATOMY.torpedo, scales = 'mid' } = {}) {
   const look = fish.look || {};
   const col = look.colors || { back: '#445566', side: fish.color || '#8899aa', belly: '#f2f2ee' };
   const pat = look.pattern || { type: 'none' };
@@ -685,11 +744,13 @@ function getSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANAT
   const stalk = g.createLinearGradient(0, Y(0.25), 0, Y(0));
   stalk.addColorStop(0, 'rgba(0,0,0,0)'); stalk.addColorStop(1, 'rgba(0,0,0,0.16)');
   g.fillStyle = stalk; g.fillRect(W * 0.18, Y(0.25), W * 0.64, Hh * 0.25);
+  yield;
 
   // 3) natural irregularity: broad mottling and a fine grain over everything
   const big = fbm(128, 64, rnd, 18, 4);
   g.globalCompositeOperation = 'soft-light'; g.globalAlpha = 0.55;
   g.drawImage(pixelCanvas(128, 64, (i) => { const v = THREE.MathUtils.clamp(128 + (big[i] - 0.5) * 420, 0, 255); return [v, v, v, 255]; }), 0, 0, W, Hh);
+  yield;
   const fine = fbm(256, 128, rnd, 6, 2);
   g.globalCompositeOperation = 'overlay'; g.globalAlpha = 0.16;
   g.drawImage(pixelCanvas(256, 128, (i) => { const v = THREE.MathUtils.clamp(128 + (fine[i] - 0.5) * 500, 0, 255); return [v, v, v, 255]; }), 0, 0, W, Hh);
@@ -698,26 +759,32 @@ function getSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANAT
   const bel = g.createLinearGradient(0, 0, W, 0), bc = '#' + belly.getHexString();
   bel.addColorStop(0, rgba(bc, 0.55)); bel.addColorStop(0.1, rgba(bc, 0)); bel.addColorStop(0.9, rgba(bc, 0)); bel.addColorStop(1, rgba(bc, 0.55));
   g.fillStyle = bel; g.fillRect(0, 0, W, Hh);
+  yield;
 
   // 4) markings, on their own layer: irregular shapes, broken up by noise, then softened onto the skin
   const layer = makeCanvas(W, Hh), lg = layer.getContext('2d');
   lg.imageSmoothingQuality = 'high';
   for (const p of Array.isArray(pat) ? pat : [pat]) paintPattern(lg, p, W, Hh, Y, rnd, k);
   lg.globalAlpha = 1;
+  yield;
   if (!(Array.isArray(pat) ? pat : [pat]).every((p) => !p.type || p.type === 'none')) {
     const br = fbm(256, 128, rnd, 5, 3);
     lg.globalCompositeOperation = 'destination-out';
     lg.drawImage(pixelCanvas(256, 128, (i) => [0, 0, 0, smooth(0.5, 0.74, br[i]) * 150]), 0, 0, W, Hh);
     lg.globalCompositeOperation = 'source-over';
+    yield;
     if ('filter' in g) g.filter = `blur(${(1.4 * k).toFixed(2)}px)`;
     g.drawImage(layer, 0, 0);
     if ('filter' in g) g.filter = 'none';
   }
+  yield;
 
   // 5) the head: the skin carried on forward (darker on top, uneven tone, mottling, pigment speckles), then
   // anatomy: lateral line, gill cover, eye socket, nostril, lips
   paintHead(g, W, Hh, Y, k, rnd, col, pat, anatomy);
+  yield;
   paintDetails(g, W, Hh, Y, k, eyeU, col, anatomy);
+  yield;
 
   // 6) scale pockets: each scale is a little darker where it emerges from under the one in front
   const pk = getScalePockets(scales);
@@ -1359,6 +1426,84 @@ export function setFishOpacity(model, a) {
   for (const m of model.userData.finMats || [finMat]) m.opacity = model.userData.finOpacity * a;
   model.visible = a > 0.01;
 }
+
+// ---------------------------------------------------------------- ready before the first bite
+
+/** A one-pixel stand-in for a painted skin: the same kind of texture, so the same shader. */
+let warmSkinTex = null;
+function warmSkin() {
+  if (!HAS_DOM) return null;
+  if (!warmSkinTex) {
+    warmSkinTex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+    warmSkinTex.colorSpace = THREE.SRGBColorSpace;
+    warmSkinTex.needsUpdate = true;
+  }
+  return warmSkinTex;
+}
+
+/** What decides a fish's shaders (not its colours): one stand-in per kind is enough to have them all ready. */
+function shaderKind(fish) {
+  const look = fish.look || {};
+  const shapeKey = typeof look.shape === 'string' && PARTS?.['body_' + look.shape] ? look.shape : 'torpedo';
+  return [!!look.glow, (look.iridescence ?? 0.3) > 0, !!look.snout, !!look.barbels, !!look.spines, !!look.lure,
+    shapeKey === 'flat' && /ray/.test(fish.id)].join();
+}
+
+/** What in a model's materials and meshes picks its shaders (texture slots in use, features on, blending). */
+function shaderSignature(model) {
+  const parts = new Set();
+  model.traverse((o) => {
+    if (!o.isMesh) return;
+    const g = o.geometry, attrs = Object.keys(g.attributes).sort().join('+');
+    for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+      const maps = Object.keys(m).filter((k) => m[k]?.isTexture).sort().join('+');
+      parts.add([m.type, maps, attrs, !!g.morphAttributes?.position, o.isSkinnedMesh, o.isInstancedMesh, m.transparent, m.alphaHash,
+        m.alphaTest > 0, m.side, m.vertexColors, m.flatShading, m.iridescence > 0, m.clearcoat > 0, m.sheen > 0,
+        m.transmission > 0, m.anisotropy > 0, m.dispersion > 0, m.depthWrite, m.fog, m.toneMapped,
+        m.customProgramCacheKey?.() ?? '', m.onBeforeCompile ? String(m.onBeforeCompile).length : 0].join('|'));
+    }
+  });
+  return [...parts].sort().join('\n');
+}
+
+/**
+ * The fish only appear once a line is out: the first one used to compile its shaders (the skin's are
+ * among the heaviest in the game) and send the shared scale maps to the graphics card right then, a
+ * freeze of up to a second or more. Every way a fish is drawn (on the line and in the hand, see-through
+ * under the simple sea, fading, hanging from the float) is built once here with a stand-in skin and
+ * compiled in the background soon after loading (render/warmup.js), and again after a graphics change.
+ */
+export function warmFishModels(species, { plainOnly = false } = {}) {
+  if (!HAS_DOM) return [];
+  const kinds = new Map();
+  for (const f of species) { const k = shaderKind(f); if (!kinds.has(k)) kinds.set(k, f); }
+  // many kinds still end up with the same shaders: keep one fish per set of shaders
+  const plain = new Map();
+  for (const f of kinds.values()) {
+    const m = createFishModel(f, { warm: true }), sig = shaderSignature(m);
+    if (!plain.has(sig)) plain.set(sig, [f, m]);
+  }
+  if (plainOnly) return [...plain.values()].map(([, m]) => m); // (portraits: the plain model only)
+  // solid (seen through a clear sea, and the one in the hand), fading, then the see-through kind over the simple
+  // sea; the ones the current water setting uses come first, as they compile one after another
+  const solid = [], overlay = [];
+  for (const [f, m] of plain.values()) {
+    solid.push(createFishModel(f, { warm: true, hashed: true }));
+    const fading = createFishModel(f, { warm: true, hashed: true });
+    setFishOpacity(fading, 0.5); // the grain used while a solid fish fades in and out
+    solid.push(fading);
+    overlay.push(m, createFishModel(f, { warm: true, transparent: true }));
+  }
+  // the see-through sea's green wash over a fish (SwimmingFish): a plain blended colour
+  const wash = createFishModel(species[0], { warm: true });
+  const washMat = new THREE.MeshBasicMaterial({ color: '#1f7a86', transparent: true, opacity: 0.3, depthWrite: false });
+  wash.traverse((o) => { if (o.isMesh) o.material = washMat; });
+  overlay.push(wash);
+  const out = lowTier() ? [...overlay, ...solid] : [...solid, ...overlay];
+  for (const m of out) { m.visible = true; m.traverse((o) => { o.frustumCulled = false; }); }
+  return out;
+}
+addWarmup(() => warmFishModels(FISH));
 
 /** Display length in world units: exaggerated so small fish are still easy to see. */
 export const fishDisplayLength = (sizeCm) => THREE.MathUtils.clamp(0.18 + sizeCm / 75, 0.28, 1.3);

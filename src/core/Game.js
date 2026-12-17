@@ -27,6 +27,9 @@ import { FurnitureShopScreen } from '../ui/FurnitureShopScreen.js';
 import { DockScreen } from '../ui/DockScreen.js';
 import { RadioScreen } from '../ui/RadioScreen.js';
 import { RenderPipeline } from '../render/RenderPipeline.js';
+import { prepareSkins, pumpSkins } from '../fishing/fishModel.js';
+import { FISH } from '../data/fish.js';
+import { zoneAt } from '../world/zones.js';
 
 /**
  * Owns the renderer, scene, camera, input and the main loop.
@@ -138,8 +141,31 @@ export class Game {
     this.modes = new Map();
     this.mode = null;
     this.updaters = []; // extra per-frame callbacks (UI, etc.)
+    this.updaters.push((dt) => this._prepareSkins(dt));
 
     window.addEventListener('resize', () => this.onResize());
+  }
+
+  /**
+   * The skins of the fish that can bite around here are painted ahead of time, a few milliseconds a frame
+   * (fishing/fishModel.js prepareSkins), so a species seen for the first time doesn't stall the frame it swims up.
+   * The likeliest first: the waters within a long cast of the camera, the rod's level, by how common they are.
+   */
+  _prepareSkins(dt) {
+    if (this.pipeline.hold) return;
+    this._skinT = (this._skinT ?? 3) - dt;
+    if (this._skinT <= 0) {
+      this._skinT = 2;
+      const p = this.camera.position, zones = new Set();
+      for (const r of [0, 12, 25]) for (let a = 0; a < 8; a++) zones.add(zoneAt(p.x + Math.cos(a * 0.785) * r, p.z + Math.sin(a * 0.785) * r));
+      const prog = this.progression, level = prog?.rod?.level ?? 1;
+      const open = [...zones].filter((z) => prog?.isZoneUnlocked?.(z) ?? true);
+      if (!open.length) open.push('shallows');
+      // (the dozen likeliest: a skin is a couple of megabytes, and the rare ones seldom turn up)
+      prepareSkins(FISH.filter((f) => (f.minRodLevel ?? 1) <= level && f.zones.some((z) => open.includes(z)))
+        .sort((a, b) => b.weight - a.weight).slice(0, 12));
+    }
+    pumpSkins(3, this.renderer);
   }
 
   /** Equipped gear specs, with the rod's shop upgrades applied (data/shop.js). */
@@ -178,15 +204,30 @@ export class Game {
     if (this._fixedPr) return;
     // (nothing is drawn while new shaders compile, so those frames say nothing)
     if (document.hidden || rawDt > 0.25 || t < 2.5 || this.pipeline.hold) { this._qT = 0; return; }
-    this._ema = this._ema ? this._ema + (rawDt - this._ema) * 0.08 : rawDt;
+    // Every change of resolution re-creates the full-screen buffers, which itself costs a long frame or two.
+    // So: judge the steady frame time, not the odd long frame (one slow frame is not a slow game, and
+    // counting it in would answer one stall with another), let the first frames after a change settle
+    // before judging again, and only step up when the step will still hold the target.
+    if (this._qCool > 0) { this._qCool -= rawDt; return; }
+    const ema = this._ema || rawDt;
+    this._ema = ema + (Math.min(rawDt, ema * 1.5) - ema) * 0.08;
     this._qT = (this._qT || 0) + rawDt;
+    this._qUp = (this._qUp || 0) + rawDt; // time since the last step down
     const struggling = this._ema > 1 / 36; // well below the target: react sooner and in bigger steps
     if (this._qT < (struggling ? 0.75 : 2)) return;
     this._qT = 0;
     let pr = this._pr;
     if (this._ema > 1 / 50 && pr > this._prMin) pr = Math.max(this._prMin, pr - (struggling ? 0.15 : 0.1));
-    else if (this._ema < 1 / 58 && pr < this._prMax) pr = Math.min(this._prMax, pr + 0.05);
-    if (Math.abs(pr - this._pr) > 0.001) { this._pr = pr; this.pipeline.setPixelRatio(pr); }
+    else if (this._ema < 1 / 58 && pr < this._prMax && this._qUp > 6) {
+      const up = Math.min(this._prMax, pr + 0.1);
+      // the drawing cost grows with the pixel count: step up only if the new size still holds ~55 fps
+      if (this._ema * (up / pr) ** 2 < 1 / 55) pr = up;
+    }
+    if (Math.abs(pr - this._pr) > 0.001) {
+      if (pr < this._pr) this._qUp = 0;
+      this._pr = pr; this.pipeline.setPixelRatio(pr);
+      this._qCool = 1; // the resize frames themselves are not the new speed
+    }
   }
 
   start() {

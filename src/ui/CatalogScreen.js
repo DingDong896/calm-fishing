@@ -66,6 +66,7 @@ export class CatalogScreen {
     this.root.querySelector('.cat-progress .bar div').style.width = `${(caught / total) * 100}%`;
 
     this.grid.innerHTML = '';
+    const todo = [];
     FISH.forEach((fish, i) => {
       const e = cat.get(fish.id);
       const r = RARITY[fish.rarity];
@@ -74,19 +75,51 @@ export class CatalogScreen {
       card.style.setProperty('--rc', r.color);
       card.innerHTML = `
         <div class="num">No. ${String(i + 1).padStart(3, '0')}${e && e.count ? '<span class="tick">✓</span>' : ''}</div>
-        <div class="pic"><img alt="" src="${this.preview.snapshot(fish, { silhouette: !e, w: 360, h: 225 })}"></div>
+        <div class="pic"><img alt=""></div>
         <div class="name">${e ? fish.name : '???'}</div>
         <div class="meta"><span class="rar" style="background:${r.color}"></span>${
           e ? `${formatWeight(e.bestKg)} · ×${e.count}` : r.label}</div>`;
       card.addEventListener('click', () => this.select(fish.id));
       this.grid.appendChild(card);
+      const img = card.querySelector('img'), opts = { silhouette: !e, w: 360, h: 225 };
+      const ready = this.preview.shots?.get?.(`${fish.id}:${opts.silhouette}:${opts.w}x${opts.h}`);
+      if (ready) img.src = ready;
+      else todo.push({ fish, opts, img });
     });
+    this._fillPortraits(todo);
 
     if (!this.selected) {
       const firstCaught = FISH.find((f) => cat.has(f.id));
       this.selected = (firstCaught || FISH[0]).id;
     }
     this.select(this.selected);
+  }
+
+  /**
+   * Portraits not made yet, a few per frame: making all of them at once (a model, its skin and a picture for
+   * each of the 75 species) held the game still for a moment the first time the catalog opened.
+   * Each portrait borrows the studio renderer, which also draws the detail panel's turning fish (switching
+   * between the two costs a frame of its own), so meanwhile the detail panel shows a still of its fish and
+   * starts turning once the portraits are done.
+   */
+  _fillPortraits(todo) {
+    const job = this._fillJob = (this._fillJob || 0) + 1;
+    this._filling = todo.length > 0;
+    if (!todo.length) return;
+    const step = () => {
+      if (job !== this._fillJob) return;
+      if (!this.isOpen) { this._filling = false; return; }
+      const t0 = performance.now();
+      do {
+        const { fish, opts, img } = todo.shift();
+        try { img.src = this.preview.snapshot(fish, opts); } catch (e) { console.warn('fish portrait failed', e); }
+      } while (todo.length && performance.now() - t0 < 8);
+      if (todo.length) { requestAnimationFrame(step); return; }
+      this._filling = false;
+      const liveIn = this._liveIn, f = this._liveId && FISH.find((x) => x.id === this._liveId);
+      if (f && liveIn?.isConnected) { liveIn.innerHTML = ''; this.preview.live(f, liveIn); }
+    };
+    requestAnimationFrame(step);
   }
 
   select(id) {
@@ -123,8 +156,12 @@ export class CatalogScreen {
           <div><span>Last caught</span><b>${date(e.last)}</b></div>
         </div>
         <div class="cat-hint">Found in: ${zones}</div>`;
-      this.preview.live(fish, this.detail.querySelector('.view'));
+      this._liveIn = this.detail.querySelector('.view'); this._liveId = fish.id;
+      if (this._filling) { // a still until the grid's portraits are done (see _fillPortraits)
+        this._liveIn.innerHTML = `<img alt="" src="${this.preview.snapshot(fish, { w: 420, h: 260 })}">`;
+      } else this.preview.live(fish, this._liveIn);
     } else {
+      this._liveIn = this._liveId = null;
       this.detail.innerHTML = `
         <div class="view"><img alt="" src="${this.preview.snapshot(fish, { silhouette: true, w: 420, h: 260 })}"></div>
         <h2>???</h2>

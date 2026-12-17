@@ -1,7 +1,57 @@
-import { RARITY, formatWeight } from '../data/fish.js';
+import { Group, Mesh } from 'three';
+import { FISH, RARITY, formatWeight } from '../data/fish.js';
 import { getFishPreview } from '../catalog/FishPreview.js';
+import { warmFishModels } from '../fishing/fishModel.js';
+import { addWarmup } from '../render/warmup.js';
+import { Quality } from '../render/Quality.js';
 import { itemById } from '../data/items.js';
 import { cropById } from '../data/crops.js';
+
+/**
+ * The catch card's portrait comes from a small studio renderer of its own (catalog/FishPreview.js). Made on the
+ * first catch, it froze the game for a second or more: a new graphics context, its studio lighting, the shared
+ * skin detail sent to it and every fish shader compiled on the spot. The studio and its textures are set up while
+ * the game loads instead, and its shaders compiled in the background soon after (render/warmup.js). Low has its
+ * own fish shaders (no iridescence), so a change to or from Low warms it again.
+ */
+let portraitsWarm = null, portraitSet = null;
+function preparePortraits() {
+  const key = Quality.tier === 'low' ? 'low' : 'rich';
+  if (portraitsWarm === key || portraitSet?.key === key) return;
+  const p = getFishPreview();
+  const g = new Group();
+  const models = warmFishModels(FISH, { plainOnly: true });
+  for (const m of models) g.add(m);
+  // the dark silhouette of a species not caught yet (catalog). (Not a clone of a fish: cloning copies
+  // userData, which holds the materials, and would write out every texture in it.)
+  let body = null;
+  models[0]?.traverse((o) => { if (o.isMesh && !body) body = o; });
+  if (body) g.add(new Mesh(body.geometry, p.silhouetteMat));
+  const seen = new Set();
+  g.traverse((o) => {
+    if (!o.material) return;
+    for (const k in o.material) {
+      const v = o.material[k];
+      if (v?.isTexture && !seen.has(v)) { seen.add(v); p.renderer.initTexture(v); }
+    }
+  });
+  portraitSet = { key, g };
+}
+async function compilePortraits() {
+  const set = portraitSet;
+  if (!set) return;
+  const p = getFishPreview();
+  p.scene.add(set.g);
+  try {
+    await p.renderer.compileAsync(p.scene, p.camera);
+    portraitsWarm = set.key;
+    if (portraitSet === set) portraitSet = null;
+  } finally { p.scene.remove(set.g); }
+}
+if (typeof document !== 'undefined') {
+  addWarmup(preparePortraits, { now: true });
+  addWarmup(compilePortraits);
+}
 
 /** Small DOM overlay: a status line, a catch card, progress toasts and the rod badge. */
 export class Hud {
