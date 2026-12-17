@@ -79,13 +79,27 @@ const LOOK = { yaw: 1.2, up: 0.6, down: 0.7 };
 const TWIST_MOST = 1.3 * Math.PI;
 /**
  * A hand on a reel's knob (knobReach): pole, where the elbow would rather be (root space for the person's left arm: down
- * and out; mirrored for the right); keep, how much that weighs against the hand lining up (per radian of tilt left over);
- * step, the most the elbow's place goes round in a frame (rad); tilt, how far the knob may lean in the pinch before the
- * wrist bends (rad); body, a box round the torso (root space, m: its middle x, half width, front and back z, top) the
- * elbow is kept out of, at cost (per metre inside).
+ * and out; mirrored for the right); keep, how much that weighs, and tiltW, how much each radian of the hand's tilt left
+ * over weighs; step, the most the elbow's place goes round in a frame (rad); tilt, how far the knob may lean in the pinch
+ * before the wrist bends (rad); body, the torso as an upright elliptic column (root space, m: its middle x and z, half
+ * width, depth in front and behind, from bottom to top) that the upper arm's lower part, the elbow and the forearm, each
+ * limb thick, are kept out of, at cost (per unit of depth, as a share of the column's size, summed over BODY_PTS).
  */
-const KNOB_ARM = { pole: [0.55, -1, -0.2], keep: 1.2, step: 0.06, tilt: 0.35,
-  body: { x: 0.015, half: 0.19, z: [-0.14, 0.15], top: 1.42, cost: 12 } };
+const KNOB_ARM = { pole: [0.55, -1, -0.2], keep: 2, tiltW: 0.2, step: 0.06, tilt: 0.35,
+  body: { x: 0.015, half: 0.195, z: 0.05, front: 0.16, back: 0.16, limb: 0.045, bottom: 0.84, top: 1.3, cost: 60 } };
+/**
+ * The torso the arms are kept out of (RealAngler._clearArm), measured on the jacket: an upright elliptic column, its
+ * middle x across and z forward of the Spine1 bone in the chest's own frame (m), its half width, its depth in front and
+ * behind, from bottom to top (m from Spine1's height); limb, an arm's thickness about its bones; from, how deep the arm
+ * may be (summed over its test points, as a share of the column) before it is turned out; cost, what depth weighs against
+ * keep (per radian of turn) when the way out is chosen; rate, the most the turn changes (rad/s).
+ */
+const TORSO = { x: 0, z: 0.035, half: 0.195, front: 0.16, back: 0.16, limb: 0.04, bottom: -0.28, top: 0.17, from: 0.03, cost: 30, keep: 0.3, rate: 6 };
+const _cM = new THREE.Matrix4(), _cC = new THREE.Vector3(), _cA = new THREE.Vector3(), _cP = new THREE.Vector3(), _cF = new THREE.Vector3();
+const _cR = new THREE.Vector3(), _cS = new THREE.Vector3(), _cE = new THREE.Vector3(), _cW = new THREE.Vector3(), _cX = new THREE.Vector3();
+const _cQ = new THREE.Vector3(), _cQ2 = new THREE.Vector3(), _cK = new THREE.Quaternion(), _cU = new THREE.Quaternion(), _cT = new THREE.Quaternion();
+/** Where the knob arm is tested against the body (KNOB_ARM.body): 0..1 down the upper arm's lower part, 1..2 the forearm. */
+const BODY_PTS = [0, 0.5, 1, 1.25, 1.5, 1.75];
 /** A forearm wound round past half a turn unwinds (`step` rad a frame) once the wanted roll is within `within` (rad). */
 const UNWIND = { within: 0.6 * Math.PI, step: 0.08 };
 /**
@@ -316,17 +330,28 @@ export class RealAngler {
       const tiltAt = (t) => { elbowAt(t, _kE); _kf.copy(Wr).sub(_kE).normalize(); return Math.abs(Math.acos(THREE.MathUtils.clamp(_kf.dot(K), -1, 1)) - cone); };
       // (an elbow inside the torso, a box round the chest and belly in root space, costs by how deep it is: the arm
       // never goes through the body or round behind the back to line the hand up)
+      // (the upper arm's lower part, the elbow and the forearm, each a limb's thickness round, against the torso: an
+      // upright elliptic column in root space; how deep each point is, summed)
       const inBody = () => {
-        _kx.copy(_kE).applyMatrix4(_kM);
-        const B = KNOB_ARM.body, d = Math.min(B.half - Math.abs(_kx.x - B.x), _kx.z - B.z[0], B.z[1] - _kx.z, B.top - _kx.y);
-        return d > 0 ? B.cost * d : 0;
+        const B = KNOB_ARM.body;
+        let s = 0;
+        for (let i = 0; i < BODY_PTS.length; i++) {
+          const f = BODY_PTS[i];
+          if (f < 1) _kx.copy(_S).lerp(_kE, 0.4 + 0.6 * f); else _kx.copy(_kE).lerp(Wr, f - 1);
+          _kx.applyMatrix4(_kM);
+          if (_kx.y > B.top || _kx.y < B.bottom) continue;
+          const dx = (_kx.x - B.x) / (B.half + B.limb), dz = (_kx.z - B.z) / ((_kx.z > B.z ? B.front : B.back) + B.limb);
+          const e = 1 - Math.sqrt(dx * dx + dz * dz);
+          if (e > 0) s += e;
+        }
+        return B.cost * s;
       };
       if (it === 0) {   // the elbow's place round the line: least left-over tilt, not far from low and out, out of the body
         _kM.copy(this.root.matrixWorld).invert();
         let best = th, bc = Infinity;
         for (let i = 0; i < 36; i++) {
           const t = -Math.PI + (i / 36) * 2 * Math.PI;
-          const cost = tiltAt(t) + KNOB_ARM.keep * (1 - Math.cos(t)) + inBody();
+          const cost = KNOB_ARM.tiltW * tiltAt(t) + KNOB_ARM.keep * (1 - Math.cos(t)) + inBody();
           if (cost < bc) { bc = cost; best = t; }
         }
         let dt = Math.atan2(Math.sin(best - th), Math.cos(best - th));
@@ -750,6 +775,73 @@ export class RealAngler {
       hand.quaternion.copy(_qp.invert().multiply(Qh));
       hand.updateMatrixWorld(true);
     }
+    this._clearArm(side, track, Qh);
+  }
+
+  /**
+   * Keeps a solved arm out of the torso: the upper arm's lower part, the elbow and the forearm (each a limb thick) are
+   * tested against the torso, an upright elliptic column round the chest and belly that turns and leans with the chest
+   * (TORSO). If they are in it, the whole arm is turned about the shoulder-to-wrist line (the wrist stays where it is, the
+   * hand keeps its turn) the least way round that brings it out, not round behind the back nor up over the shoulder; the
+   * turn eases (TORSO.rate), so the elbow never jumps. track: the arm pose's name (as _solveArm's), Qh: the hand's world
+   * turn to keep (null: as it is).
+   */
+  _clearArm(side, track, Qh) {
+    const B = this.bones, up = B[`${side}Arm`], lo = B[`${side}ForeArm`], hand = B[`${side}Hand`];
+    if (!B.Spine1 || !B.LeftArm || !B.RightArm) return;
+    const T = TORSO, st = this._clear || (this._clear = {});
+    _cM.copy(this.root.matrixWorld).invert();
+    // the torso's frame (root space): its middle under the chest, across toward the person's left, forward
+    const C = _cC.setFromMatrixPosition(B.Spine1.matrixWorld).applyMatrix4(_cM);
+    const A = _cA.setFromMatrixPosition(B.LeftArm.matrixWorld).applyMatrix4(_cM).sub(_cP.setFromMatrixPosition(B.RightArm.matrixWorld).applyMatrix4(_cM));
+    A.y = 0; A.normalize();
+    const Fw = _cF.set(-A.z, 0, A.x);
+    const depth = (P) => {   // P root space: how deep in the torso (0 outside, 1 on its axis)
+      const dy = P.y - C.y;
+      if (dy < T.bottom || dy > T.top) return 0;
+      _cR.copy(P).sub(C);
+      const u = _cR.dot(A) - T.x, v = _cR.dot(Fw) - T.z;
+      const nx = u / (T.half + T.limb), nz = v / ((v > 0 ? T.front : T.back) + T.limb);
+      return Math.max(0, 1 - Math.sqrt(nx * nx + nz * nz));
+    };
+    const S = _cS.setFromMatrixPosition(up.matrixWorld).applyMatrix4(_cM);
+    const E0 = _cE.setFromMatrixPosition(lo.matrixWorld).applyMatrix4(_cM);
+    const W = _cW.setFromMatrixPosition(hand.matrixWorld).applyMatrix4(_cM);
+    const ax = _cX.copy(W).sub(S);
+    if (ax.lengthSq() < 1e-8) return;
+    ax.normalize();
+    const cost = (phi, E) => {
+      E.copy(E0).sub(S).applyAxisAngle(ax, phi).add(S);
+      let d = 0;
+      for (const f of [0.5, 0.75]) d += depth(_cQ.copy(S).lerp(E, f));
+      d += depth(E);
+      for (const f of [0.25, 0.5, 0.75]) d += depth(_cQ.copy(E).lerp(W, f));
+      _cR.copy(E).sub(C);
+      const back = Math.max(0, -(_cR.dot(Fw) - T.z) - T.back), high = Math.max(0, E.y - S.y + 0.05);
+      return { d, c: T.cost * d + T.keep * Math.abs(phi) + 20 * back + 20 * high };
+    };
+    let want = 0;
+    if (cost(0, _cQ2).d > T.from) {
+      let bc = Infinity;
+      for (let i = -18; i <= 18; i++) {
+        const phi = (i / 18) * Math.PI, k = cost(phi, _cQ2).c;
+        if (k < bc) { bc = k; want = phi; }
+      }
+    }
+    // (eased from the last frame's turn of this arm pose)
+    const was = st[track] ?? 0, most = T.rate * this._dt;
+    const phi = was + THREE.MathUtils.clamp(Math.atan2(Math.sin(want - was), Math.cos(want - was)), -most, most);
+    st[track] = Math.abs(phi) < 1e-4 ? 0 : phi;
+    if (Math.abs(phi) < 1e-4) return;
+    const Qkeep = Qh ? _cK.copy(Qh) : hand.getWorldQuaternion(_cK);
+    _cX.transformDirection(this.root.matrixWorld);   // the shoulder-wrist line, world space
+    up.getWorldQuaternion(_cU).premultiply(_cT.setFromAxisAngle(_cX, phi));
+    up.parent.getWorldQuaternion(_cT);
+    up.quaternion.copy(_cT.invert().multiply(_cU));
+    up.updateMatrixWorld(true);
+    hand.parent.getWorldQuaternion(_cT);
+    hand.quaternion.copy(_cT.invert().multiply(Qkeep));
+    hand.updateMatrixWorld(true);
   }
 }
 
@@ -840,13 +932,11 @@ const RUN_FIST = 0.7;      // running: a looser fist, further closed
  */
 const PINCH = { curl: [0, 50, 74, 82, 88], knuckle: [0, 8, 30, 40, 50], at: 0.6, lean: 10 };
 /**
- * A rod hand (layAlong): where the thumb's and the index finger's next joints and tip go, as [angle round the handle
- * (degrees, from the palm's side toward the top), the bone's axis this far out from the surface (m)], each as far
- * toward the rod's tip as the bone reaches. The thumb lies along the top pointing up the rod; the index finger runs
- * forward along the side and curls under the fore part of the seat, ahead of the other three.
+ * A rod hand (layAlong): where the thumb's next joints and tip go, as [angle round the handle (degrees, from the
+ * palm's side toward the top), the bone's axis this far out from the surface (m)], each as far toward the rod's tip as
+ * the bone reaches: the thumb lies along the top pointing up the rod (the four fingers wrap round it, wrapFinger).
  */
 const THUMB_LAY = [[28, 0.011], [74, 0.0095], [94, 0.008]];
-const INDEX_LAY = [[-66, 0.0095], [-100, 0.0095], [-126, 0.008]];
 /**
  * The rod hand's grip (degrees): the handle turned this far off square across the fist toward the fingers (oblique),
  * and the wrist this far toward the little finger (ulnar); the rod then runs 90 - oblique - ulnar off the forearm. back:
@@ -908,10 +998,13 @@ function gripPose(rig, r, pinch = false, running = false, along = null) {
     p = { q: rig.rest.map((q, i) => q.clone().slerp(fist.q[i], k)), at: rig.grip0.clone() };
   } else if (pinch) {
     p = solvePinch(rig, r);   // the knob between the thumb's pad and the index finger's side, the palm facing it
-  } else if (along) {   // a rod hand (rodFrame): the diagonal grip, the thumb along the top, the index finger forward
+  } else if (along) {   // a rod hand (rodFrame): the diagonal grip, every finger wrapped round, the thumb along the top
     p = solveRod(rig, r, along.T, along.back);
-    layAlong(rig, p, along, r, 0, THUMB_LAY); layAlong(rig, p, along, r, 1, INDEX_LAY);
-  } else p = solveGrip(rig, r);
+    layAlong(rig, p, along, r, 0, THUMB_LAY);
+  } else {   // a plain fist round a handle: the thumb round the near side, the fingers wrapped close round the far side
+    p = solveGrip(rig, r);
+    for (let ci = 1; ci < 5; ci++) p.q.splice(ci * 3, 3, ...wrapFinger(rig, ci, p.at, rig.axis, r + FINGER_HALF, ROD_WRAP));
+  }
   POSES.set(key, p);
   return p;
 }
@@ -924,51 +1017,104 @@ function gripPose(rig, r, pinch = false, running = false, along = null) {
  * thumb starts from the straight grip (layAlong then lays it along the top). Same shape as solveGrip's result.
  */
 function solveRod(rig, r, T, back) {
-  const { chains, palm, k, tip } = rig, H = rig.axis;
+  const { palm, k } = rig;
   const c = k.clone().addScaledVector(palm, PALM + r).addScaledVector(rig.along, -back);
   const straight = solveGrip(rig, r);
-  const R = r + FINGER_HALF, q = [];
-  const w = new THREE.Vector3(), v = new THREE.Vector3(), Np = new THREE.Vector3(), rot = new THREE.Quaternion();
-  const off = (X) => { w.copy(X).sub(c); return w.addScaledVector(T, -w.dot(T)).length(); };   // from the handle's axis
-  chains.forEach((chain, ci) => {
-    if (ci === 0) { for (let i = 0; i < 3; i++) q.push(straight.q[i].clone()); return; }
-    const loc = chain.map((b, i) => rig.rest[ci * 3 + i].clone());
-    const M = [new THREE.Matrix4(), new THREE.Matrix4(), new THREE.Matrix4()];
-    const build = (from) => {
-      for (let i = from; i < 3; i++) {
-        _m.compose(chain[i].position, loc[i], chain[i].scale);
-        if (i === 0) M[0].copy(_m); else M[i].multiplyMatrices(M[i - 1], _m);
-      }
-    };
-    build(0);
-    for (let j = 0; j < 3; j++) {
-      const P = _v1.setFromMatrixPosition(M[j]);
-      v.copy(j < 2 ? chain[j + 1].position : tip[ci]).applyMatrix4(M[j]).sub(P);
-      // the curl's way about the knuckle line: the one that brings the finger round toward the palm's side
-      rot.setFromAxisAngle(H, 0.05);
-      const sg = Np.copy(v).applyQuaternion(rot).sub(v).dot(palm) >= 0 ? 1 : -1;
-      const Rj = R + 0.0025 * j;
-      let best = 0, bestErr = Infinity;
-      for (let d = 0; d <= 125; d++) {
-        rot.setFromAxisAngle(H, sg * THREE.MathUtils.degToRad(d));
-        const o = off(Np.copy(v).applyQuaternion(rot).add(P));
-        if (Math.abs(o - Rj) < bestErr) { bestErr = Math.abs(o - Rj); best = d; }
-        if (o <= Rj) break;        // touching the handle
-      }
-      const sw = rot.setFromAxisAngle(H, sg * THREE.MathUtils.degToRad(best));
-      const pq = new THREE.Quaternion();
-      if (j > 0) M[j - 1].decompose(_v2, pq, _v3.set(1, 1, 1));
-      loc[j] = pq.clone().invert().multiply(sw).multiply(pq).multiply(loc[j]);
-      build(j);
-    }
-    loc.forEach((l) => q.push(l.clone()));
-  });
+  const q = [];
+  for (let i = 0; i < 3; i++) q.push(straight.q[i].clone());   // the thumb: layAlong lays it along the top
+  for (let ci = 1; ci < 5; ci++) q.push(...wrapFinger(rig, ci, c, T, r + FINGER_HALF, ROD_WRAP));
   return { q, at: c };
 }
 
 /**
- * A reel knob held in a pinch (grip(..., pinch)): the fingers loosely closed, every joint of a finger curled the same
- * (PINCH.curl), the knob between the index finger's pad and the thumb's; the knob's axis runs out of the palm (leaning
+ * How a finger closes round a handle (wrapFinger): each joint's range (degrees, knuckle, middle, last joint), and
+ * how much more the skin toward the tip stands off the bone (m per joint); least (optional), each joint's smallest bend.
+ */
+const ROD_WRAP = { most: [95, 110, 85], bulge: 0.0015 };
+/**
+ * The knob hand's middle, ring and little fingers, tucked into the palm round a thin roll (m): a loose fist, each joint
+ * bent at least least (degrees) so none stands out straight.
+ */
+const TUCK = { r: 0.011, back: 0.028, least: [60, 85, 55], most: [100, 110, 90] };
+
+/**
+ * One finger (chain ci, 1..4) closed round a cylinder: its axis through c along T (hand space), each bone's axis R from
+ * it (the surface plus half a finger). The finger bends as a finger does, every joint about one hinge across it (the
+ * way that brings it toward the palm), from the rest pose: first joint by joint from the knuckle out, each bone swung
+ * until it lies along the surface (its middle and its end at R, never inside), then a few rounds of small changes to
+ * all three together, so the whole finger hugs the handle with no gap and no joint through it. Returns the three bones'
+ * local quaternions.
+ */
+function wrapFinger(rig, ci, c, T, R, opt) {
+  const chain = rig.chains[ci], tip = rig.tip[ci];
+  const rest = [0, 1, 2].map((i) => rig.rest[ci * 3 + i]);
+  const M = [new THREE.Matrix4(), new THREE.Matrix4(), new THREE.Matrix4()], m = new THREE.Matrix4();
+  const P = new THREE.Vector3(), N = new THREE.Vector3(), w = new THREE.Vector3(), X = new THREE.Vector3();
+  const qa = new THREE.Quaternion(), loc = [new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion()];
+  // the hinge (hand space): across the finger's first bone and the palm's normal, signed so + closes toward the palm
+  m.compose(chain[0].position, rest[0], chain[0].scale);
+  const d0 = w.copy(chain[1].position).applyMatrix4(m).sub(P.setFromMatrixPosition(m)).normalize();
+  const H = new THREE.Vector3().crossVectors(d0, rig.palm);
+  if (H.lengthSq() < 1e-8) H.copy(rig.axis);
+  H.normalize();
+  if (X.copy(d0).applyAxisAngle(H, 0.1).sub(d0).dot(rig.palm) < 0) H.negate();
+  const ang = [0, 0, 0];
+  // the chain for these angles: each bone's rest turn, then its bend about H (hand space) at its own joint
+  const pose = (a) => {
+    for (let i = 0; i < 3; i++) {
+      qa.setFromAxisAngle(H, THREE.MathUtils.degToRad(a[i]));
+      // (a turn about the hand-space H, put into the bone's parent frame: parent^-1 * turn * parent * rest)
+      if (i === 0) loc[0].copy(qa).multiply(rest[0]);
+      else { M[i - 1].decompose(N, _qp2, X.set(1, 1, 1)); loc[i].copy(_qp2).invert().multiply(qa).multiply(_qp2).multiply(rest[i]); }
+      m.compose(chain[i].position, loc[i], chain[i].scale);
+      if (i === 0) M[0].copy(m); else M[i].multiplyMatrices(M[i - 1], m);
+    }
+  };
+  const off = (V) => { w.copy(V).sub(c); return w.addScaledVector(T, -w.dot(T)).length(); };
+  // how far bone j is from lying on the surface: its middle and end (the end counts most), well inside costs much more
+  const boneCost = (j) => {
+    P.setFromMatrixPosition(M[j]);
+    N.copy(j < 2 ? chain[j + 1].position : tip).applyMatrix4(M[j]);
+    const Rj = R + opt.bulge * j;
+    let s = 0;
+    for (const [t, wt] of [[0.5, 0.6], [1, 1]]) {
+      const o = off(X.copy(P).lerp(N, t)), e = o - Rj;
+      s += wt * (e >= 0 ? e * e : 30 * e * e);
+    }
+    return s;
+  };
+  // joint by joint from the knuckle
+  for (let j = 0; j < 3; j++) {
+    let best = 0, bc = Infinity;
+    for (let d = opt.least?.[j] ?? 0; d <= opt.most[j]; d += 1) {
+      ang[j] = d; pose(ang);
+      const e = boneCost(j);
+      if (e < bc) { bc = e; best = d; }
+    }
+    ang[j] = best;
+  }
+  // then all together, a degree at a time
+  const total = () => { pose(ang); return boneCost(0) + boneCost(1) + boneCost(2); };
+  let cur = total();
+  for (let round = 0; round < 40; round++) {
+    let moved = false;
+    for (let j = 0; j < 3; j++) for (const s of [1, -1]) {
+      const was = ang[j];
+      ang[j] = THREE.MathUtils.clamp(was + s, opt.least?.[j] ?? 0, opt.most[j]);
+      if (ang[j] === was) continue;
+      const e = total();
+      if (e < cur - 1e-12) { cur = e; moved = true; } else ang[j] = was;
+    }
+    if (!moved) break;
+  }
+  pose(ang);
+  return loc.map((l) => l.clone());
+}
+const _qp2 = new THREE.Quaternion();
+
+/**
+ * A reel knob held in a pinch (grip(..., pinch)): the thumb and index finger curled (PINCH.curl), the knob between the
+ * index finger's pad and the thumb's, the middle, ring and little fingers tucked into the palm (TUCK); the knob's axis runs out of the palm (leaning
  * PINCH.lean toward the fingertips), so the palm faces the reel. Same shape as solveGrip's result (at: the knob's middle),
  * plus knob: its axis and across (from the index finger's pad toward the thumb's), hand space.
  */
@@ -1023,7 +1169,11 @@ function solvePinch(rig, r) {
     }
   }
   th.loc.forEach((l) => q.push(l.clone()));
-  fingers.forEach((f) => f.loc.forEach((l) => q.push(l.clone())));
+  fingers[0].loc.forEach((l) => q.push(l.clone()));
+  // the middle, ring and little fingers tucked in, closed round a thin roll across the palm (a loose fist): none stands out
+  const roll = rig.k.clone().addScaledVector(rig.palm, PALM + TUCK.r).addScaledVector(rig.along, -TUCK.back);
+  const across = X.clone();
+  for (let ci = 2; ci < 5; ci++) q.push(...wrapFinger(rig, ci, roll, across, TUCK.r + FINGER_HALF, { least: TUCK.least, most: TUCK.most, bulge: ROD_WRAP.bulge }));
   return { q, at: C, knob: { axis: kAxis, across: u } };
 }
 
@@ -1052,7 +1202,7 @@ function rodFrame(rig, w = 1) {
 /**
  * A rod hand's thumb or index finger (chain ci) laid along the handle instead of wrapped straight round it: joint by
  * joint, each bone swings so the next joint (or the tip) lands on the line along the handle given by plan
- * (THUMB_LAY, INDEX_LAY: the angle round it from the palm's side toward the top, frame.top, and the bone's axis
+ * (THUMB_LAY: the angle round it from the palm's side toward the top, frame.top, and the bone's axis
  * height over the surface), as far toward the rod's tip (frame.T, hand space) as the bone reaches. In place on p.
  */
 function layAlong(rig, p, frame, r, ci, plan) {

@@ -294,6 +294,11 @@ export class Player {
     }
     _holdT.lerp(SLUNG, st); _holdE.lerp(SLUNG, st);
     this._outerRod.subVectors(_holdE, _holdT);  // the first-person lift (the photoreal fists measure it below)
+    // the rod in front lies along the rod forearm: its tip turned in toward the other hand's side as far as it takes for
+    // the butt to pass out beside the rod hand's hip instead of into the belly (third person, held up, not while
+    // casting nor in a sweep, which keep their own way)
+    const bk = this.real ? ac * (1 - fk) * (1 - sw2) * (1 - st) * (rig && (rig.state === 'charge' || rig.state === 'cast') ? 0 : 1) : 0;
+    if (bk > 0.001) swing += bk * this._buttSwing(pitch, swing, _holdT);
     pitch = pitch + (-1.92 - pitch) * st;   // past vertical: leaning back over the shoulder
     swing = swing + (0.62 - swing) * st;    // diagonal across the back
     if (st > 0.02) { load *= 1 - st; target = st > 0.5 ? null : target; }
@@ -349,6 +354,27 @@ export class Player {
     const to = [k.at[0], k.at[1], k.at[2], k.p, k.s], f = ['x', 'y', 'z', 'p', 's'];
     for (let i = 0; i < 5; i++) { S[f[i]] = spring(S[f[i]], S.v[i], to[i], w, dt); S.v[i] = _sp.v; }
     return S;
+  }
+
+  /**
+   * The turn (rad, <= 0: the tip toward the other hand's side) the rod needs on top of swing for its butt, from the fist
+   * at hold (angler space) back to the end cap, to pass clear of the torso (BUTT_TORSO), up to BUTT_TORSO.most.
+   */
+  _buttSwing(pitch, swing, hold) {
+    const T = BUTT_TORSO, e = _be, sp = this._spineAt;
+    if (!sp) return 0;
+    const inBody = (s) => {
+      _bd.set(0, 0, 1).applyEuler(e.set(pitch, s, 0, this.rodPivot.rotation.order));
+      for (const f of T.at) {
+        _bq.copy(hold).addScaledVector(_bd, -f).sub(sp);
+        if (_bq.y < T.bottom || _bq.y > T.top) continue;
+        const nx = (_bq.x - T.x) / T.half, nz = (_bq.z - T.z) / (_bq.z > T.z ? T.front : T.back);
+        if (nx * nx + nz * nz < 1) return true;
+      }
+      return false;
+    };
+    for (let k = 0; k <= T.most + 1e-6; k += 0.05) if (!inBody(swing - k)) return -k;
+    return -T.most;
   }
 
   /**
@@ -546,6 +572,9 @@ export class Player {
         const d = _cn.length(), R = k.r + BUTT.r;
         if (d >= R) continue;
         if (d > 1e-5) _cn.divideScalar(d); else _cn.set(0, 0, 1);
+        // (the torso: a butt not plainly in front of it goes out past the rod hand's hip, as a butt runs back under the
+        // rod forearm, never across the belly to the other side, where the other arm then has to reach round it)
+        if (k.sx && _cn.z < BUTT.front) _cn.set(RS * Math.max(Math.abs(_cn.x), 0.6), 0.5 * _cn.y, Math.max(_cn.z, 0)).normalize();
         const move = R - d;
         _cn.x /= s;
         _bp.addScaledVector(_cn, move * move);
@@ -1006,18 +1035,20 @@ const OBLIQUE = { rate: 0.55, turn: 0.45, accel: 2.5, gain: 4 };
 const CARRY = [0.21, 0.97, 0.24], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -0.18, CARRY_SWING = 0.12;
 /**
  * The key poses while fishing (third person, standing, and the shadow's; Player._keyPose): at, the rod fist's hold
- * (angler space, m) in front of the belly to the rod hand's side; p and s, the rod's pitch and swing (rad) on top of the
- * rig's. ready (waiting, the bite, landed): the fist at the waist by the rod hand's side, the rod about 33 degrees up and
- * its tip turned out over the water to that side (held straight ahead from the middle of the body it stands up in front
- * of the chest like a flagpole seen from the front or behind), the other hand on the reel knob; retrieve: the same a
- * little higher, winding; fight: the fist a little higher, the rod lowered from the rig's (its pump and the hook set
- * top out about 45 degrees up instead of standing up over the head) and turned out over the water, so from behind it
- * reads as a diagonal out to the side; lift: higher still; cast (charge, cast, present): the fist low in front, the rig's strokes as they are.
+ * (angler space, m) out in front of the belly, near the middle, at the waist, clear of the jacket; p and s, the rod's
+ * pitch and swing (rad) on top of the rig's (s < 0 turns the tip in across the front). As an angler holds it: the reel
+ * under the rod in front of the belly, the rod pointing forward and out with its butt back along the inside of the rod
+ * forearm and past the hip (Player._buttSwing turns it further if the butt would still meet the body), both elbows down
+ * by the sides, so the other hand comes to the knob from its own side, low, and its forearm stays outside the body.
+ * ready (waiting, the bite, landed): the rod about 33 degrees up; retrieve: the same a little higher, winding; fight:
+ * the fist a little higher, the rod lowered from the rig's (its pump and the hook set top out about 45 degrees up instead
+ * of standing up over the head); lift: higher still, the fist to the rod hand's side; cast (charge, cast, present): the
+ * fist low in front, the rig's strokes as they are.
  */
 const KEY = {
-  ready: { at: [0.19, 0.97, 0.3], p: -0.12, s: 0.32 },
-  retrieve: { at: [0.18, 1.02, 0.3], p: -0.06, s: 0.26 },
-  fight: { at: [0.17, 1.03, 0.3], p: 0.3, s: 0.48 },
+  ready: { at: [0.03, 1.05, 0.36], p: 0.02, s: -0.5 },
+  retrieve: { at: [0.03, 1.06, 0.36], p: 0.04, s: -0.45 },
+  fight: { at: [0.04, 1.07, 0.36], p: 0.3, s: -0.4 },
   lift: { at: [0.14, 1.16, 0.3], p: 0, s: -0.04 },
   cast: { at: [0.12, 1.0, 0.3], p: 0, s: 0 },
 };
@@ -1068,9 +1099,19 @@ const ROD_ELBOW_R = 0.6, ROD_TWIST_R = 0.85;
 const ROD_POLE = [0.25, -1, -0.25];
 /**
  * The rod's butt as Player._clearButt keeps it out of the body (rod space, m): from `from` behind the reel seat (the
- * back of the fist) to the end cap at `to`, and its radius with a little room.
+ * back of the fist) to the end cap at `to`, and its radius with a little room; front: how plainly in front of the torso
+ * (the push's forward share) a butt must be to be pushed straight out, else it goes out past the rod hand's hip.
  */
-const BUTT = { from: 0.07, to: 0.37, r: 0.03 };
+const BUTT = { from: 0.07, to: 0.37, r: 0.03, front: 0.35 };
+/** The rod hand's side of the body (angler space x sign): the rod is in the person's left hand, Character.js's +x "right". */
+const RS = 1;
+/**
+ * The torso the rod's butt is turned clear of (Player._buttSwing), from the Spine bone (angler space, m): its middle x
+ * and z, half width, depth in front and behind, bottom and top (each a butt's thickness wider than the jacket); at, the
+ * points tested along the butt (m behind the reel seat); most, the most turn (rad).
+ */
+const BUTT_TORSO = { x: 0.0, z: 0.04, half: 0.225, front: 0.19, back: 0.19, bottom: -0.25, top: 0.3, at: [0.2, 0.28, 0.37], most: 0.8 };
+const _be = new THREE.Euler(), _bd = new THREE.Vector3(), _bq = new THREE.Vector3();
 /**
  * Capsules round the angler's body for the butt (Player._bodyCaps): from bone a (lowered by down, m) to bone b, radius
  * r (m); sx squeezes x (the body's width) so a round capsule fits a torso wider than deep.
@@ -1087,7 +1128,7 @@ const SLUNG = new THREE.Vector3(0.16, 0.98, -0.21);
  * Shoulder (upper-arm bone) to grip, the most each arm is asked to reach (m): a little short of straight; and the least
  * for the rod hand (the arm never folded up with the fist at the shoulder, where the elbow has no steady place).
  */
-const REACH_R = 0.44, REACH_L = 0.44, REACH_R_MIN = 0.16;
+const REACH_R = 0.47, REACH_L = 0.44, REACH_R_MIN = 0.16;
 /** The other arm's most reach to the reel handle's hub (m): the knob goes round it, a crank's length further at most. */
 const REACH_KNOB = 0.52;
 /**
