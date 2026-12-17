@@ -33,7 +33,10 @@ const PRESENT_TIME = 1.5;    // the fish held up in hand after the lift; any key
 const PRESENT_LOAD = 0.12;   // the rod's load while the fish is in hand (the line slack to it)
 const LINE_PER_TURN = 0.7;   // metres of line wound in per turn of the reel handle (drives the crank)
 const MAX_CRANK_TURNS = 2.5; // the drawn crank turns at most this many times a second (the knob hand stays near 4 cm a frame)
-const CAST_BACK = 0.08, CAST_FWD = 0.16, CAST_FWD_PITCH = -0.1, CAST_BACK_EXTRA = 0.25; // the cast stroke
+const CAST_BACK = 0.08, CAST_FWD = 0.22, CAST_FWD_PITCH = -0.1, CAST_BACK_EXTRA = 0.25; // the cast stroke
+// the forward stroke's whip curve (peak, ease in, ease out; see core/motion.js whip): long enough and even enough that
+// the bigger back cast doesn't snap the tip (about 25 cm/frame^2 at most at 30 fps)
+const CAST_WHIP = [0.4, 2, 2.5];
 const CAST_BACK_MAX = -2.5;   // the furthest the back cast takes the rod (rad; -PI/2 is upright, less is behind)
 // charging: rod pitch back, and its swing at full charge (the rod turns about the vertical before it pitches, so with
 // the rod tipped back past upright a negative swing carries the tip out over the rod shoulder)
@@ -661,7 +664,7 @@ export class FishingController {
       const back = Math.max(CAST_BACK_MAX, this._p0 - CAST_BACK_EXTRA);
       let x;
       if (this.timer < CAST_BACK) x = this._p0 + (back - this._p0) * smooth(this.timer / CAST_BACK);
-      else { const u = (this.timer - CAST_BACK) / CAST_FWD; r.stroke = whip(u, 0.3, 2, 3); x = back + (CAST_FWD_PITCH - back) * r.stroke; }
+      else { const u = (this.timer - CAST_BACK) / CAST_FWD; r.stroke = whip(u, ...CAST_WHIP); x = back + (CAST_FWD_PITCH - back) * r.stroke; }
       P.v = (x - P.x) / dt; P.x = x;
     } else if (f && this.timer < YANK_TIME) {
       // the hook set: fast at once, easing into the top

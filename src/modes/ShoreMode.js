@@ -7,10 +7,13 @@ import { DOCK } from '../world/Dock.js';
 import { FishingController } from '../fishing/FishingController.js';
 import { Prompt } from '../ui/Prompt.js';
 import { CRATE_SPOT } from '../world/Ferry.js';
-import { spring, springAngleTo, angleDiff, settleHalfLife } from '../core/motion.js';
+import { spring, springTo, springAngleTo, angleDiff, settleHalfLife } from '../core/motion.js';
 
 /** Starting a cast, the angler turns to where the camera looks: settled in about 0.2 s, never a snap. */
 const CAST_TURN_HL = settleHalfLife(0.2);
+/** The float's place up the line from the caught fish (m): on the line, and once the hand has it; it moves between them
+ * on a spring settled in about 0.3 s, so the float doesn't jump off at the grab. */
+const FLOAT_UP_LINE = 0.45, FLOAT_UP_HAND = 0.9, FLOAT_UP_HL = settleHalfLife(0.3);
 
 /**
  * On-foot mode: walk the island and the dock, fish from the shore.
@@ -40,6 +43,7 @@ export class ShoreMode {
     this._mouth = new THREE.Vector3();   // the caught fish's mouth: where the line ends while it is out of the water
     this._turn = spring(0); // the body's turn toward the camera when a cast starts
     this._turnTo = null;
+    this._floatUp = spring(FLOAT_UP_LINE); // how far up the line the float rides above the caught fish (eased)
     this.fishing = new FishingController({
       scene: game.scene, hud: game.hud, catalog: game.catalog, sfx: game.sfx, progression: game.progression, economy: game.economy,
       gear: () => game.gear,
@@ -248,8 +252,10 @@ export class ShoreMode {
       fsh.swimmer.present?.(dt, this.game.elapsed, rig, {
         hand: p.fishHand, angler: p.object, view: this.game.camera?.position, tip: this._freshTip, splash: fsh.splash, bobber: fsh.bobber,
       });
-      // (in hand the fish is close to the eyes in first person: the float then rides further up, toward the tip)
-      const up = fsh.swimmer.catchPhase === 'grab' || fsh.swimmer.catchPhase === 'hand' ? 0.9 : 0.45;
+      // (in hand the fish is close to the eyes in first person: the float then rides further up, toward the tip; it
+      // eases there from the grab on, instead of starting off at once)
+      const inHand = fsh.swimmer.catchPhase === 'grab' || fsh.swimmer.catchPhase === 'hand';
+      const up = springTo(this._floatUp, inHand ? FLOAT_UP_HAND : FLOAT_UP_LINE, FLOAT_UP_HL, dt);
       fsh.bobber.hookTo?.(fsh.swimmer.catchMouth?.(this._mouth) ?? null, up);
     });
     this.game.hud.fishRig?.(rig);

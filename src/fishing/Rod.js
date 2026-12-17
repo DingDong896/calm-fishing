@@ -16,13 +16,20 @@ const MAX_LOAD = 1.7;
 // Driven by a FishRig (update(dt, force, rig)): how the rig's 0..1 load becomes a pull on the tip.
 const LOAD_GAIN = 1.25;   // rig.load 1 -> this much pull along the line
 const LIFT_LOAD = 0.85;   // the least load while a fish hangs on the line being lifted out
+// the hand-off: from this far through the lift (rig.phase; the lift is 0.7 s) the off hand takes the fish's weight, so
+// over its last ~0.3 s the line's pull eases off and turns to hang straight down from the tip (the line to the held
+// fish runs nearly along the blank: pulled that way the rod would spring straight and then flick back)
+const HAND_FROM = 0.55;
 const WEIGHT = 0.05;      // the blank's own weight (world down)
 const LINE_DIR_FRESH = 0.25; // seconds a line direction from setLineDir() stays in use
+const WHIP_END = 0.85;      // seconds the cast's whip pulse lasts
+const CHARGE_LET_GO = 3;    // 1/s: how fast the charge's load eases off after the release
 
 const _v = new THREE.Vector3(), _r = new THREE.Vector3(), _m = new THREE.Vector3();
 const _n = new THREE.Vector3(), _b = new THREE.Vector3(), _t = new THREE.Vector3();
 const _f = new THREE.Vector3(), _d = new THREE.Vector3(), _tw = new THREE.Vector3();
 const _q = new THREE.Quaternion();
+const DOWN = new THREE.Vector3(0, -1, 0);
 const fired = (rig, name) => !!rig.events && rig.events.includes(name);
 /** Bump 0 -> 1 -> 0 over [a, b] (smooth both ends). */
 const bump = (x, a, b) => (x <= a || x >= b ? 0 : Math.sin(((x - a) / (b - a)) * Math.PI) ** 2);
@@ -279,7 +286,10 @@ export class Rod {
 
     // line pull: rig.load (or the tension, whichever is more) along the line
     let pull = Math.max(rig.load || 0, (rig.tension || 0) * 0.9) * LOAD_GAIN;
-    if (st === 'lift') pull = Math.max(pull, LIFT_LOAD * LOAD_GAIN);
+    // 0 while the fish hangs on the line .. 1 once the off hand holds it (eased, see HAND_FROM)
+    const held = st === 'lift' ? THREE.MathUtils.smoothstep(rig.phase ?? 0, HAND_FROM, 1)
+      : st === 'present' || st === 'landed' ? 1 : 0;
+    if (st === 'lift') pull = Math.max(pull, LIFT_LOAD * LOAD_GAIN * (1 - held));
     // hook set: never unload. Hold what the bite had and decay it slowly while the fight's tension builds
     if (fired(rig, 'hook')) this._hookHold = Math.max(this._hookHold, this.load.length(), 0.9);
     this._hookHold = Math.max(0, this._hookHold - dt * 0.9);
@@ -297,20 +307,24 @@ export class Rod {
         haveDir = true;
       }
     }
+    if (held > 0) { if (haveDir) _d.lerp(DOWN, held).normalize(); else _d.copy(DOWN); haveDir = true; }
     if (haveDir && pull > 0 && st !== 'idle' && st !== 'charge') _f.addScaledVector(_d, pull);
 
     // charging: the float hanging behind loads the rod; release: the forward stroke bends the tip back, then it
     // flexes forward past straight as the line shoots out, and settles (rod-local +y = the tip's back/up side)
-    this._charge += ((st === 'charge' ? (rig.charge ?? rig.phase ?? 0) : 0) - this._charge) * Math.min(1, dt * 8);
+    // (after the release the float's load lets go gently, over the stroke, so the tip doesn't spring at its start)
+    this._charge += ((st === 'charge' ? (rig.charge ?? rig.phase ?? 0) : 0) - this._charge) * Math.min(1, dt * (st === 'charge' ? 8 : CHARGE_LET_GO));
     if (fired(rig, 'release') || (entered && st === 'cast' && this._whipT < 0)) this._whipT = 0;
     _f.applyQuaternion(_q);
     _f.y -= this._charge * 0.45;
     if (this._whipT >= 0) {
       const w = this._whipT;
       // the last flick back (tip lags forward), the forward stroke (tip lags back), then the flex past straight
-      _f.y += -0.3 * bump(w, 0, 0.1) + 1.0 * bump(w, 0.06, 0.24) - 0.45 * bump(w, 0.2, 0.5);
+      // (timed to the controller's stroke: 0.08 s back, 0.22 s forward; the tip lags a little behind the butt, so it
+      // turns over without a snap at the start or the end)
+      _f.y += -0.8 * bump(w, 0, 0.16) + 1.0 * bump(w, 0.1, 0.38) - 0.45 * bump(w, 0.32, 0.8);
       this._whipT += dt;
-      if (this._whipT > 0.55) this._whipT = -1;
+      if (this._whipT > WHIP_END) this._whipT = -1;
     }
     if (hands) _f.add(hands);
 
