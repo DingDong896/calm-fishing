@@ -89,6 +89,8 @@ export class Player {
     this._shR = v(); this._shL = v(); this._gripR = v(); this._gripL = v();
     this._tillerL = v(); this._tillerLd = new THREE.Vector3(0, 0, 1);
     this._rf = { top: v(), axis: v(), fore: null };   // the rod fist's frame this frame (_rodFrame)
+    this._rollFix = 0;                                  // the rod's roll toward where the forearm lines up (_fixRoll)
+    this._knobSt = {}; this._knobArm = null;           // the knob hand's arm (RealAngler.knobReach), kept between frames
     this._armClip = []; this._armEye = []; this._outerOn = false;
     /**
      * The fish-in-hand anchor, on the off hand's palm (see _placeFishHand): the landed fish goes here while it is
@@ -282,7 +284,7 @@ export class Player {
     this._swing = spring(this._swing, this._swingVel, swing, rig ? RIG_W : SWING_W, dt); this._swingVel = _sp.v;
     const pitchAcc = (this._pitchVel - prevPV) / dt, swingAcc = (this._swingVel - prevSV) / dt;
     const rp = this.rodPivot;
-    rp.rotation.set(this._pitch, this._swing, this._fpRoll(fk * (1 - st), sk));
+    rp.rotation.set(this._pitch, this._swing, this._fpRoll(fk * (1 - st), sk) + this._rollFix * (1 - st));
     if (this.real) this._rodHandReal(dt, st, fk);   // the fist reaches for the hold; the rod goes where the fist is
     else rp.position.copy(_holdE);
     rp.updateMatrixWorld(true);
@@ -369,8 +371,16 @@ export class Player {
     const rodDir = _rd.set(0, 0, 1).applyQuaternion(rp.quaternion);
     const steep = smooth01((Math.asin(THREE.MathUtils.clamp(rodDir.y, -1, 1)) - STEEP.from) / (STEEP.to - STEEP.from));
     const obl = (1 - (1 - this._active) * (1 - fk)) * (1 - CAST_SQUARE * this._castUp()) * (1 - STEEP.square * steep);
-    // (eased at a limited rate: the rod turns in the fist gradually, never a snap from one frame to the next)
-    this._oblique = this._oblique === undefined ? obl : this._oblique + THREE.MathUtils.clamp(obl - this._oblique, -OBLIQUE_RATE * dt, OBLIQUE_RATE * dt);
+    // (eased with a limited rate and a gentle start and stop: the rod turns in the fist evenly, never a snap)
+    if (this._oblique === undefined) { this._oblique = obl; this._oblV = 0; }
+    else {
+      // (the rate is kept to what turns the fist on the rod by at most OBLIQUE.turn a second, however fast it turns there)
+      const most = Math.min(OBLIQUE.rate, OBLIQUE.turn / (this.character.rodTurn?.('right', this._oblique) || 0.8));
+      const vw = THREE.MathUtils.clamp((obl - this._oblique) * OBLIQUE.gain, -most, most);
+      this._oblV += THREE.MathUtils.clamp(vw - this._oblV, -OBLIQUE.accel * dt, OBLIQUE.accel * dt);
+      this._oblV = THREE.MathUtils.clamp(this._oblV, -most, most);
+      this._oblique = THREE.MathUtils.clamp(this._oblique + this._oblV * dt, 0, 1);
+    }
     const rf = this._rodFrame(fR, blendOn(R, ON_ROD), this._oblique);
     const rodUp = _ru.set(0, 1, 0).applyQuaternion(rp.quaternion);
     if (R.mode === 'rod') {
@@ -395,6 +405,7 @@ export class Player {
     if (!(R.mode === 'free' && R.done)) c.reach({ right: R.outAt, rightDir: R.outDir, rightFace: { local: rf.top, dir: R.outFace, elbow, twist: ROD_TWIST_R * blendOn(R, ON_ROD), axis: rf.axis, fore: rf.fore } });
     gripLocal(c.socket('right'), _inv, this._gripR, _gd, rf.axis);
     R.record(this._gripR, _gd, dt, gripFace(c.socket('right'), rf.top, _inv, _gf));
+    this._fixRoll(dt, rf, rodDir, R.mode === 'rod' && R.done && st < 0.02);
     // the rod: in the fist, or on its way to or from the sling
     _sp3.copy(_holdE).addScaledVector(this._handOff, 1 - smooth01((st - 0.5) * 2));
     if (R.mode === 'rod') {
@@ -402,6 +413,42 @@ export class Player {
       rp.position.lerpVectors(_sp3, this._gripR, k);
       if (k >= 1) this._handOff.copy(this._gripR).sub(_holdE);
     } else rp.position.copy(_sp3);
+  }
+
+  /**
+   * The rod's roll about its own axis, left to the arm: the forearm can only come in from a cone round the line from the
+   * shoulder to the wrist (how bent the elbow is: the hold's distance from the shoulder), and the fist on the rod wants it
+   * from one way (rf.fore). Where that way is off the cone (as in the eye's raised hold, or the low carry), the rod is
+   * rolled about its axis, fist and all, the least that brings the way onto the cone (the wrist straight, the reel turned a
+   * little way round the rod); within ROLL_FIX, eased. Worked out after this frame's reach, for the next frame.
+   */
+  _fixRoll(dt, rf, rodDir, on) {
+    let want = 0;
+    if (on && rf.fore) {
+      const c = this.character, s = c._side.right, hd = c.bones[s + 'Hand'], lo = c.bones[s + 'ForeArm'];
+      if (!this._armLen) this._armLen = [this._shR.distanceTo(_fa3.setFromMatrixPosition(lo.matrixWorld).applyMatrix4(_inv)), lo.position.length() * lo.getWorldScale(_fb3).x];
+      const [a, b] = this._armLen;
+      const d = _fa3.setFromMatrixPosition(hd.matrixWorld).applyMatrix4(_inv).sub(this._shR), dl = d.length();
+      d.divideScalar(dl);
+      const B = Math.acos(THREE.MathUtils.clamp((b * b + dl * dl - a * a) / (2 * b * dl), -1, 1));   // the cone's angle
+      const fw = _fb3.copy(rf.fore).transformDirection(hd.matrixWorld).transformDirection(_inv);
+      const ca = rodDir.dot(d), ct = rodDir.dot(fw), sa = Math.sqrt(Math.max(0, 1 - ca * ca)), st2 = Math.sqrt(Math.max(0, 1 - ct * ct));
+      want = this._rollFix;
+      if (sa > 0.05 && st2 > 0.05) {
+        d.addScaledVector(rodDir, -ca).normalize(); fw.addScaledVector(rodDir, -ct).normalize();
+        const f0 = Math.atan2(rodDir.dot(_fc3.crossVectors(d, fw)), d.dot(fw));   // the fist's way round the rod from the line's
+        // (only what is off the cone by more than ROLL_FIX.band: small changes, as breathing, leave the roll where it is)
+        const now = Math.acos(THREE.MathUtils.clamp(ca * ct + sa * st2 * Math.cos(f0), -1, 1));
+        const aim = THREE.MathUtils.clamp(now, B - ROLL_FIX.band, B + ROLL_FIX.band);
+        const k = (Math.cos(aim) - ca * ct) / (sa * st2);
+        const f1 = k >= 1 ? 0 : k <= -1 ? Math.PI : Math.acos(k);
+        const wrap = (x) => Math.atan2(Math.sin(x), Math.cos(x));
+        const r1 = wrap(f1 - f0), r2 = wrap(-f1 - f0);
+        const most = lerp(ROLL_FIX.most, ROLL_FIX.mostFp, this._fpK);   // (first person: the reel kept where the eye sees it)
+        want = THREE.MathUtils.clamp(this._rollFix + (Math.abs(r1) < Math.abs(r2) ? r1 : r2), -most, most);
+      }
+    }
+    this._rollFix += THREE.MathUtils.clamp(want - this._rollFix, -ROLL_FIX.rate * dt, ROLL_FIX.rate * dt);
   }
 
   /**
@@ -537,7 +584,7 @@ export class Player {
     c.grip('left', this._gripR0(gm), gm === 'knob');   // the reel knob: thumb, index and middle round it
     const fL = c.gripFrame('left');
     // free: the clip's own arm; in first person it is drawn back to hang by the side, out of the view (_leftLive)
-    if (!(m === 'free' && L.done && !this._sideRest)) c.reach({ left: L.outAt, leftDir: L.outDir, leftFace: { local: fL.top, dir: L.outFace, elbow: ROD_ELBOW * blendOn(L, ON_ROD), twist: ROD_TWIST * blendOn(L, ON_ROD) } });
+    if (!(m === 'free' && L.done && !this._sideRest)) c.reach({ left: L.outAt, leftDir: L.outDir, leftFace: this._armL(L, { local: fL.top, dir: L.outFace }) });
     gripLocal(c.socket('left'), _inv, this._gripL, _gd);
     L.record(this._gripL, _gd, dt, gripFace(c.socket('left'), fL.top, _inv, _gf));
     if (this.axeHeld?.visible) {
@@ -552,6 +599,19 @@ export class Player {
     }
     if (this._outerOn) this._outerHold();
     this._placeFishHand();
+  }
+
+  /**
+   * The other hand's arm for reach() (into face): on the rod's grips the elbow is drawn toward where the forearm runs on
+   * straight and the forearm takes part of the fist's roll (ROD_ELBOW, ROD_TWIST); on the reel knob all the way, with the
+   * forearm's way from knobReach (KNOB_ELBOW, KNOB_TWIST); eased between as the hand moves from one grip to another.
+   */
+  _armL(L, face) {
+    const r = blendOn(L, ON_ROD), k = this._knobArm ? blendOn(L, ON_KNOB) : 0;
+    face.elbow = ROD_ELBOW * r + KNOB_ELBOW * k;
+    face.twist = ROD_TWIST * r + KNOB_TWIST * k;
+    face.fore = k > 0.001 ? _kf.copy(this._knobArm.along).lerp(this._knobArm.fore, k).normalize() : null;
+    return face;
   }
 
   /** What the other hand wants to hold now: 'knob' | 'grip' (rear or fore) | 'fish' | 'tiller' | 'free'. */
@@ -603,11 +663,15 @@ export class Player {
   _leftLive(m, out, dir, face) {
     const rp = this.rodPivot, tip = this.character.gripFrame?.('left').tip ?? 1;
     this._sideRest = false;
+    if (m !== 'knob') this._knobSt.theta = undefined;   // (the elbow's place is found afresh next time)
     if (m === 'knob' && this.rod.handle) {
       const knob = this._knob();
       knob.getWorldPosition(out).applyMatrix4(_inv);
-      dir.set(1, 0, 0).transformDirection(knob.matrixWorld).transformDirection(_inv);
-      turnedFace(this._clipLd, this._clipLf, dir, face);   // the pinch: the clip's own hand, turned onto the knob
+      dir.set(1, 0, 0).transformDirection(knob.matrixWorld).transformDirection(_inv);   // toward the reel
+      // the pinch: the palm toward the reel, the forearm in from below and behind, the wrist straight (RealAngler.knobReach)
+      const k = this.character.knobReach?.('left', out, dir, KNOB_R, this._knobSt);
+      if (k) { dir.copy(k.dir); face.copy(k.face); this._knobArm = k; }
+      else turnedFace(this._clipLd, this._clipLf, dir, face);
       return;
     }
     if (m === 'rear' || m === 'fore' || m === 'knob') {
@@ -690,7 +754,7 @@ export class Player {
     if (!(L.mode === 'free' && L.done)) {   // (free: the clip's own arm, as third person shows it)
       const k = L.done ? 1 : ease(L.s);
       this._outerOff(L.from, shift, _oa); this._outerOff(L.mode, shift, _ob);
-      c.reach({ left: _lt.copy(L.outAt).add(_oa.lerp(_ob, k)), leftDir: L.outDir, leftFace: { local: c.gripFrame('left').top, dir: L.outFace, elbow: ROD_ELBOW * blendOn(L, ON_ROD), twist: ROD_TWIST * blendOn(L, ON_ROD), pose: 'outer' } });
+      c.reach({ left: _lt.copy(L.outAt).add(_oa.lerp(_ob, k)), leftDir: L.outDir, leftFace: this._armL(L, { local: c.gripFrame('left').top, dir: L.outFace, pose: 'outer' }) });
     }
     c.captureOuterPose();
     loadArms(this._arms, this._armEye);
@@ -875,12 +939,22 @@ const OUTER_HOLD = true;
  * the cast clip's times (s) at the top of the wind-up and when the whip has brought the hand back down.
  */
 const CAST_UP = [0.1, 0.24, -0.06], CAST_WIND = 0.45, CAST_DOWN = 0.8;
+/**
+ * The rod's roll toward where the forearm lines up with the fist (Player._fixRoll): the most either way (rad; first person
+ * less, so the reel stays about where the eye sees it), the fastest (rad/s: under 1 degree a frame at 30 fps), and how far
+ * off its cone the forearm's way is left before the roll moves (rad).
+ */
+const ROLL_FIX = { most: 0.45, mostFp: 0.3, rate: 0.45, band: 0.1 };
 /** How much of the diagonal rod grip gives way to the square one at the top of the cast's wind-up (the wrist cocks back). */
 const CAST_SQUARE = 0.8;
 /** The rod's rise (rad above level) over which the diagonal grip gives way (by `square`) to the square one. */
 const STEEP = { from: 0.66, to: 0.85, square: 0.8 };
-/** How fast (share of the whole change, per second) the rod fist goes between its square and diagonal grips. */
-const OBLIQUE_RATE = 0.7;
+/**
+ * How the rod fist goes between its square and diagonal grips: at most `rate` of the whole change a second, and never so
+ * fast the rod turns in the fist more than `turn` (rad/s: under 1 degree a frame at 30 fps), getting up to speed at
+ * `accel` a second per second, and slowing in to the end at `gain` (per second, of what is left).
+ */
+const OBLIQUE = { rate: 0.55, turn: 0.45, accel: 2.5, gain: 4 };
 /**
  * The one-hand carry (angler space, m): standing, the fist beside the hip a little forward, the arm hanging easy with
  * the elbow soft; seated (and the first-person eye's base) the fist over the lap. The rod's carry angle (rad, third
@@ -906,6 +980,8 @@ const SIDE_Z = 0.03, SIDE_HOLD = 0.8;
  * and the forearm takes this share of the fist's roll about it (the rest stays in the wrist).
  */
 const ON_ROD = new Set(['rod', 'rear', 'fore']), ROD_ELBOW = 0.6, ROD_TWIST = 0.65;
+/** The reel knob's pinch (RealAngler.knobReach): the elbow all the way to the straight wrist, most of the roll in the forearm. */
+const ON_KNOB = new Set(['knob']), KNOB_ELBOW = 1, KNOB_TWIST = 0.85;
 /**
  * The rod fist's elbow and roll (as ROD_ELBOW, ROD_TWIST): the forearm runs on nearly in line with the wrist, the butt
  * along it (rodFrame), and it takes most of the fist's roll, so the wrist itself hardly twists.
@@ -1028,7 +1104,7 @@ const _rd = new THREE.Vector3(), _gd = new THREE.Vector3(), _lw = new THREE.Vect
 const _lt = new THREE.Vector3(), _ltd = new THREE.Vector3(), _lt2 = new THREE.Vector3(), _ltd2 = new THREE.Vector3();
 const _fw = new THREE.Vector3(), _rt = new THREE.Vector3(), _go = new THREE.Vector3(), _gs = new THREE.Vector3();
 const _oa = new THREE.Vector3(), _ob = new THREE.Vector3(), _fx = new THREE.Vector3(), _fy = new THREE.Vector3(), _fz = new THREE.Vector3();
-const _q2 = new THREE.Quaternion();
+const _q2 = new THREE.Quaternion(), _kf = new THREE.Vector3(), _fa3 = new THREE.Vector3(), _fb3 = new THREE.Vector3(), _fc3 = new THREE.Vector3();
 
 const ease = (s) => s * s * (3 - 2 * s);
 const lerp = (a, b, k) => a + (b - a) * k;

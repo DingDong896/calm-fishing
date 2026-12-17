@@ -77,6 +77,13 @@ const ONCE = new Set(['cast', 'chop']);
 const LOOK = { yaw: 1.2, up: 0.6, down: 0.7 };
 /** The most a held hand's roll on the forearm is followed round (rad, either way), see _solveArm's twist. */
 const TWIST_MOST = 1.3 * Math.PI;
+/**
+ * A hand on a reel's knob (knobReach): pole, where the elbow would rather be (root space for the person's left arm: out,
+ * down, back; mirrored for the right); keep, how much that weighs against the hand lining up (per radian of tilt left over);
+ * step, the most the elbow's place goes round in a frame (rad); tilt, how far the knob may lean in the pinch before the
+ * wrist bends (rad).
+ */
+const KNOB_ARM = { pole: [0.35, -1, -0.45], keep: 0.25, step: 0.06, tilt: 0.35 };
 /** A forearm wound round past half a turn unwinds (`step` rad a frame) once the wanted roll is within `within` (rad). */
 const UNWIND = { within: 0.6 * Math.PI, step: 0.08 };
 
@@ -89,6 +96,10 @@ const _T = new THREE.Vector3(), _Tw = new THREE.Vector3(), _P = new THREE.Vector
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _q = new THREE.Quaternion(), _qp = new THREE.Quaternion();
 const _qw = new THREE.Quaternion(), _y = new THREE.Vector3(), _c = new THREE.Vector3(), _dir = new THREE.Vector3(), _F = new THREE.Vector3();
 const _V = new THREE.Vector3(), _M = new THREE.Matrix4(), _M2 = new THREE.Matrix4();
+const _kK = new THREE.Vector3(), _kT = new THREE.Vector3(), _kO = new THREE.Vector3(), _kP = new THREE.Vector3(), _kW = new THREE.Vector3();
+const _kv = new THREE.Vector3(), _kd = new THREE.Vector3(), _kc = new THREE.Vector3(), _kr = new THREE.Vector3(), _ku = new THREE.Vector3();
+const _kn = new THREE.Vector3(), _kE = new THREE.Vector3(), _kf = new THREE.Vector3(), _kx = new THREE.Vector3();
+const _kQ = new THREE.Quaternion(), _kq = new THREE.Quaternion();
 
 export class RealAngler {
   constructor({ hands = 'anatomical' } = {}) {
@@ -198,17 +209,131 @@ export class RealAngler {
    * at right angles to axis). In the hand bone's space: fore, the way the forearm runs (elbow to wrist) for a rod
    * hand's wrist, a little bent toward the little finger (reach's face.fore). tip is always +1 (axis is the tip's way).
    * w (0..1): how much of the diagonal grip (0: square across the fist, as a carried rod hangs from a lowered arm);
-   * give grip() the same as its oblique.
+   * give grip() the same as its oblique. The frame eases on smoothly between the fist poses' steps (ROD_STEPS), so a
+   * changing w turns the rod in the fist evenly (the fingers take each step's pose as it comes).
    */
   rodFrame(hand, w = 1) {
     const s = hand === 'Left' || hand === 'Right' ? hand : this._side[hand];
-    const h = this._hands[s], i = Math.round(THREE.MathUtils.clamp(w, 0, 1) * ROD_STEPS);
-    return h.rods[i] || (h.rods[i] = rodFrame(h.rig, i / ROD_STEPS));
+    const h = this._hands[s], x = THREE.MathUtils.clamp(w, 0, 1) * ROD_STEPS, i = Math.floor(x), t = x - i;
+    const a = this._rodStep(h, i);
+    if (t < 1e-4 || i >= ROD_STEPS) return a;
+    const b = this._rodStep(h, i + 1), o = h.rodMix || (h.rodMix = { top: new THREE.Vector3(), axis: new THREE.Vector3(), fore: new THREE.Vector3(), tip: 1 });
+    o.top.lerpVectors(a.top, b.top, t).normalize();
+    o.axis.lerpVectors(a.axis, b.axis, t).normalize();
+    o.fore.lerpVectors(a.fore, b.fore, t).normalize();
+    o.top.addScaledVector(o.axis, -o.top.dot(o.axis)).normalize();
+    return o;
+  }
+
+  /**
+   * The rod grip's frame (and fist pose) at step i of ROD_STEPS. All the steps are worked out together the first time, and
+   * the thumb's side (top) is evened out over the neighbouring steps: it is measured off the closed fingers, whose fit round
+   * the handle goes in small jumps, and the rod would otherwise turn in the fist unevenly as the grip changes.
+   */
+  _rodStep(h, i) {
+    if (!h.rods.length) {
+      const raw = [];
+      for (let j = 0; j <= ROD_STEPS; j++) raw.push(rodFrame(h.rig, j / ROD_STEPS));
+      h.rods = raw.map((r, j) => {
+        const top = new THREE.Vector3();
+        for (let k = Math.max(0, j - 2); k <= Math.min(ROD_STEPS, j + 2); k++) top.add(raw[k].top);
+        top.addScaledVector(r.axis, -top.dot(r.axis)).normalize();
+        return { ...r, top };
+      });
+      // how fast the fist turns on the rod as w changes (rad per unit of w), from each step to the next
+      const qOf = (r) => new THREE.Quaternion().setFromRotationMatrix(_M.makeBasis(r.axis, r.top, _V.crossVectors(r.axis, r.top)));
+      h.rodTurn = h.rods.slice(0, -1).map((r, j) => qOf(r).angleTo(qOf(h.rods[j + 1])) * ROD_STEPS);
+    }
+    return h.rods[i];
+  }
+
+  /** How fast the rod hand's fist turns on the rod (rad per unit of rodFrame's w) about a share w of the diagonal grip. */
+  rodTurn(hand, w) {
+    const s = hand === 'Left' || hand === 'Right' ? hand : this._side[hand], h = this._hands[s];
+    this._rodStep(h, 0);
+    const i = THREE.MathUtils.clamp(Math.floor(THREE.MathUtils.clamp(w, 0, 1) * ROD_STEPS), 0, ROD_STEPS - 1);
+    return Math.max(h.rodTurn[i], h.rodTurn[Math.max(0, i - 1)], h.rodTurn[Math.min(ROD_STEPS - 1, i + 1)]);
+  }
+
+  /**
+   * A hand on a reel's knob (grip(hand, r, true): the pinch) with its wrist straight. at: the knob's middle, axis: its way
+   * from the knob toward the reel (both root space); the palm faces that way. The elbow goes round the shoulder-to-wrist
+   * line to where the forearm lets the straight hand line up best with the knob, low and back by the side (KNOB_ARM);
+   * the hand is then the forearm's own way on (no bend), rolled about it until the knob's axis is as near its own as it
+   * gets, and what is left over beyond KNOB_ARM.tilt the wrist bends. st: kept per hand from frame to frame (the elbow's
+   * place eases round). Returns, for reach(): dir and face (root space; the grip bone's +y and gripFrame top, as for any
+   * grip) and fore (hand space: the forearm's way, for face.fore; along: the hand's own line, reach's default for it).
+   */
+  knobReach(hand, at, axis, r, st) {
+    const s = hand === 'Left' || hand === 'Right' ? hand : this._side[hand];
+    const b = this.bones, up = b[`${s}Arm`], lo = b[`${s}ForeArm`], hd = b[`${s}Hand`], grip = b[`${s}HandGrip`];
+    const h = this._hands[s], kn = gripPose(h.rig, r, true).knob;
+    if (!h.knob) {   // the frame in hand space: the forearm's way on a straight wrist, the grip's +y and its thumb side
+      const ax = hd.position.clone().normalize();
+      h.knob = { fore: ax.applyQuaternion(this._restHand[s].clone().invert()).normalize(),
+        g: new THREE.Vector3(0, 1, 0).applyQuaternion(grip.quaternion), top: h.frame.top.clone().applyQuaternion(grip.quaternion) };
+    }
+    this.root.updateWorldMatrix(true, true);
+    const F = h.knob, K = _kK.copy(axis).transformDirection(this.root.matrixWorld);
+    const T = _kT.copy(at).applyMatrix4(this.root.matrixWorld);
+    up.getWorldPosition(_S); lo.getWorldPosition(_E); hd.getWorldPosition(_W); grip.getWorldPosition(_G);
+    const a = _S.distanceTo(_E), bl = _E.distanceTo(_W);
+    const Q = hd.getWorldQuaternion(_kQ);
+    const off = _kO.copy(_G).sub(_W).applyQuaternion(_kq.copy(Q).invert());   // the knob's middle from the wrist, hand frame
+    const sx = s === 'Left' ? 1 : -1;
+    const want = _kP.set(KNOB_ARM.pole[0] * sx, KNOB_ARM.pole[1], KNOB_ARM.pole[2]).transformDirection(this.root.matrixWorld);
+    const cone = Math.acos(THREE.MathUtils.clamp(F.fore.dot(kn.axis), -1, 1));   // forearm to knob axis on a straight wrist
+    const W = _kW.copy(T).sub(_kv.copy(off).applyQuaternion(Q));
+    let th = st.theta ?? 0;
+    for (let it = 0; it < 3; it++) {
+      const d = _kd.copy(W).sub(_S), dist = THREE.MathUtils.clamp(d.length(), Math.abs(a - bl) + 1e-4, a + bl - 1e-4);
+      d.normalize();
+      const cA = THREE.MathUtils.clamp((a * a + dist * dist - bl * bl) / (2 * a * dist), -1, 1), sA = Math.sqrt(1 - cA * cA);
+      const C0 = _kc.copy(_S).addScaledVector(d, cA * a), Wr = _kr.copy(_S).addScaledVector(d, dist);
+      const u = _ku.copy(want).addScaledVector(d, -want.dot(d)).normalize(), v = _kn.crossVectors(d, u);
+      const elbowAt = (t, out) => out.copy(C0).addScaledVector(u, a * sA * Math.cos(t)).addScaledVector(v, a * sA * Math.sin(t));
+      const tiltAt = (t) => { elbowAt(t, _kE); _kf.copy(Wr).sub(_kE).normalize(); return Math.abs(Math.acos(THREE.MathUtils.clamp(_kf.dot(K), -1, 1)) - cone); };
+      if (it === 0) {   // the elbow's place round the line: least left-over tilt, not far from low and back
+        let best = th, bc = Infinity;
+        for (let i = 0; i < 36; i++) {
+          const t = -Math.PI + (i / 36) * 2 * Math.PI;
+          const cost = tiltAt(t) + KNOB_ARM.keep * (1 - Math.cos(t));
+          if (cost < bc) { bc = cost; best = t; }
+        }
+        let dt = Math.atan2(Math.sin(best - th), Math.cos(best - th));
+        if (st.theta === undefined) dt = best - th;
+        else dt = THREE.MathUtils.clamp(dt, -KNOB_ARM.step, KNOB_ARM.step);
+        th += dt;
+      }
+      const f = _kf.copy(Wr).sub(elbowAt(th, _kE)).normalize();
+      // the hand straight on from the forearm, then rolled about it so the knob's axis comes nearest its own
+      Q.premultiply(_kq.setFromUnitVectors(_kv.copy(F.fore).applyQuaternion(Q), f));
+      const ka = _kv.copy(kn.axis).applyQuaternion(Q);
+      ka.addScaledVector(f, -ka.dot(f)); _ku.copy(K).addScaledVector(f, -K.dot(f));
+      if (ka.lengthSq() > 1e-8 && _ku.lengthSq() > 1e-8) {
+        const ang = Math.atan2(f.dot(_kx.crossVectors(ka, _ku)), ka.dot(_ku));
+        Q.premultiply(_kq.setFromAxisAngle(f, ang));
+      }
+      // what is still off beyond the knob's give in the fingers, the wrist takes
+      const kw = _kv.copy(kn.axis).applyQuaternion(Q), left = Math.acos(THREE.MathUtils.clamp(kw.dot(K), -1, 1));
+      if (left > KNOB_ARM.tilt) {
+        _ku.crossVectors(kw, K);
+        if (_ku.lengthSq() > 1e-10) Q.premultiply(_kq.setFromAxisAngle(_ku.normalize(), left - KNOB_ARM.tilt));
+      }
+      W.copy(T).sub(_kv.copy(off).applyQuaternion(Q));
+    }
+    st.theta = th;
+    this.root.getWorldQuaternion(_kq).invert();
+    const R = st.out || (st.out = { dir: new THREE.Vector3(), face: new THREE.Vector3(), fore: F.fore, along: h.rig.along });
+    R.dir.copy(F.g).applyQuaternion(Q).applyQuaternion(_kq);
+    R.face.copy(F.top).applyQuaternion(Q).applyQuaternion(_kq);
+    return R;
   }
 
   _poseHands(k) {
     for (const s in this._hands) {
-      const h = this._hands[s], pose = gripPose(h.rig, h.want, h.pinch, this._running, h.thumb ? this.rodFrame(s, h.oblique) : null);
+      const h = this._hands[s], step = h.thumb ? this._rodStep(h, Math.round(THREE.MathUtils.clamp(h.oblique, 0, 1) * ROD_STEPS)) : null;
+      const pose = gripPose(h.rig, h.want, h.pinch, this._running, step);
       const t = h.fresh ? 1 : k;
       h.fresh = false;
       h.rig.list.forEach((b, i) => { h.q[i].slerp(pose.q[i], t); b.quaternion.copy(h.q[i]); });
@@ -633,7 +758,12 @@ const FINGER_HALF = 0.009; // half a finger's thickness
 const RELAX = 0.42;        // an empty hand: this far from straight toward a loose fist
 const RELAX_R = 0.016;     // ... the fist it leans toward
 const RUN_FIST = 0.7;      // running: a looser fist, further closed
-const PINCH_SHIFT = 0.018; // a pinched knob sits this far toward the index finger from the palm's middle
+/**
+ * A pinched reel knob (solvePinch): each finger's joints all curl this far (degrees, index to little finger), loosely
+ * closed with the index finger in front; the knob is held between the index finger's pad (this far from its last joint
+ * toward the tip, 0..1) and the thumb's, its axis out of the palm, leaning this far (degrees) toward the fingertips.
+ */
+const PINCH = { curl: [0, 50, 56, 64, 70], at: 0.6, lean: 10 };
 /**
  * A rod hand (layAlong): where the thumb's and the index finger's next joints and tip go, as [angle round the handle
  * (degrees, from the palm's side toward the top), the bone's axis this far out from the surface (m)], each as far
@@ -702,10 +832,7 @@ function gripPose(rig, r, pinch = false, running = false, along = null) {
     const k = running ? RUN_FIST : RELAX;
     p = { q: rig.rest.map((q, i) => q.clone().slerp(fist.q[i], k)), at: rig.grip0.clone() };
   } else if (pinch) {
-    // the knob sits between the thumb and the first two fingers, toward the index side of the palm
-    p = solveGrip(rig, r, PINCH_SHIFT);
-    const loose = solveGrip(rig, RELAX_R);
-    for (let i = 9; i < 15; i++) p.q[i] = rig.rest[i].clone().slerp(loose.q[i], 0.8);   // ring and little finger
+    p = solvePinch(rig, r);   // the knob between the thumb's pad and the index finger's side, the palm facing it
   } else if (along) {   // a rod hand (rodFrame): the diagonal grip, the thumb along the top, the index finger forward
     p = solveRod(rig, r, along.T, along.back);
     layAlong(rig, p, along, r, 0, THUMB_LAY); layAlong(rig, p, along, r, 1, INDEX_LAY);
@@ -762,6 +889,67 @@ function solveRod(rig, r, T, back) {
     loc.forEach((l) => q.push(l.clone()));
   });
   return { q, at: c };
+}
+
+/**
+ * A reel knob held in a pinch (grip(..., pinch)): the fingers loosely closed, every joint of a finger curled the same
+ * (PINCH.curl), the knob between the index finger's pad and the thumb's; the knob's axis runs out of the palm (leaning
+ * PINCH.lean toward the fingertips), so the palm faces the reel. Same shape as solveGrip's result (at: the knob's middle),
+ * plus knob: its axis and across (from the index finger's pad toward the thumb's), hand space.
+ */
+function solvePinch(rig, r) {
+  const { chains, tip } = rig, H = rig.axis;
+  const A = rig.along.clone().normalize();
+  const X = rig.toIndex.clone().addScaledVector(A, -rig.toIndex.dot(A)).normalize();
+  const N = rig.palm.clone().addScaledVector(A, -rig.palm.dot(A)).addScaledVector(X, -rig.palm.dot(X)).normalize();
+  const start = solveGrip(rig, r);   // the thumb starts from the straight grip's (round the handle's near side)
+  const q = [], rot = new THREE.Quaternion(), v = new THREE.Vector3(), w = new THREE.Vector3(), pq = new THREE.Quaternion();
+  const chainPose = (ci, from) => {
+    const chain = chains[ci], loc = from.map((x) => x.clone());
+    const M = [new THREE.Matrix4(), new THREE.Matrix4(), new THREE.Matrix4()];
+    const build = () => { for (let i = 0; i < 3; i++) { _m.compose(chain[i].position, loc[i], chain[i].scale); if (i === 0) M[0].copy(_m); else M[i].multiplyMatrices(M[i - 1], _m); } };
+    const turn = (j, sw) => {   // turn bone j by sw (hand space) about its own joint
+      if (j > 0) M[j - 1].decompose(_v2, pq, _v3.set(1, 1, 1)); else pq.identity();
+      loc[j] = pq.clone().invert().multiply(sw).multiply(pq).multiply(loc[j]);
+      build();
+    };
+    build();
+    return { loc, M, turn, end: (j) => (j < 3 ? new THREE.Vector3().setFromMatrixPosition(M[j]) : tip[ci].clone().applyMatrix4(M[2])) };
+  };
+  // the fingers: each joint curled the same, about the knuckle line toward the palm's side
+  const fingers = [];
+  for (let ci = 1; ci < 5; ci++) {
+    const f = chainPose(ci, rig.rest.slice(ci * 3, ci * 3 + 3));
+    for (let j = 0; j < 3; j++) {
+      const P = f.end(j);
+      v.copy(f.end(j + 1)).sub(P);
+      rot.setFromAxisAngle(H, 0.05);
+      const sg = w.copy(v).applyQuaternion(rot).sub(v).dot(rig.palm) >= 0 ? 1 : -1;
+      f.turn(j, rot.setFromAxisAngle(H, sg * THREE.MathUtils.degToRad(PINCH.curl[ci])));
+    }
+    fingers.push(f);
+  }
+  // the knob's middle: off the index finger's tip pad toward where the thumb's tip would close, across the knob's axis
+  const lean = THREE.MathUtils.degToRad(PINCH.lean);
+  const kAxis = N.clone().multiplyScalar(Math.cos(lean)).addScaledVector(A, Math.sin(lean)).normalize();
+  const ix = fingers[0], th = chainPose(0, start.q.slice(0, 3));
+  const pad = ix.end(2).lerp(ix.end(3), PINCH.at);
+  const u = th.end(3).sub(pad); u.addScaledVector(kAxis, -u.dot(kAxis)).normalize();
+  const C = pad.addScaledVector(u, FINGER_HALF + r);
+  // the thumb: its tip brought onto the knob's far side (a few rounds of turning each bone toward it, tip first)
+  const Pt = C.clone().addScaledVector(u, r + 0.6 * FINGER_HALF);
+  for (let it = 0; it < 10; it++) {
+    for (let j = 2; j >= 0; j--) {
+      const P = th.end(j);
+      const sw = rot.setFromUnitVectors(v.copy(th.end(3)).sub(P).normalize(), w.copy(Pt).sub(P).normalize());
+      const a = 2 * Math.acos(Math.min(1, Math.abs(sw.w))), most = j === 0 ? 0.15 : 0.4;
+      if (a > most) sw.slerp(pq.identity(), 1 - most / a);
+      th.turn(j, sw.clone());
+    }
+  }
+  th.loc.forEach((l) => q.push(l.clone()));
+  fingers.forEach((f) => f.loc.forEach((l) => q.push(l.clone())));
+  return { q, at: C, knob: { axis: kAxis, across: u } };
 }
 
 /**
