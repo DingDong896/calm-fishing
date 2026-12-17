@@ -12,6 +12,7 @@ import { HullFloat, trimAt, steer } from '../physics/BoatPhysics.js';
 import { Wake } from '../fx/Wake.js';
 import { Spray } from '../fx/Spray.js';
 import { inJettyFootprint } from '../world/pineIsle.js';
+import { BoatAudio } from '../audio/BoatAudio.js';
 
 const DEFAULT_STATS = { speed: 6.5, turn: 1, reverse: 2.2 }; // the starter skiff
 const BOARD_RANGE = 3.2;   // how close you must stand to climb in
@@ -53,6 +54,9 @@ export class BoatMode {
     this.spray = new Spray(game.scene, { max: 480, size: 0.024, drag: 0.8, life: 1.1, opacity: 0.85, stretch: 0.04, maxLength: 0.35, soft: 0.4 });
     this.mist = new Spray(game.scene, { max: 120, size: 0.3, drag: 2.5, life: 0.8, opacity: 0.32, stretch: 0.1, maxLength: 0.8, sheet: 1, soft: 0.7 });
     this._sprayAcc = 0;
+    // motor, water along the hull, laps and slaps (audio/BoatAudio.js)
+    this.audio = new BoatAudio(game.sfx);
+    this._heave = 0; this._swell = 0.5; this._slapSnd = 0; this._engineIdle = 0; this._throttle = 0;
     this.beached = false; this.sliding = false; this.pushing = 0;
     this.boat = null;
     this.setBoat(game.boats?.equippedBoat || null);
@@ -102,6 +106,7 @@ export class BoatMode {
     s.rig.yaw = this.heading;
     s.rig.distance = Math.max(s.rig.distance, 7);
     this.zone = null;
+    this._engineIdle = 0; // the motor starts when you sit down
   }
 
   exit() {
@@ -163,6 +168,7 @@ export class BoatMode {
     this._sail(dt, throttle, turn);
     this._pose(dt, t);
     this._spray(dt, t);
+    this._sound(dt, throttle, true);
     const u = this.boat.userData;
     u.drive?.(dt, throttle, turn); // the photoreal skiff spins its prop and swings the tiller
 
@@ -273,6 +279,7 @@ export class BoatMode {
     this._sail(dt, 0, 0); // glide to a stop
     this._pose(dt, t);
     this._spray(dt, t);
+    this._sound(dt, 0, false); // standing up: the motor is switched off
     u.drive?.(dt, 0, 0);
 
     // stand on the deck, carried by the boat as it bobs
@@ -337,7 +344,7 @@ export class BoatMode {
     if (!hardStop && (this.sliding || (blocked && this.speed > 2.2 && heightAt(bx, bz) < 1.2))) {
       if (!this.sliding) {
         this.sliding = true; this.side = 0; this.yawRate = 0;
-        this.splash.burst(_v.set(bx, 0, bz), 16, 0.9); this.game.sfx.splash(0.6); this.game.sfx.thud?.(0.5);
+        this.splash.burst(_v.set(bx, 0, bz), 16, 0.9); this.audio.beach(this.speed);
         this.float.kick(0.35, 0.45, (Math.random() - 0.5) * 0.2); // the keel hits the sand: bow jolts up
       }
       this.speed = Math.max(0, this.speed - dt * (3 + Math.max(0, heightAt(nx, nz) + 0.6) * 9)); // sand drags it to a stop
@@ -354,7 +361,8 @@ export class BoatMode {
     }
     if (blocked) {
       const hit = Math.abs(this.speed);
-      if (hit > 1.5) { this.splash.burst(_v.set(bx, 0, bz), 10, 0.7); this.game.sfx.splash(0.4); }
+      if (hit > 1.5) this.splash.burst(_v.set(bx, 0, bz), 10, 0.7);
+      if (hit > 0.6) this.audio.bump(hit);
       // soft bump back: the hull rocks from the knock
       if (hit > 0.3) this.float.kick(0.06 * hit, (this.speed > 0 ? 0.09 : -0.09) * hit, (Math.random() - 0.5) * 0.05 * hit);
       this.speed *= -0.15;
@@ -395,6 +403,7 @@ export class BoatMode {
       tr = this.beached ? 0.08 : 0;
     } else {
       const T = F.sample(x, z, this.heading, L, W, t);
+      this._heave = T.dh; // the swell rising or falling under the hull (hull laps)
       const trim = trimAt(sp);
       // opening the throttle lifts the bow, closing it lets the bow drop
       const kickP = THREE.MathUtils.clamp(this.accel / MAX_SPEED, -0.6, 0.6) * 0.09;
@@ -407,9 +416,10 @@ export class BoatMode {
         this._slapT -= dt;
         if (this._slapT <= 0) {
           this._slapT = 0.22 + Math.random() * 0.55;
-          const k = swellScale(x, z) * (sp - 0.25);
+          this._swell = swellScale(x, z);
+          const k = this._swell * (sp - 0.25);
           F.kick(k * 0.1, -k * (0.12 + Math.random() * 0.18), (Math.random() - 0.5) * k * 0.14);
-          this._slap = k;
+          this._slap = k; this._slapSnd = k;
         }
       }
     }
@@ -442,6 +452,7 @@ export class BoatMode {
     }
     this._pose(dt, t);
     this._spray(dt, t);
+    this._sound(dt, 0, false);
     this.boat.userData.drive?.(dt, 0, 0);
   }
 
@@ -494,6 +505,24 @@ export class BoatMode {
       this.spray.emit(_at, _jet, 1, 0.35, 0.15);
       if (Math.random() < 0.3) { _jet.multiplyScalar(0.6); this.mist.emit(_at, _jet, 1, 0.5, 0.3); }
     }
+  }
+
+  /**
+   * The boat's sounds (audio/BoatAudio.js). seated: someone at the helm, so the motor runs; it cuts out
+   * by itself after a while stopped with no throttle (quiet for fishing) and starts again on the throttle.
+   */
+  _sound(dt, throttle, seated) {
+    if (throttle !== 0 || Math.abs(this.speed) > 0.15) this._engineIdle = 0; else this._engineIdle += dt;
+    const cam = this.game.camera, e = cam.matrixWorld.elements;
+    if (!this.beached && !this.sliding && Math.abs(this.speed) < 0.6) this._swell = swellScale(this.pos.x, this.pos.z);
+    this.audio.update(dt, {
+      running: seated && !this.beached && !this.sliding && this._engineIdle < 10,
+      throttle, speed: this.speed, maxSpeed: this.stats.speed,
+      slap: this._slapSnd, heave: this._heave, swell: this._swell, inWater: !this.beached && !this.sliding,
+      x: this.pos.x, z: this.pos.z, camX: e[12], camY: e[13], camZ: e[14], rightX: e[0], rightZ: e[2],
+      firstPerson: !!this.shore.rig?.firstPerson,
+    });
+    this._slapSnd = 0;
   }
 
   /** Announce the zone when sailing into it (and whether it's open yet). */

@@ -57,7 +57,7 @@ Effects and particles
 
 Sound and music
 ---------------
-(none yet)
+All sound effects and music are made in code at run time (original, no recordings).
 
 Thanks
 ------

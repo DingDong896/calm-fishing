@@ -72,7 +72,7 @@ export class Ambience {
     src.playbackRate.value = 0.7 + Math.random() * 0.3;
     const f = ctx.createBiquadFilter(); f.type = type; f.Q.value = q;
     f.frequency.setValueAtTime(f0, t0); f.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
-    const g = ctx.createGain(); g.gain.setValueAtTime(0, t0);
+    const g = ctx.createGain(); g.gain.value = 0; g.gain.setValueAtTime(0, t0);
     src.connect(f).connect(g).connect(this.sfx.master);
     src.start(t0, Math.random() * 0.8); src.stop(t0 + dur + 0.1);
     return g.gain;
@@ -105,7 +105,7 @@ export class Ambience {
     const ctx = this.sfx.ctx;
     for (let k = 0; k < 2 + Math.floor(Math.random() * 2); k++) {
       const t0 = ctx.currentTime + k * 0.32;
-      const o = ctx.createOscillator(), g = ctx.createGain();
+      const o = ctx.createOscillator(), g = ctx.createGain(); g.gain.value = 0;
       o.type = 'triangle';
       o.frequency.setValueAtTime(1500, t0);
       o.frequency.exponentialRampToValueAtTime(2300, t0 + 0.08);
