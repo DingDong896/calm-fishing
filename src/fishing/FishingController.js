@@ -30,9 +30,18 @@ const LANDED_TIME = 1.8;
 
 // ---- presentation only (none of these change what is caught or when)
 const PRESENT_TIME = 1.5;    // the fish held up in hand after the lift; any key skips it
+const PRESENT_LOAD = 0.12;   // the rod's load while the fish is in hand (the line slack to it)
 const LINE_PER_TURN = 0.7;   // metres of line wound in per turn of the reel handle (drives the crank)
 const MAX_CRANK_TURNS = 2.5; // the drawn crank turns at most this many times a second (the knob hand stays near 4 cm a frame)
-const CAST_BACK = 0.08, CAST_FWD = 0.16, CAST_FWD_PITCH = -0.1, CAST_BACK_EXTRA = 0.18; // the cast stroke
+const CAST_BACK = 0.08, CAST_FWD = 0.16, CAST_FWD_PITCH = -0.1, CAST_BACK_EXTRA = 0.25; // the cast stroke
+const CAST_BACK_MAX = -2.5;   // the furthest the back cast takes the rod (rad; -PI/2 is upright, less is behind)
+// charging: rod pitch back, and its swing at full charge (the rod turns about the vertical before it pitches, so with
+// the rod tipped back past upright a negative swing carries the tip out over the rod shoulder)
+const CHARGE_BACK = 2.1, CHARGE_SWING = -0.6, CHARGE_PITCH_MIN = -2.3;
+const LIFT_HANG = 0.9;       // the lift: line below the tip while the fish comes up (m)
+const LIFT_IN = 0.35;        // ... from this far through the lift the fish swings in to the off hand beside the rod
+/** Where the off hand takes the fish (angler space: up, ahead of the feet; m), toward the off-hand side of the rod. */
+const GRAB_UP = 1.3, GRAB_AHEAD = 0.5, GRAB_SIDE = 0.12;
 const YANK_TIME = 0.45, YANK_PITCH = -1.05;   // the hook set: a sharp lift that eases into its end
 const HOOK_CARRY = 0.8;      // seconds the bite's load is carried into the fight while the fight's tension builds
 const PUMP_PERIOD = 1.2;     // pump and wind: lift the rod, then wind while lowering it
@@ -91,6 +100,7 @@ export class FishingController {
     this.pos = new THREE.Vector3();
     this.tip = new THREE.Vector3();
     this._hang = new THREE.Vector3();
+    this._grab = new THREE.Vector3(); this._grabK = 0;
     this._tipDelta = new THREE.Vector3();
     this.dip = 0;
     this.tension = 0; // line tension for the line and float (presentation: the rig's carried tension)
@@ -187,7 +197,8 @@ export class FishingController {
         const ph = (this.timer / CHARGE_PERIOD) % 2;
         this.power = 1 - Math.abs(1 - ph); // 0 -> 1 -> 0 ...
         this.hud.setPower(this.power);
-        this.pose(-0.6 - this.power * 1.0, 0);
+        // the rod goes up and back over the rod shoulder with the charge (past upright at a good charge)
+        this.pose(Math.max(CHARGE_PITCH_MIN, -0.6 - this.power * CHARGE_BACK), 0, this.power * CHARGE_SWING);
         if (!ctx.held) this.tryCast(ctx.origin, ctx.yaw);
         break;
       }
@@ -293,24 +304,31 @@ export class FishingController {
         // swing the tired fish out of the water and up to the rod
         const k = Math.min(1, this.timer / LIFT_TIME);
         const e = k * k * (3 - 2 * k);
-        this._hang.set(this.tip.x, this.tip.y - 1.1, this.tip.z);
-        this.pos.lerpVectors(this.start, this._hang, e);
-        this.pos.y += Math.sin(k * Math.PI) * 0.5;
+        // out of the water and up under the tip (presentation only: the timing is the rule)
+        const up = Math.min(1, k / 0.6), eu = up * up * (3 - 2 * up);
+        this._hang.set(this.tip.x, this.tip.y - LIFT_HANG, this.tip.z);
+        this.pos.lerpVectors(this.start, this._hang, eu);
+        this.pos.y += Math.sin(up * Math.PI) * 0.4;
+        // then the rod swings it in to the off hand beside the rod, on a short path (the hand takes it at the end)
+        const g = Math.min(1, Math.max(0, (k - LIFT_IN) / (1 - LIFT_IN)));
+        this._grabK = g * g * (3 - 2 * g);
+        if (this._grabK > 0) this.pos.lerp(this._grabPoint(this._grab ||= new THREE.Vector3()), this._grabK);
         this.dip = 0;
         this.bobber.wiggle = 1;
-        // the rod lifts and takes the fish's whole weight: the most load of the catch (see _rigFrame)
-        this.pose(-0.95 - e * 0.1, 1, e * 0.5);
+        // the rod lifts high and takes the fish's whole weight (the most load of the catch, see _rigFrame), leaning
+        // a little toward the off hand so the fish comes in beside the rod
+        this.pose(-0.95 - e * 0.3, 1, -0.12 * e);
         if (k >= 1) this.finishCatch();
         break;
       }
 
       case S.PRESENT: {
-        // the fish held up in hand (presentation only: the catch is already recorded)
-        this._hang.set(this.tip.x, this.tip.y - 1.1, this.tip.z);
-        this.pos.lerp(this._hang, 1 - Math.exp(-dt * 8));
+        // the fish held up in hand (presentation only: the catch is already recorded); the line's end stays with the
+        // hand that took it, so the rod's pull doesn't sweep round while it unloads
+        this.pos.lerp(this._grabPoint(this._grab ||= new THREE.Vector3()), 1 - Math.exp(-dt * 8));
         this.dip = 0;
         this.bobber.wiggle = Math.max(0.3, 1 - this.timer / PRESENT_TIME);
-        this.pose(-0.55, 0.12, 0.35);
+        this.pose(-0.55, PRESENT_LOAD, 0.35);
         if (ctx.anyKey || ctx.pressed || ctx.moving || this.timer >= PRESENT_TIME) this._endPresent();
         break;
       }
@@ -355,6 +373,7 @@ export class FishingController {
     if (this.state === S.LIFT || this.state === S.RETRIEVE) {
       const k = Math.min(1, this.timer / (this.state === S.LIFT ? LIFT_TIME : this.retrieveTime));
       w = k * k * (3 - 2 * k);
+      if (this.state === S.LIFT) w *= 1 - (this._grabK || 0);   // swung in to the hand, it no longer hangs from the tip
     } else if (this.state === S.PRESENT || this.state === S.LANDED) w = 1;
     if (w > 0 && d.lengthSq() > 0) this.pos.addScaledVector(d, w);
     this.tip.copy(tip);
@@ -584,6 +603,19 @@ export class FishingController {
     this.hud.say('');
   }
 
+  /**
+   * Where the off hand takes the lifted fish (world, into out): ahead of the angler toward the rod tip, a little to
+   * the off-hand side of the rod, at chest height. Presentation only (the swimming / caught fish meet the hand there).
+   */
+  _grabPoint(out) {
+    const o = this.origin;
+    let fx = this.tip.x - o.x, fz = this.tip.z - o.z;
+    const len = Math.hypot(fx, fz);
+    if (len > 1e-3) { fx /= len; fz /= len; } else { fx = 0; fz = 1; }
+    // the off hand is on the angler's right: (-fz, fx) of the way they face
+    return out.set(o.x + fx * GRAB_AHEAD - fz * GRAB_SIDE, o.y + GRAB_UP, o.z + fz * GRAB_AHEAD + fx * GRAB_SIDE);
+  }
+
   /** The fish-in-hand moment is over (or skipped): the card, then the usual landed pause. */
   _endPresent() {
     this._showCard();
@@ -626,7 +658,7 @@ export class FishingController {
     r.stroke = 0; r.yank = 0; r.pump = 0;
     if (st === S.CASTING && this.timer < CAST_BACK + CAST_FWD) {
       // wind-up (a last flick back), the whip forward, then a soft settle below
-      const back = this._p0 - CAST_BACK_EXTRA;
+      const back = Math.max(CAST_BACK_MAX, this._p0 - CAST_BACK_EXTRA);
       let x;
       if (this.timer < CAST_BACK) x = this._p0 + (back - this._p0) * smooth(this.timer / CAST_BACK);
       else { const u = (this.timer - CAST_BACK) / CAST_FWD; r.stroke = whip(u, 0.3, 2, 3); x = back + (CAST_FWD_PITCH - back) * r.stroke; }
@@ -676,7 +708,10 @@ export class FishingController {
       tension = this._liftTension + (0.95 - this._liftTension) * smooth(k / 0.3);
       const peak = Math.max(this._liftLoad, 0.85 + 0.12 * Math.min(1, big));
       load = this._liftLoad + (peak - this._liftLoad) * smooth(k / 0.3);
-    } else if (st === S.PRESENT) { tension = 0.1; load = c.load; loadHL = 0.08; tensionHL = 0.08; }
+      // swung in, the off hand takes the fish's weight: the rod unloads as it comes to the hand
+      const g = this._grabK || 0;
+      load *= 1 - 0.65 * g; tension *= 1 - 0.6 * g; loadHL = 0.04 + 0.1 * g;   // (eased, so the blank doesn't spring straight)
+    } else if (st === S.PRESENT) { tension = 0.1; load = PRESENT_LOAD; loadHL = 0.08; tensionHL = 0.08; }   // (the catch frame still has the lift's command)
     else if (st === S.RETRIEVE) {
       const k = Math.min(1, this.timer / (this.retrieveTime || 1));
       tension = Math.max(0.25 * (1 - k), this._retrieveTension * (1 - smooth(this.timer / 0.3)));
@@ -717,6 +752,13 @@ export class FishingController {
     r.fish = f || st === S.LIFT || st === S.BITE ? this.pending : st === S.PRESENT || st === S.LANDED ? this._landedFish : null;
     r.sizeCm = f || st === S.LIFT || st === S.BITE ? this.size || null : st === S.PRESENT || st === S.LANDED ? this._landedSize || null : null;
     r.target = this.rodTarget;
+    // swung in to the hand (and held), the line runs from the tip back down to the hand, nearly along the blank: the
+    // rod is pulled straight down under its tip instead, so its bend eases out evenly rather than snapping
+    const pullIn = st === S.LIFT ? this._grabK || 0 : st === S.PRESENT ? 1 : 0;
+    if (pullIn > 0 && r.target) {
+      this._pull = this._pull || new THREE.Vector3();
+      r.target = this._pull.set(this.tip.x, this.tip.y - LIFT_HANG, this.tip.z).lerp(this.pos, 1 - pullIn);
+    }
     if (lineUp) {
       const dx = this.pos.x - this.origin.x, dz = this.pos.z - this.origin.z, len = Math.hypot(dx, dz);
       if (len > 1e-3) r.fishDir.set(dx / len, dz / len);

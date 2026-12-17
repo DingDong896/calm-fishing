@@ -16,6 +16,8 @@ const FOLLOW = 0.45, FOLLOW_RUN = 0.15, FOLLOW_LIFT_Y = 0.2;
 const PULL_RUN = 0.55, PULL_TENSION = 0.25;
 /** Spring rates (rad/s): the fight framing settles in about 1.5-2 s, kicks die in about 0.3 s. */
 const W_FOLLOW = 2.2, W_PULL = 1.8, W_SWAY = 4, W_FRAME = 3, W_KICK = 13, W_FAST = 20;
+/** The hook-set kick's rate (1/s): it rises over about 4 frames at 30 fps (peak at 2 / W_HOOK s), then decays. */
+const W_HOOK = 16;
 /** Without a fishing() call for this long, the fight framing eases home on its own. */
 const STALE = 0.25;
 
@@ -32,6 +34,22 @@ class Spring {
   }
   /** A kick that peaks at about `peak` (1/w seconds later) and then decays back. */
   kick(peak) { this.v += peak * this.w * Math.E; }
+}
+
+/**
+ * A kick that rises over a few frames instead of landing at once: an impulse through three equal first-order lags,
+ * so x(t) is proportional to (wt)^2 e^-wt (a soft start, a crisp peak at 2 / w s, then a smooth decay). Stepped exactly.
+ */
+class RiseKick {
+  constructor(w) { this.w = w; this.a = 0; this.b = 0; this.x = 0; this.v = 0; }
+  step(dt) {
+    const u = this.w * dt, e = Math.exp(-u), a = this.a, b = this.b;
+    this.x = (this.x + b * u + a * u * u / 2) * e;
+    this.b = (b + a * u) * e;
+    this.a = a * e;
+  }
+  /** Peaks at about `peak` 2 / w seconds later. */
+  kick(peak) { this.a += peak * Math.E * Math.E / 2; }
 }
 
 /** Is this object actually drawn (it and every parent visible)? Hidden roofs mustn't stop the camera. */
@@ -81,8 +99,10 @@ export class CameraRig {
     this._kUp = new Spring(W_KICK); this._kUpF = new Spring(W_FAST);
     this._kYaw = new Spring(W_KICK); this._kYawF = new Spring(W_FAST);
     this._kRoll = new Spring(W_FAST); this._kH = new Spring(W_KICK);
+    // the hook set's view kick and lift: spread over a few frames (most of a plain kick lands in the first)
+    this._kHook = new RiseKick(W_HOOK); this._kHookH = new RiseKick(W_HOOK);
     this._springs = [this._fx, this._fy, this._fz, this._pull, this._swUp, this._swYaw, this._swRoll, this._frame,
-      this._kUp, this._kUpF, this._kYaw, this._kYawF, this._kRoll, this._kH];
+      this._kUp, this._kUpF, this._kYaw, this._kYawF, this._kRoll, this._kH, this._kHook, this._kHookH];
   }
 
   /** Outdoors: shorten the boom so the camera stops just in front of the first solid thing behind the angler. */
@@ -156,7 +176,7 @@ export class CameraRig {
     if (has('splashdown')) this._kUpF.kick(-(fp ? 0.15 : 0.1) * DEG);
     if (has('bite')) this._kUpF.kick((fp ? 0.25 : 0.12) * DEG);
     // (first person: the body's own hook-set lean already lifts the eye a little, so the view's kick is smaller)
-    if (has('hook')) { this._kUp.kick((fp ? 1.0 : 0.55) * DEG); this._kH.kick(0.008); }
+    if (has('hook')) { this._kHook.kick((fp ? 1.0 : 0.55) * DEG); this._kHookH.kick(0.008); }
     if (has('headShake')) {
       const s = this._headSign; this._headSign = -s;
       this._kYawF.kick(s * (fp ? 0.18 : 0.1) * DEG);
@@ -217,15 +237,15 @@ export class CameraRig {
 
   /** The kicks summed and applied to the camera after it was placed: up (rad), yaw (rad), roll (rad), height. */
   _applyKicks(fp) {
-    const up = this._kUp.x + this._kUpF.x + (fp ? this._swUp.x + this._frame.x : 0);
+    const up = this._kUp.x + this._kUpF.x + this._kHook.x + (fp ? this._swUp.x + this._frame.x : 0);
     const yaw = this._kYaw.x + this._kYawF.x + (fp ? this._swYaw.x : 0);
     const roll = THREE.MathUtils.clamp(this._kRoll.x + (fp ? this._swRoll.x : 0), -MAX_ROLL, MAX_ROLL);
     const cam = this.camera;
-    cam.position.y += this._kH.x;
+    cam.position.y += this._kH.x + this._kHookH.x;
     if (yaw) cam.rotateOnWorldAxis(THREE.Object3D.DEFAULT_UP, yaw);
     if (up) cam.rotateX(up);
     if (roll) cam.rotateZ(roll);
-    this._shake = Math.abs(this._kUp.x + this._kUpF.x) + Math.abs(this._kYaw.x + this._kYawF.x);
+    this._shake = Math.abs(this._kUp.x + this._kUpF.x + this._kHook.x) + Math.abs(this._kYaw.x + this._kYawF.x);
   }
 
   toggleFirstPerson() { this.firstPerson = !this.firstPerson; this._wantLock = this.firstPerson; }

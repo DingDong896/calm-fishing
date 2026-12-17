@@ -286,6 +286,8 @@ const SWING_W = (2 * Math.PI) / 0.72; // how fast it swings on the line (rad/s)
 const SWING_DAMP = 2.1;               // 1/s: about two swings, then it hangs
 const GRAB_T = 0.35, BAG_T = 0.45, FADE_T = 0.3;
 const HOLD_AT = 0.22;                 // in the hand: held this far (model lengths) behind the middle, head up
+const GRAB_FROM = 0.45;               // lift progress at which the fish starts to come into the off hand
+const FLANK = 0.8;                    // in hand: how far it is turned in the fist to show its side to the view
 const UP = new THREE.Vector3(0, 1, 0);
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
 const _x = new THREE.Vector3(), _y = new THREE.Vector3(), _u = new THREE.Vector3(), _w = new THREE.Vector3();
@@ -324,6 +326,7 @@ class CatchFish {
     this.handScale = 1;
     this.bag = new THREE.Vector3();
     this.flapT = 0; this.flap = 0; this.dripT = 0; this.age = 0; this.seed = 1;
+    this.w = 0;                     // late in the lift: 0 on the line .. 1 in the off hand
   }
 
   _rand() { this.seed = (this.seed * 16807) % 2147483647; return this.seed / 2147483647; }
@@ -343,7 +346,7 @@ class CatchFish {
     if (heading != null) this.T.set(this.P.x - Math.sin(heading) * L, this.P.y, this.P.z - Math.cos(heading) * L);
     else this.T.set(this.P.x, this.P.y - L, this.P.z);
     this.Tp.copy(this.T);
-    this.phase = 'line'; this.k = 0; this.age = 0;
+    this.phase = 'line'; this.k = 0; this.age = 0; this.w = 0;
     this.flapT = 0.25; this.flap = 1; this.dripT = 0;
     this.root.visible = true;
     // breaking the surface (unless the Splash does it itself on the 'surface' event)
@@ -359,7 +362,7 @@ class CatchFish {
     this.age += dt;
     if (this.phase === 'line') {
       if (ended && this.age > 0.05) this._end('bag');
-      else if (rig && (fired(rig, 'grab') || st === 'present')) { this.phase = 'grab'; this.k = 0; }
+      else if (rig && (fired(rig, 'grab') || st === 'present')) { this.phase = 'grab'; this.k = this.w; }
       else if (away) this._end('fade');
     } else if ((this.phase === 'grab' || this.phase === 'hand') && (ended || away)) this._end('bag');
 
@@ -369,10 +372,22 @@ class CatchFish {
         const low = this._swing(dt, t, rig, ctx);
         this.pos.copy(this.P); this.quat.copy(_q); this.offset = -0.5;
         tail = (low ? 0.9 : 0.45) + 1.5 * this.flap; freq = 16;
+        // late in the lift it swings in and the off hand takes it beside the rod: eased into the hand's pose
+        const w = rig?.state === 'lift' && ctx.hand?.isObject3D
+          ? THREE.MathUtils.smoothstep(rig.phase ?? 0, GRAB_FROM, 1) : 0;
+        this.w = Math.max(this.w * (w > 0 ? 1 : 0), w);
+        if (this.w > 0) {
+          this._handPose(dt, t, rig, ctx);
+          this.pos.lerp(_hPos, this.w); this.quat.slerp(_hQuat, this.w);
+          this.offset = -0.5 + (0.5 + HOLD_AT) * this.w;
+          scale = 1 + (this.handScale - 1) * this.w;
+          tail = tail + (0.4 + 1.2 * this.flap - tail) * this.w;
+        }
         break;
       }
       case 'grab': {
-        this.k = Math.min(1, this.k + dt / GRAB_T);
+        // carries on from however far into the hand the lift already brought it
+        this.k = Math.min(1, Math.max(this.k + dt / GRAB_T, this.w));
         const e = this.k * this.k * (3 - 2 * this.k);
         this._swing(dt, t, rig, ctx);
         this._handPose(dt, t, rig, ctx);
@@ -396,8 +411,15 @@ class CatchFish {
         const e = this.k * this.k * (3 - 2 * this.k);
         if (bag) {
           this._bagPoint(ctx, this.bag);
-          this.pos.copy(this.from.pos).lerp(this.bag, e);
-          this.pos.y += Math.sin(this.k * Math.PI) * 0.05;
+          if (ctx.hand?.isObject3D) {
+            // the hand carries it down into the bag (it shrinks into it on the way), so no empty hand is left up
+            this._handPose(dt, t, rig, ctx);
+            this.pos.copy(_hPos).lerp(this.bag, e * e);
+            this.from.quat.slerp(_hQuat, Math.min(1, dt * 12));
+          } else {
+            this.pos.copy(this.from.pos).lerp(this.bag, e);
+            this.pos.y += Math.sin(this.k * Math.PI) * 0.05;
+          }
           scale = this.from.scale * (1 - 0.8 * e);
           alpha = 1 - THREE.MathUtils.smoothstep(this.k, 0.35, 1);
         } else {
@@ -518,6 +540,19 @@ class CatchFish {
     if (h?.isObject3D) {
       h.getWorldPosition(_hPos);
       h.getWorldQuaternion(_hQuat);
+      // turned in the fist (about its length) so its side faces the view, its back kept up
+      _u.copy(_z).applyQuaternion(_hQuat);
+      _x.copy(_xAxis).applyQuaternion(_hQuat);
+      this._view(ctx, _w).sub(_hPos);
+      _w.addScaledVector(_u, -_w.dot(_u));
+      if (_w.lengthSq() > 1e-6) {
+        _w.normalize();
+        _y.crossVectors(_u, _w);
+        if (_y.y < 0) _w.negate();
+        const a = Math.atan2(_c.crossVectors(_x, _w).dot(_u), _x.dot(_w));
+        _q2.setFromAxisAngle(_z, a * FLANK);
+        _hQuat.multiply(_q2);
+      }
       _q2.setFromAxisAngle(_z, roll);
       _hQuat.multiply(_q2);
       _q2.setFromAxisAngle(_xAxis, Math.sin(t * 1.3) * 0.06);

@@ -238,7 +238,11 @@ export class Player {
     // fishing: in front of the belly, low, so the other hand reaches the rear grip and the reel knob
     // (first person: the reel stays on the rod arm's side while cranking, so the other arm never crosses the view)
     const ox = fk * (FP_ROD.x + FP_ROD.xFish * ac + 0.05 * rl), oy = fk * (FP_ROD.y + FP_ROD.yFish * ac), oz = fk * (FP_ROD.z + FP_ROD.zFish * ac);
-    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl, py = 1.0, pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl;
+    // third person: the wind-up brings the rod hand up toward the rod shoulder, so the rod goes back over it (seen
+    // from behind it leans out over the shoulder instead of standing straight up), and the whip brings it down again
+    const cu = this._castUp() * (1 - fk);
+    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl + CAST_UP[0] * cu, py = 1.0 + CAST_UP[1] * cu;
+    const pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl + CAST_UP[2] * cu;
     _holdT.set(px, py, pz).lerp(SLUNG, st);                 // the third-person hold (the shadow's, in first person)
     _holdE.set(px + ox, py + oy, pz + oz).lerp(SLUNG, st);  // the hold the eye sees
     this._outerRod.set(ox, oy, oz).multiplyScalar(1 - st);  // the first-person lift (the photoreal fists measure it below)
@@ -280,6 +284,14 @@ export class Player {
     } else this.rod.update(dt, _force);
     if (this.real) this._otherHandReal(dt, rig);
     else this._holdRod();
+  }
+
+  /** 0..1: how far the cast's wind-up has the rod hand up by the shoulder (from the body's cast layer). */
+  _castUp() {
+    const P = this.character.pose;
+    if (!P || !(P.castW > 1e-3)) return 0;
+    const t = P.castT || 0;
+    return P.castW * (t < CAST_WIND ? smooth01(t / CAST_WIND) : 1 - smooth01((t - CAST_WIND) / (CAST_DOWN - CAST_WIND)));
   }
 
   /** The fish-in-hand anchor is holding (the off hand has the fish up, 'present'). */
@@ -392,10 +404,13 @@ export class Player {
     const c = this.character, L = this._handL;
     let want = this._leftWant(rig);
     if (want === 'grip') want = this._pickGrip();
-    L.request(want, dt, want === 'knob' ? 0 : L.mode === 'knob' ? KNOB_LEAVE : SWITCH_HOLD);
+    L.request(want, dt, want === 'knob' || want === 'fish' || want === 'bag' ? 0 : L.mode === 'knob' ? KNOB_LEAVE : SWITCH_HOLD);
     const m = L.mode;
+    // the fish in hand: taken beside the rod at the end of the lift (0), then raised to where it is shown (1)
+    const fk = m === 'fish' && rig?.state === 'present' ? 1 : 0;
+    this._fishK = m === 'fish' ? THREE.MathUtils.clamp((this._fishK ?? 0) + (fk ? dt : -dt) / FISH_RAISE, 0, 1) : 0;
     this._leftLive(m, _lt, _ltd);
-    L.step(dt, _lt, _ltd, FAR.has(m) || FAR.has(L.from));
+    L.step(dt, _lt, _ltd, FAR.has(m) || FAR.has(L.from), m === 'bag' ? BAG_SPEED : FAR_SPEED);
     const late = L.s >= 0.45;                // the fingers change grip halfway along the move
     const gm = late ? m : L.from;
     c.grip('left', this._gripR0(gm), gm === 'knob');   // the reel knob: thumb, index and middle round it
@@ -422,8 +437,12 @@ export class Player {
     if (this._axeT >= 0 || this._stow > 0.5 || this._handR.mode !== 'rod') return free;
     if (rig) {
       const s = rig.state;
-      // the rig's own hand cues (rig.hold: the fish in hand, rig.reelHand: on the reel), else by state
-      if (rig.hold !== undefined ? rig.hold > 0.5 : s === 'present') return 'fish';
+      // the rig's own hand cues (rig.hold: the fish in hand, rig.reelHand: on the reel), else by state; late in the
+      // lift the hand lets go of the reel and reaches out beside the rod for the fish swinging in
+      if (s === 'present' || (s === 'lift' && (rig.phase ?? 0) >= LIFT_REACH)) return 'fish';
+      // put away: the hand carries the fish down into the bag at the hip, closing, before it goes back to the rod
+      if (s === 'landed' && (rig.t ?? 9) < BAG_HAND && (this._handL.mode === 'fish' || this._handL.mode === 'bag')) return 'bag';
+      if (rig.hold !== undefined && rig.hold > 0.5 && s !== 'landed') return 'fish';
       if (rig.reelHand !== undefined ? rig.reelHand > 0.5 || (rig.reelSpeed || 0) > 0.05
         : s === 'fight' || s === 'lift' || s === 'retrieve' || (rig.reelSpeed || 0) > 0.05) return 'knob';
       // the arm swings out to balance on the cast: the body layer poses it (offArm), else after CAST_FREE s
@@ -450,7 +469,7 @@ export class Player {
   _gripR0(m) {
     const seat = this.rod.seatRadius ?? 0.018;
     return m === 'knob' ? KNOB_R : m === 'rear' ? this.rod.rearRadius ?? 0.024 : m === 'fore' ? seat + 0.001
-      : m === 'tiller' ? TILLER_R : m === 'fish' ? FISH_R : 0;
+      : m === 'tiller' ? TILLER_R : m === 'fish' ? FISH_R : m === 'bag' ? BAG_R : 0;
   }
 
   /** The live point (angler space) and the way the held thing runs for the other hand's grip m. */
@@ -471,6 +490,7 @@ export class Player {
       }
       out.copy(this._tillerL); dir.copy(this._tillerLd);
     } else if (m === 'fish') this._fishHold(this._fp, out, dir);
+    else if (m === 'bag') { out.fromArray(BAG_AT); dir.set(0.2, -1, 0.3).normalize(); }
     else { out.copy(this._clipL); dir.copy(this._clipLd); }
   }
 
@@ -479,20 +499,26 @@ export class Player {
    * first person at arm's length below the eye line, so the whole fish shows. dir: the way the fish's head points.
    */
   _fishHold(fp, out, dir) {
+    const k = ease(this._fishK ?? 0);   // 0 taking it beside the rod .. 1 holding it up to show
     if (fp && this._eyeL) {
       const p = THREE.MathUtils.clamp(this._fpPitch || 0, -0.4, 0.8), y = this._fpRel || 0;
       _fw.set(Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));   // the view
       _rt.set(-Math.cos(y), 0, Math.sin(y));                                          // the person's right, across it
+      const C = FISH_FP.catch, H = FISH_FP.hold;
       out.copy(this._eyeL); out.y += FP_EYE.up;
-      out.addScaledVector(_fw, FISH_FP.ahead).addScaledVector(_rt, FISH_FP.side); out.y -= FISH_FP.down;
-      dir.set(0, 1, 0).addScaledVector(_rt, -0.25).addScaledVector(_fw, 0.12);   // head up, leaning a touch inward
+      out.addScaledVector(_fw, lerp(C.ahead, H.ahead, k)).addScaledVector(_rt, lerp(C.side, H.side, k));
+      out.y -= lerp(C.down, H.down, k);
+      // head up beside the rod; held out, it leans in toward the middle and away, its side to the eyes
+      dir.set(0, 1, 0).multiplyScalar(lerp(C.dir[0], H.dir[0], k))
+        .addScaledVector(_fw, lerp(C.dir[1], H.dir[1], k)).addScaledVector(_rt, -lerp(C.dir[2], H.dir[2], k));
     } else {
-      out.fromArray(FISH_TP.at); dir.fromArray(FISH_TP.dir);
+      out.fromArray(FISH_TP.catch).lerp(_a3.fromArray(FISH_TP.at), k);
+      dir.fromArray(FISH_TP.catchDir).lerp(_a3.fromArray(FISH_TP.dir), k);
     }
     dir.normalize();
     // held up, it lives a little: a slow sway and lift
-    out.y += 0.012 * Math.sin(this._clock * 5.1); out.x += 0.008 * Math.sin(this._clock * 3.3);
-    return clampReach(out, this._shL, REACH_L);
+    out.y += k * 0.012 * Math.sin(this._clock * 5.1); out.x += k * 0.008 * Math.sin(this._clock * 3.3);
+    return clampReach(out, this._shL, FISH_REACH);
   }
 
   /**
@@ -688,6 +714,11 @@ const EYE_W = { side: 20, up: 11 };
 const FP_ROD = { x: 0.0, xFish: 0.07, y: 0.16, yFish: 0.2, z: 0.12, zFish: 0.16 };
 /** First person: the shadow and the water's reflection show the third-person hold, not the raised one (Player._outerHold). */
 const OUTER_HOLD = true;
+/**
+ * Third-person cast: how far the rod hand rises toward the rod shoulder when fully wound up (angler space, m), and
+ * the cast clip's times (s) at the top of the wind-up and when the whip has brought the hand back down.
+ */
+const CAST_UP = [0.1, 0.24, -0.06], CAST_WIND = 0.45, CAST_DOWN = 0.8;
 /** The rod slung across the back (angler space). */
 const SLUNG = new THREE.Vector3(0.16, 0.98, -0.21);
 /** Shoulder (upper-arm bone) to grip, the most each arm is asked to reach (m): a little short of straight. */
@@ -706,7 +737,7 @@ const LINE_PER_TURN = 0.75, REEL_SPEED = 2.6;
  */
 const SWITCH_HOLD = 0.08, KNOB_LEAVE = 0.3, CAST_FREE = 0.12;
 /** Grips that are far from the rod (a longer, slower move to or from them). */
-const FAR = new Set(['free', 'fish', 'tiller']);
+const FAR = new Set(['free', 'fish', 'tiller', 'bag']);
 /** Rig states with no line to pull on the rod, and states that keep the rod up in front (both hands). */
 const NO_LINE = new Set(['idle', 'charge', 'present']);
 const ROD_UP = new Set(['charge', 'cast', 'wait', 'bite', 'fight', 'lift', 'present', 'landed', 'retrieve']);
@@ -715,10 +746,26 @@ const ROD_UP = new Set(['charge', 'cast', 'wait', 'bite', 'fight', 'lift', 'pres
  * and the fish's head way (up, leaning a little out and forward). First person: ahead of the eyes, to the off-hand
  * side, below the eye line (m); the arm's reach keeps it from going further.
  */
-const FISH_TP = { at: [-0.3, 1.3, 0.3], dir: [-0.22, 0.94, 0.18] };
-const FISH_FP = { ahead: 0.5, side: 0.2, down: 0.12 };
-/** The fish's body the fist closes round (m). */
-const FISH_R = 0.03;
+const FISH_TP = { at: [-0.44, 1.3, 0.16], dir: [-0.42, 0.9, -0.08], catch: [-0.13, 1.2, 0.44], catchDir: [-0.1, 0.95, 0.3] };
+/**
+ * First person, from the eye along the view (ahead, to the off-hand side, below the view's line; m) and the fish's
+ * head way as [up, ahead, toward the middle]: catch = taken beside the rod at the lift's end, hold = shown low and
+ * to the off-hand side at arm's length (the forearm in view), leaning in toward the middle with its side to the eyes.
+ */
+const FISH_FP = {
+  catch: { ahead: 0.42, side: 0.12, down: 0.2, dir: [0.75, 0.6, 0.0] },
+  hold: { ahead: 0.46, side: 0.25, down: 0.2, dir: [0.5, 0.72, 0.42] },
+};
+/** The fish's body the fist closes round (m); the furthest the hand reaches out with it (shoulder to grip, m). */
+const FISH_R = 0.03, FISH_REACH = 0.46;
+/** Seconds to raise the fish from the catch beside the rod to where it is shown. */
+const FISH_RAISE = 0.5;
+/** Lift progress (0..1) at which the off hand leaves the reel to take the fish. */
+const LIFT_REACH = 0.4;
+/** Put away: the hand carries the fish down to the bag at the off-hand hip (angler space), nearly closed, at this speed. */
+const BAG_AT = [-0.21, 1.0, 0.1], BAG_R = 0.012, BAG_SPEED = 1.5;
+/** Seconds into 'landed' the hand stays on its way to the bag before going back to the rod. */
+const BAG_HAND = 0.45;
 /** First person: the most the body's facing trails a mouse turn (rad). */
 const FP_LAG = 0.3;
 /** First person: seconds for the body to start following the view again (after fishing). */
@@ -776,6 +823,7 @@ const _oa = new THREE.Vector3(), _ob = new THREE.Vector3(), _fx = new THREE.Vect
 const _q2 = new THREE.Quaternion();
 
 const ease = (s) => s * s * (3 - 2 * s);
+const lerp = (a, b, k) => a + (b - a) * k;
 const smooth01 = (x) => ease(Math.min(1, Math.max(0, x)));
 
 /** One step of a critically damped spring toward `to` (implicit, stable at any dt). Returns the value; _sp.v the velocity. */
@@ -844,14 +892,14 @@ class HandBlend {
     return true;
   }
 
-  /** far: a move to or from a grip away from the rod (slower). */
-  step(dt, live, liveDir, far) {
+  /** far: a move to or from a grip away from the rod (slower), at about `speed` m/s at its fastest. */
+  step(dt, live, liveDir, far, speed = FAR_SPEED) {
     if (this.dur < 0) {
       this.p0.copy(this.at); this.v0.copy(this.vel).clampLength(0, 1.5); this.d0.copy(this.dir);
       const d = this.at.distanceTo(live);
       // between grips on the rod: quick (the reel in about 0.15 s); to or from a grip off the rod: paced so the
       // hand's top speed stays near FAR_SPEED
-      this.dur = far ? THREE.MathUtils.clamp(1.5 * d / FAR_SPEED, 0.2, 0.6) : THREE.MathUtils.clamp(0.1 + d * 0.35, 0.12, 0.2);
+      this.dur = far ? THREE.MathUtils.clamp(1.5 * d / speed, 0.2, 0.6) : THREE.MathUtils.clamp(0.1 + d * 0.35, 0.12, 0.2);
       this.t = 0;
     } else this.t += dt;
     const s = this.s;

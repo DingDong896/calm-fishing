@@ -191,7 +191,9 @@ export class FishingPose {
       wP = 7;
     }
     if (state === 'lift') { pitch += 0.12; hp -= 0.18; }                                     // lean back and rise
-    if (state === 'present') { pitch += 0.03; yaw += 0.3 * this.rodSide; hp += 0.22; hy -= 0.28 * this.rodSide; wY = 4; }
+    // showing the fish: first person turns the chest so the off hand comes round into view; third person turns less,
+    // so the fish held out to the off-hand side stays clear of the body seen from behind
+    if (state === 'present') { pitch += 0.03; yaw += (this.fp ? 0.3 : 0.08) * this.rodSide; hp += 0.22; hy -= 0.28 * this.rodSide; wY = 4; }
     if (state === 'landed') { yaw += 0.12 * this.rodSide; hp += 0.1; }
     if (state === 'retrieve') { pitch += 0.04 + 0.04 * reeling; hp += 0.05; }
     if (state === 'charge') { const c = clamp01(rig.charge || 0); pitch += 0.04 * c; yaw += 0.06 * c * this.rodSide; }   // the rod shoulder draws back
