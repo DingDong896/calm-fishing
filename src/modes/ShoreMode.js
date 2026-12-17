@@ -18,6 +18,10 @@ function nearPlot(p, pad = 8) {
   return p.x > PLOT.x0 - pad && p.x < PLOT.x0 + PLOT.w + pad && p.z > PLOT.z0 - pad && p.z < PLOT.z0 + PLOT.d + pad;
 }
 
+/** About how thick a tree's trunk is where a hatchet strikes it (m, measured on the tree models at scale 1). */
+const TRUNK_R = { broadleaf: 0.17, blossom: 0.18, pine: 0.2, palm: 0.13 };
+const trunkRadius = (tree) => (TRUNK_R[tree.kind] ?? 0.17) * (tree.s || 1);
+
 export class ShoreMode {
   constructor(game) {
     this.game = game;
@@ -145,7 +149,7 @@ export class ShoreMode {
           const p = this.player;
           p.heading = Math.atan2(tree.x - p.object.position.x, tree.z - p.object.position.z);
           p.object.rotation.y = p.heading;
-          p.swingAxe(hit);
+          p.swingAxe(hit, { x: tree.x, z: tree.z, r: trunkRadius(tree) });
         };
       }
       if (target) bestD = 0;

@@ -134,10 +134,12 @@ export class CameraRig {
       // at the angler's eyes (eyeSource.fpEye: just in front of the head, eased), else at a fixed height
       if (this.eyeSource?.fpEye) this.eyeSource.fpEye(this.camera.position, this.yaw, this.pitch, dt);
       else this.camera.position.set(focus.x, focus.y + eyeHeight, focus.z);
+      // fpNod: the eyes following a swing (chopping), on top of the player's own pitch
+      const pitch = THREE.MathUtils.clamp(this.pitch + (this.eyeSource?.fpNod || 0), -FP_PITCH, FP_PITCH);
       const look = _look.set(
-        Math.sin(this.yaw) * Math.cos(-this.pitch),
-        Math.sin(-this.pitch),
-        Math.cos(this.yaw) * Math.cos(-this.pitch));
+        Math.sin(this.yaw) * Math.cos(-pitch),
+        Math.sin(-pitch),
+        Math.cos(this.yaw) * Math.cos(-pitch));
       this.camera.lookAt(look.add(this.camera.position));
       this._boom = want;
       this._applyShake(dt);

@@ -53,11 +53,13 @@ export class Player {
       const grip = this.character.bones.RightHandGrip;
       this._axeAxis = new THREE.Vector3(1, 0, 0).applyQuaternion(this.axeHeld.quaternion).applyQuaternion(grip.quaternion).normalize();
       this._axeWrist = 0;
+      this._axeEdge = new THREE.Vector3(0, 0, 1).applyQuaternion(this.axeHeld.quaternion);   // the blade's edge, in the fist's frame
       this.axeHeld.visible = false;
     }
     this.tiller = null;        // world point of the tiller grip while steering (BoatMode), or null
     this._axeT = -1;           // seconds into a swing, or -1
     this._onAxeHit = null;
+    this.fpNod = 0;            // first person: extra look-down (rad) while chopping, the eyes following the blade
 
     this.object.position.set(0, 0, 14); // start somewhere on the south side, resolved in ShoreMode
     this.heading = 0;
@@ -74,10 +76,13 @@ export class Player {
    */
   setRodOut(v) { this.rodOut = v; }
 
-  /** Chop: sling the rod, swing the hatchet; onHit runs as the blade strikes. False if mid-swing. */
-  swingAxe(onHit) {
+  /**
+   * Chop: sling the rod, swing the hatchet; onHit runs as the blade strikes. False if mid-swing.
+   * tree: { x, z, r } (world, m), the trunk being chopped: in first person the blade lands on its bark.
+   */
+  swingAxe(onHit, tree = null) {
     if (this._axeT >= 0) return false;
-    this._axeT = 0; this._onAxeHit = onHit;
+    this._axeT = 0; this._onAxeHit = onHit; this._axeTree = tree; this._fpHit = this._fp0 = null;
     if (this.real) { this.character.play('chop'); this.axeHeld.visible = true; }
     else this.axePivot.visible = true;
     return true;
@@ -102,7 +107,71 @@ export class Player {
       const w = t < UP ? 0.15 : t < HIT ? 0.15 + 1.05 * ((t - UP) / (HIT - UP)) : 1.2 - 0.6 * ease(Math.min(1, (t - HIT) / (END - HIT)));
       this._axeWrist = w;
     }
-    if (t >= END) { this._axeT = -1; this.axePivot.visible = false; if (this.axeHeld) this.axeHeld.visible = false; }
+    // first person: the eyes follow the blade, a slight lift on the wind-up, a dip into the strike
+    const nod = t < UP ? -FP_CHOP.lift * ease(t / UP) : t < HIT ? -FP_CHOP.lift + (FP_CHOP.nod + FP_CHOP.lift) * ((t - UP) / (HIT - UP))
+      : FP_CHOP.nod * (1 - ease(Math.min(1, (t - HIT) / (END - HIT))));
+    this.fpNod = this._fpK * nod;
+    if (t >= END) { this._axeT = -1; this.fpNod = 0; this.axePivot.visible = false; if (this.axeHeld) this.axeHeld.visible = false; }
+  }
+
+  /**
+   * First person chop (the photoreal angler): the clip swings the hatchet over and behind the head, out of the
+   * eyes' view, so here the hand is led on a path of its own: from where it was, up beside the right of the face on the wind-up,
+   * then across and down so the blade bites the trunk ahead at the hit, held there a moment and eased back
+   * into the clip. Blended by how far first person is in (fk), so third person keeps the clip as it is.
+   * Returns the reach target for the axe hand ({ at, dir, face } in the angler's frame), or null.
+   */
+  _fpChopPose(fk) {
+    const t = this._axeT, UP = 0.32, HIT = CHOP_HIT, HOLD = HIT + FP_CHOP.hold, END = 0.8;
+    const ease = (x) => x * x * (3 - 2 * x);
+    const grip = this.character.bones.RightHandGrip, o = this.object;
+    grip.updateWorldMatrix(true, false);
+    _inv.copy(o.matrixWorld).invert();
+    // the clip's own hand: where it is, the way the handle runs and the way the edge faces
+    const clipAt = _ca.setFromMatrixPosition(grip.matrixWorld).applyMatrix4(_inv);
+    const clipDir = _cd.set(0, 1, 0).transformDirection(grip.matrixWorld).transformDirection(_inv);
+    const clipEdge = _ce.copy(this._axeEdge).transformDirection(grip.matrixWorld).transformDirection(_inv);
+    if (!this._fpHit) { // where the blade lands: on the bark straight ahead, at the height the eyes look at
+      let d = FP_CHOP.reach[1];
+      if (this._axeTree) {
+        _ht.set(this._axeTree.x, o.position.y, this._axeTree.z).applyMatrix4(_inv);
+        d = Math.hypot(_ht.x, _ht.z) - (this._axeTree.r || 0);
+      }
+      d = THREE.MathUtils.clamp(d, FP_CHOP.reach[0], FP_CHOP.reach[1]);
+      const look = THREE.MathUtils.clamp(this._fpPitch || 0, -0.3, 0.9) + FP_CHOP.below;
+      const y = THREE.MathUtils.clamp(FP_CHOP.eye - d * Math.tan(look), FP_CHOP.low, FP_CHOP.high);
+      this._fpHit = new THREE.Vector3(0, y, d);
+    }
+    const D2 = _d2.fromArray(FP_CHOP.hitDir).normalize();
+    const H2 = _h2.copy(this._fpHit).addScaledVector(D2, -FP_CHOP.head);
+    const H1 = _h1.fromArray(FP_CHOP.up.at), D1 = _d1.fromArray(FP_CHOP.up.dir).normalize();
+    const E1 = _e1.fromArray(FP_CHOP.up.edge).normalize(), E2 = _e2.fromArray(FP_CHOP.hitEdge).normalize();
+    // the hand as the swing began: the wind-up rises from there on its own path (the clip's goes behind the head)
+    if (!this._fp0) this._fp0 = { at: clipAt.clone(), dir: clipDir.clone(), edge: clipEdge.clone() };
+    let k;  // 0 = the clip's hand .. 1 = the path below
+    if (t < UP) { // up beside the right of the face
+      const e = ease(t / UP);
+      k = 1;
+      _fa.lerpVectors(this._fp0.at, H1, e); _fd.lerpVectors(this._fp0.dir, D1, e); _fe.lerpVectors(this._fp0.edge, E1, e);
+    } else if (t < HIT) { // the strike: fast, swinging out and round
+      const s = ((t - UP) / (HIT - UP)) ** 1.6;
+      k = 1;
+      _fa.lerpVectors(H1, H2, s);
+      _fa.y += 4 * s * (1 - s) * FP_CHOP.arc[0]; _fa.z += 4 * s * (1 - s) * FP_CHOP.arc[1];
+      _fd.lerpVectors(D1, D2, s); _fe.lerpVectors(E1, E2, s);
+    } else { // in the bark a moment, a small recoil, then back into the clip
+      const r = Math.min(1, (t - HIT) / 0.08);
+      k = t < HOLD ? 1 : 1 - ease(Math.min(1, (t - HOLD) / (END - HOLD)));
+      _fa.copy(H2); _fa.z -= FP_CHOP.recoil * Math.sin(Math.PI * r);
+      _fd.copy(D2); _fe.copy(E2);
+    }
+    k *= fk;
+    if (k <= 0.001) return null;
+    return {
+      at: _fa.lerp(clipAt, 1 - k),
+      dir: _fd.normalize().lerp(clipDir, 1 - k).normalize(),
+      face: { local: this._axeEdge, dir: _fe.normalize().lerp(clipEdge, 1 - k).normalize() },
+    };
   }
 
   setRodPose(pitch, load, dt, swing = 0, target = null) {
@@ -225,6 +294,12 @@ export class Player {
       c.grip('Right', AXE_R);                            // the hatchet is in the person's own right fist
       // the wrist cocks and snaps (the hand turns, the hatchet stays square in the fist)
       c.turnWrist('Right', this._axeAxis, this._axeWrist);
+      const fp = this._fpK > 0.001 ? this._fpChopPose(this._fpK) : null;
+      if (fp) {   // first person: the hatchet hand on its own path, in view (the clip's hand is its 'right' or 'left')
+        const k = c._side.right === 'Right' ? 'right' : 'left';
+        c.reach({ [k]: fp.at, [`${k}Dir`]: fp.dir, [`${k}Face`]: fp.face });
+        return;
+      }
     }
     c.reach({ right, left, rightDir, leftDir });
   }
@@ -254,10 +329,15 @@ export class Player {
    */
   fpEye(out, yaw, pitch, dt) {
     const o = this.object, c = this.character;
+    this._fpPitch = pitch;
     if (this._fpTurns()) {
       let d = yaw - this.heading;
       d = Math.atan2(Math.sin(d), Math.cos(d));
-      this.heading += d * (Math.abs(d) > 2.5 ? 1 : Math.min(1, dt * 20));
+      // eased, but never more than FP_LAG behind, so a fast mouse turn doesn't leave the body (and its
+      // shadow, arms and feet) facing the old way
+      d -= d * (Math.abs(d) > 2.5 ? 1 : Math.min(1, dt * 24));
+      d = THREE.MathUtils.clamp(d, -FP_LAG, FP_LAG);
+      this.heading = yaw - d;
       o.rotation.y = this.heading;
     }
     // the head follows the view (seen in the shadow); seated or with a line out, within the neck's reach
@@ -339,6 +419,9 @@ export class Player {
   idle(dt) { this.speed = 0; this.character.animate(dt, 0); }
 }
 
+const _inv = new THREE.Matrix4(), _ca = new THREE.Vector3(), _cd = new THREE.Vector3(), _ce = new THREE.Vector3();
+const _h1 = new THREE.Vector3(), _h2 = new THREE.Vector3(), _d1 = new THREE.Vector3(), _d2 = new THREE.Vector3(), _e1 = new THREE.Vector3(), _e2 = new THREE.Vector3();
+const _fa = new THREE.Vector3(), _fd = new THREE.Vector3(), _fe = new THREE.Vector3();
 const _m4 = new THREE.Matrix4(), _hd2 = new THREE.Vector3(), _hf = new THREE.Vector3(), _hs = new THREE.Vector3();
 const _e = new THREE.Euler(), _qi = new THREE.Quaternion(), _hw = new THREE.Vector3(), _hl2 = new THREE.Vector3(), _up = new THREE.Vector3(0, 1, 0);
 /**
@@ -349,6 +432,22 @@ const _e = new THREE.Euler(), _qi = new THREE.Quaternion(), _hw = new THREE.Vect
 const FP_EYE = { up: 0.11, fwd: 0.1, lean: 0.14, clipUp: 0.06, clipR: 0.14 };
 /** First person: how far the rod's hold moves (angler space, m): carrying, plus extra while fishing. */
 const FP_ROD = { x: 0.0, y: 0.14, yFish: 0.22, z: 0.12, zFish: 0.2 };
+/** First person: the most the body's facing trails a mouse turn (rad). */
+const FP_LAG = 0.3;
+/**
+ * First-person chop (angler space: +z ahead, -x the right hand's side; m and rad). up: the hand at the top of the
+ * wind-up, the way the handle runs from it and the way the edge faces. hitDir / hitEdge: the same as the blade
+ * lands. head: grip to the blade along the handle. reach: nearest / furthest the blade lands ahead; eye, below,
+ * low, high: it lands where the eyes look (eye height, this far below the view, kept between low and high).
+ * arc: the strike's swing out (up, ahead) at its middle; hold: seconds in the bark; recoil: the bounce back.
+ * lift / nod: the view's lift on the wind-up and dip at the hit (rad).
+ */
+const FP_CHOP = {
+  up: { at: [-0.3, 1.36, 0.56], dir: [-0.25, 0.8, -0.35], edge: [0.15, 0.3, 1] },
+  hitDir: [0.8, 0.12, 0.58], hitEdge: [-0.55, -0.2, 0.8], head: 0.36,
+  reach: [0.55, 0.92], eye: 1.59, below: 0.2, low: 0.8, high: 1.4,
+  arc: [0.06, 0.1], hold: 0.08, recoil: 0.03, lift: 0.03, nod: 0.14,
+};
 /** Handle radii the fists close round (m): reel knob, tiller twist grip, hatchet handle. */
 const KNOB_R = 0.012, TILLER_R = 0.022, AXE_R = 0.016;
 const AXE_BOW = 0.009;

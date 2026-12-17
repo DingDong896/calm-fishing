@@ -267,7 +267,7 @@ export class BoatMode {
       else if (u.walk(nx, this.local.z) != null) this.local.x = nx;
       else if (u.walk(this.local.x, nz) != null) this.local.z = nz;
       walked = before.distanceTo(this.local) / Math.max(dt, 1e-4);
-      if (walked > 0.05) p.heading = Math.atan2(m.x, m.z);
+      if (walked > 0.05 && !p._fpTurns()) p.heading = Math.atan2(m.x, m.z);   // first person: faces the view (fpEye)
     }
 
     this._sail(dt, 0, 0); // glide to a stop

@@ -72,7 +72,7 @@ export function createRealAngler(opts) {
 const _S = new THREE.Vector3(), _E = new THREE.Vector3(), _W = new THREE.Vector3(), _G = new THREE.Vector3();
 const _T = new THREE.Vector3(), _Tw = new THREE.Vector3(), _P = new THREE.Vector3(), _d = new THREE.Vector3();
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _q = new THREE.Quaternion(), _qp = new THREE.Quaternion();
-const _qw = new THREE.Quaternion(), _y = new THREE.Vector3(), _c = new THREE.Vector3(), _dir = new THREE.Vector3();
+const _qw = new THREE.Quaternion(), _y = new THREE.Vector3(), _c = new THREE.Vector3(), _dir = new THREE.Vector3(), _F = new THREE.Vector3();
 
 export class RealAngler {
   constructor({ hands = 'anatomical' } = {}) {
@@ -252,6 +252,8 @@ export class RealAngler {
   /**
    * targets: { right, left } points in root space where each hand should grip (Vector3, or null to keep
    * the clip's arm). Optional rightDir / leftDir (root space): the direction the held object runs.
+   * Optional rightFace / leftFace (with a Dir): { local, dir }, an axis of the grip bone (its own space) and
+   * the root-space direction it should face: the hand then also turns about the held object (a blade's edge).
    * Call after animate() each frame; the next animate() restores the clip pose.
    */
   reach(targets = {}) {
@@ -262,13 +264,15 @@ export class RealAngler {
       const side = this._side[hand];
       const sx = side === 'Left' ? 1 : -1;
       _P.set(0.8 * sx, -0.6, -1.2).transformDirection(this.root.matrixWorld);
-      const dir = targets[`${hand}Dir`];
+      const dir = targets[`${hand}Dir`], face = targets[`${hand}Face`];
+      if (face) _F.copy(face.dir).transformDirection(this.root.matrixWorld);
       this._solveArm(side, _T.copy(t).applyMatrix4(this.root.matrixWorld), _P,
-        dir ? _dir.copy(dir).transformDirection(this.root.matrixWorld) : null);   // own vector: _d is scratch below
+        dir ? _dir.copy(dir).transformDirection(this.root.matrixWorld) : null,   // own vector: _d is scratch below
+        face ? face.local : null);
     }
   }
 
-  _solveArm(side, T, pole, dir) {
+  _solveArm(side, T, pole, dir, faceLocal = null) {
     const up = this.bones[`${side}Arm`], lo = this.bones[`${side}ForeArm`];
     const hand = this.bones[`${side}Hand`], grip = this.bones[`${side}HandGrip`];
     // with a direction, the hand's final world rotation is fixed up front (the clip's hand, turned so the grip
@@ -279,6 +283,16 @@ export class RealAngler {
       _y.set(0, 1, 0).applyQuaternion(_q);
       _qp.setFromUnitVectors(_y.normalize(), _c.copy(dir).normalize());
       Qh = hand.getWorldQuaternion(new THREE.Quaternion()).premultiply(_qp);
+      if (faceLocal) { // then twist about dir until the grip's faceLocal axis points along _F (both seen across dir)
+        _c.copy(dir).normalize();
+        _a.copy(faceLocal).applyQuaternion(_q).applyQuaternion(_qp);
+        _a.addScaledVector(_c, -_a.dot(_c));
+        _b.copy(_F).addScaledVector(_c, -_F.dot(_c));
+        if (_a.lengthSq() > 1e-8 && _b.lengthSq() > 1e-8) {
+          const ang = Math.atan2(_c.dot(_S.crossVectors(_a, _b)), _a.dot(_b));
+          Qh.premultiply(_qp.setFromAxisAngle(_c, ang));
+        }
+      }
     }
     for (let it = 0; it < (dir ? 2 : 3); it++) {
       up.getWorldPosition(_S); lo.getWorldPosition(_E); hand.getWorldPosition(_W); grip.getWorldPosition(_G);
