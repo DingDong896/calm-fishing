@@ -115,9 +115,10 @@ export class CameraRig {
     // pulls in quickly and eases back out
     this._boom = want < this._boom ? want : this._boom + (want - this._boom) * Math.min(1, dt * 5);
     this.camera.position.copy(this._smooth).addScaledVector(dir, this._boom);
-    // keep the camera above the ground and the sea (it can't sink into a hillside)
+    // keep the camera above the ground (it can't sink into a hillside or the sea floor); over water
+    // dragging the view low takes it under the surface, where the underwater view takes over
     const cp2 = this.camera.position;
-    const floor = Math.max(heightAt(cp2.x, cp2.z), 0) + 0.45;
+    const floor = heightAt(cp2.x, cp2.z) + 0.45;
     if (cp2.y < floor) cp2.y = floor;
     this.camera.lookAt(this._smooth);
     this._applyShake(dt);
