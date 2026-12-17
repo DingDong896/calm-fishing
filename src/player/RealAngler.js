@@ -84,7 +84,7 @@ const TWIST_MOST = 1.3 * Math.PI;
  * wrist bends (rad); body, a box round the torso (root space, m: its middle x, half width, front and back z, top) the
  * elbow is kept out of, at cost (per metre inside).
  */
-const KNOB_ARM = { pole: [0.55, -1, -0.2], keep: 0.4, step: 0.06, tilt: 0.35,
+const KNOB_ARM = { pole: [0.55, -1, -0.2], keep: 1.2, step: 0.06, tilt: 0.35,
   body: { x: 0.015, half: 0.19, z: [-0.14, 0.15], top: 1.42, cost: 12 } };
 /** A forearm wound round past half a turn unwinds (`step` rad a frame) once the wanted roll is within `within` (rad). */
 const UNWIND = { within: 0.6 * Math.PI, step: 0.08 };

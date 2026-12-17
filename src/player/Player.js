@@ -256,9 +256,11 @@ export class Player {
     // third person: the wind-up brings the rod hand up toward the rod shoulder, so the rod goes back over it (seen
     // from behind it leans out over the shoulder instead of standing straight up), and the whip brings it down again
     const cu = this._castUp() * (1 - fk);
-    _holdT.set(lerp(cx, K.x + SEAT_SHIFT[0] * sf, ac) + CAST_UP[0] * cu + nc * sw.x,
-      lerp(cy, K.y + SEAT_SHIFT[1] * sf, ac) + CAST_UP[1] * cu + nc * sw.y,
-      lerp(cz, K.z + SEAT_SHIFT[2] * sf, ac) + CAST_UP[2] * cu + nc * sw.z);
+    // steering (A/D in the fight): the rod sweeps low and out to that side (STEER), the fist a little lower
+    const sa = this._steerSweep(rig, dt) * ac, sw2 = smooth01(Math.abs(sa)), sDir = Math.sign(sa);
+    _holdT.set(lerp(cx, K.x + SEAT_SHIFT[0] * sf, ac) + CAST_UP[0] * cu + nc * sw.x + STEER.hold[sDir > 0 ? 0 : 1][0] * sw2,
+      lerp(cy, K.y + SEAT_SHIFT[1] * sf, ac) + CAST_UP[1] * cu + nc * sw.y + STEER.hold[sDir > 0 ? 0 : 1][1] * sw2,
+      lerp(cz, K.z + SEAT_SHIFT[2] * sf, ac) + CAST_UP[2] * cu + nc * sw.z + STEER.hold[sDir > 0 ? 0 : 1][2] * sw2);
     // the hold goes with the chest: its twist (the steering turn included) about the spine, and its lean back raising the
     // hands a little, so the arms keep their shape as the body moves
     const P = this.real ? this.character.pose : null;
@@ -275,8 +277,18 @@ export class Player {
       this._fpHold(_holdF, ac);
       pitch += fk * ac * (THREE.MathUtils.clamp(pitch, FP_PITCH.most, FP_PITCH.least) - pitch);
       swing += fk * ac * FP_PITCH.swing;
+      const fh = STEER.fpHold[sDir > 0 ? 0 : 1];
+      _holdF.x += fh[0] * sw2; _holdF.y += fh[1] * sw2; _holdF.z += fh[2] * sw2;
       _holdE.lerpVectors(_holdT, _holdF, fk);
     } else _holdE.copy(_holdT);
+    // steering: the rod turned toward its sweep (STEER: so far up and out to that side, angler space), a little of the
+    // rig's pump and wind kept on top
+    const lw = smooth01(this._steerLow ?? 0) * ac;
+    if (lw > 0.001) {
+      const A = STEER.azim[sDir > 0 ? 0 : 1] * sDir * (1 - fk) + STEER.fpAzim[sDir > 0 ? 0 : 1] * sDir * fk;
+      const E = lerp(STEER.elev, STEER.fpElev, fk) - STEER.pump * ((rig?.pitch ?? STEER.mean) - STEER.mean);
+      pitch = lerp(pitch, -E, lw); swing = lerp(swing, A, sw2);   // (the rod's rotation order is YXZ: rise, then round)
+    }
     _holdT.lerp(SLUNG, st); _holdE.lerp(SLUNG, st);
     this._outerRod.subVectors(_holdE, _holdT);  // the first-person lift (the photoreal fists measure it below)
     pitch = pitch + (-1.92 - pitch) * st;   // past vertical: leaning back over the shoulder
@@ -333,6 +345,21 @@ export class Player {
     const to = [k.at[0], k.at[1], k.at[2], k.p, k.s], f = ['x', 'y', 'z', 'p', 's'];
     for (let i = 0; i < 5; i++) { S[f[i]] = spring(S[f[i]], S.v[i], to[i], w, dt); S.v[i] = _sp.v; }
     return S;
+  }
+
+  /**
+   * How far the rod is swept out to the side by steering (A/D in the fight): -1 (right) .. 1 (left), from the rig's own
+   * smoothed steer, eased on a spring (STEER.w) so the sweep starts and stops softly; 0 out of the fight. Also keeps
+   * _steerLow, how far down the rod is held (0..1).
+   */
+  _steerSweep(rig, dt) {
+    const s = rig?.state, want = s === 'fight' ? THREE.MathUtils.clamp(rig.steer || 0, -1, 1) : 0;
+    this._steerK = spring(this._steerK ?? 0, this._steerV ?? 0, want, STEER.w, dt); this._steerV = _sp.v;
+    // (how low the rod is kept: up as fast as the sweep, but let go of slowly, so sweeping from one side across to the
+    // other the rod stays low as it passes the front instead of rising there for a moment)
+    const a = Math.min(1, Math.abs(this._steerK)), l = this._steerLow ?? 0;
+    this._steerLow = a > l ? a : l + (a - l) * Math.min(1, dt * STEER.letGo * (s === 'fight' ? 1 : 3));
+    return THREE.MathUtils.clamp(this._steerK, -1, 1);
   }
 
   /**
@@ -972,10 +999,22 @@ const CARRY = [0.21, 0.97, 0.24], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -
  * cast, present): the fist low in front, the rig's strokes as they are.
  */
 const KEY = {
-  ready: { at: [0.15, 1.06, 0.33], p: -0.12, s: -0.1 },
-  fight: { at: [0.14, 1.1, 0.31], p: 0, s: -0.08 },
+  ready: { at: [0.13, 1.03, 0.32], p: -0.12, s: -0.2 },
+  fight: { at: [0.13, 1.07, 0.3], p: 0, s: -0.18 },
   lift: { at: [0.14, 1.16, 0.3], p: 0, s: -0.04 },
   cast: { at: [0.12, 1.0, 0.3], p: 0, s: 0 },
+};
+/**
+ * Steering (A/D in the fight; Player._steerSweep): the rod sweeps low and out to that side, the butt back by the hip.
+ * elev: the rod's rise (rad above level) at full sweep, and pump: how much of the rig's pump and wind stays on it (per rad
+ * of the rig's pitch off mean); azim: how far round it points (rad from straight ahead) to the left [0] and the right [1];
+ * hold: the fist's move (angler space, m, before the chest's turn) to the left and the right. First person (fp...): the
+ * same for the eye's own hold, so the rod lies off to the side of the view, lower. w: the sweep's spring (rad/s);
+ * letGo: how fast (per s) the rod rises again once the sweep eases off.
+ */
+const STEER = {
+  elev: 0.5, pump: 0.4, mean: -0.75, azim: [0.95, 1.05], hold: [[0.02, -0.06, 0.0], [-0.06, -0.08, 0.02]],
+  fpElev: 0.35, fpAzim: [0.85, 0.8], fpHold: [[0.05, -0.06, -0.01], [-0.03, -0.04, 0.0]], w: 7, letGo: 2.5,
 };
 /** The key pose's spring (rad/s): changing state (ease, settles in about 0.6 s), and in the charge and cast (quicker). */
 const KEY_W = { ease: 7, cast: 14 };
@@ -1009,7 +1048,7 @@ const NEAR_POLE = new Set(['knob', 'rear', 'fore', 'free']), OFF_POLE = [0.35, -
  */
 const ROD_ELBOW_R = 0.6, ROD_TWIST_R = 0.85;
 /** The rod arm's elbow pole (RealAngler reach's face.pole: out, up, ahead): down by the side, a little out and back. */
-const ROD_POLE = [0.45, -1, -0.3];
+const ROD_POLE = [0.25, -1, -0.25];
 /**
  * The rod's butt as Player._clearButt keeps it out of the body (rod space, m): from `from` behind the reel seat (the
  * back of the fist) to the end cap at `to`, and its radius with a little room.
@@ -1033,7 +1072,7 @@ const SLUNG = new THREE.Vector3(0.16, 0.98, -0.21);
  */
 const REACH_R = 0.44, REACH_L = 0.44, REACH_R_MIN = 0.16;
 /** The other arm's most reach to the reel handle's hub (m): the knob goes round it, a crank's length further at most. */
-const REACH_KNOB = 0.47;
+const REACH_KNOB = 0.52;
 /**
  * The rod arm's elbow (RealAngler SWIVEL): the most its way round the shoulder-wrist line turns (rad/s), holding the
  * rod (hold) and in the cast's wind-up and whip (free); eased between at `ease` a second.
