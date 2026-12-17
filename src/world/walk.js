@@ -3,6 +3,7 @@ import { onDock, DOCK } from './Dock.js';
 import { HOUSE } from './houseSpot.js';
 import { OBSTACLES } from './Scenery.js';
 import { onJetty, pineObstacleAt, JETTY } from './pineIsle.js';
+import { solidAt } from './solids.js';
 
 /**
  * Where people can stand: the island terrain (including the shallows you can
@@ -40,10 +41,13 @@ export function groundAt(x, z) {
   return Math.max(heightAt(x, z), -0.35);
 }
 
-/** Tree trunks, boulders, cove cliffs and the lighthouse are solid (circles from Scenery.js). */
+/**
+ * Tree trunks, boulders, cove cliffs and the lighthouse are solid (circles from Scenery.js), and so are
+ * the village stalls and shops, the kitchen, the boards and the dock fittings (solids.js).
+ */
 export function hitsScenery(x, z) {
   for (const o of OBSTACLES) { const dx = x - o.x, dz = z - o.z; if (dx * dx + dz * dz < o.r * o.r) return true; }
-  return pineObstacleAt(x, z);
+  return pineObstacleAt(x, z) || solidAt(x, z) !== null;
 }
 
 /** The village garden beds are solid: you tend them from the edge (a little room for the body). */
