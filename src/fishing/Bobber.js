@@ -348,6 +348,7 @@ export class Bobber {
     if (!this.line.visible) {
       this._wasOn = false; handoverReset(this._endH); handoverReset(this._floatH);
       this.leader.visible = false; this.mouthValid = false; this._leap.on = false;
+      this.rope.ready = false;   // shown again: laid out afresh from the tip to the float (see _updateLine)
       return;
     }
     const gp = this.group.position;
@@ -679,7 +680,9 @@ export class Bobber {
   /** The line from the rod tip to the float: a rope that goes slack or pulls straight with the tension. */
   _updateLine(t, dt, a, b, tension, onWater) {
     const rope = this.rope;
-    if (!rope.ready) rope.reset(a, a);
+    // a line that has just come into view starts straight from the tip to the float, not from wherever it was
+    // left (or bunched up at the tip): nothing to unravel on its first frames
+    if (!rope.ready) rope.reset(a, b);
     if (dt <= 0) return;
     this._lineT = t;
     const dist = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);

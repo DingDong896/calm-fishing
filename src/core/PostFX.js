@@ -4,6 +4,7 @@ import { GRAPHICS_KEYS } from './Settings.js';
 import { installFilmToneMapping } from '../render/passes/filmLook.js';
 import { installShadowCascade } from '../render/passes/shadowCascade.js';
 import { Underwater } from '../render/Underwater.js';
+import { terrainTexturesLoading } from '../world/terrainMaterial.js';
 
 // both patch three's shared shader text, so they have to run before any material compiles
 const FILM_TONE_MAPPING = installFilmToneMapping();
@@ -71,10 +72,13 @@ export class PostFX {
     const work = (async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       await this.ready;
+      // a sharper ground texture set for the new setting: in place before its upload below (not on a drawn frame)
+      await Promise.race([terrainTexturesLoading(), new Promise((resolve) => setTimeout(resolve, 5000))]);
       if (job !== this._settling) return;
       await this.stack?.compilePasses?.();
       this.underwater.prepareCompile();
       await pipeline.compileAsync();
+      if (job === this._settling) await pipeline.warmDraw();
     })();
     this.settled = Promise.race([work, timeout]).catch((e) => console.warn('Shader pre-compile skipped', e)).finally(release);
   }

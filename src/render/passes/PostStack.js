@@ -10,7 +10,7 @@
  * It looks like a composer to RenderPipeline: render(dt), setSize, setPixelRatio, dispose.
  * Loaded with import() by PostFX.js; N8AO is loaded only when ambient occlusion is on.
  */
-import { HalfFloatType, Vector3 } from 'three';
+import { BufferGeometry, Float32BufferAttribute, HalfFloatType, Mesh, OrthographicCamera, Vector3 } from 'three';
 import { EdgeDetectionMode, EffectComposer, EffectPass, FXAAEffect, RenderPass, SMAAEffect, SMAAPreset } from 'postprocessing';
 import { BloomStage } from './BloomStage.js';
 import { SunShaftsPass } from './SunShaftsPass.js';
@@ -126,6 +126,48 @@ export class PostStack {
       try { await r.compileAsync(pass.scene, pass.camera); } catch { /* compiles on first use instead */ }
       finally { pass.fullscreenMaterial = own; r.setRenderTarget(previous); }
     }
+    await this._compileInner(jobs.map((j) => j[1]));
+  }
+
+  /**
+   * The materials passes keep for themselves (ambient occlusion's blur and composite, the edge and weight
+   * steps of SMAA, the sun shafts' mask...): they draw into the passes' own buffers, and used to compile on
+   * the first frame after a graphics change. Their textures (SMAA's lookup images, noise) are sent ahead too.
+   */
+  async _compileInner(done) {
+    const r = this.renderer, skip = new Set(done), found = new Set(), seen = new Set();
+    const SKIP = /^(renderer|scene|camera|mainScene|mainCamera|composer|inputBuffer|outputBuffer)$/;
+    const walk = (v, depth) => {
+      if (!v || typeof v !== 'object' || seen.has(v) || depth > 6) return; // (SMAA's steps sit 6 deep: pass, effects, effect, step, screen, material)
+      seen.add(v);
+      if (v.isMaterial) { if (!skip.has(v) && (v.isShaderMaterial || v.isRawShaderMaterial)) found.add(v); return; }
+      if (v.isTexture || v.isWebGLRenderTarget || v.isBufferGeometry || v.isCamera || v.isScene) return;
+      if (v.isObject3D) { if (v.material) walk(v.material, depth + 1); return; }
+      if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return; }
+      if (v instanceof Map || v instanceof Set) { for (const x of v.values()) walk(x, depth + 1); return; }
+      if (ArrayBuffer.isView(v)) return;
+      for (const k of Object.keys(v)) if (!SKIP.test(k)) walk(v[k], depth + 1);
+    };
+    for (const pass of this.composer.passes) walk(pass, 0);
+    if (this.underwater) walk(this.underwater, 0);
+    if (!found.size) return;
+    const quad = this._warmQuad ||= new Mesh(new BufferGeometry()
+      .setAttribute('position', new Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3))
+      .setAttribute('uv', new Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2)));
+    const cam = this._warmCam ||= new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const previous = r.getRenderTarget(), jobs = [];
+    r.setRenderTarget(this.composer.outputBuffer);
+    try {
+      for (const m of found) {
+        quad.material = m;
+        try { jobs.push(r.compileAsync(quad, cam)); } catch { /* compiles on first use instead */ }
+        for (const u of Object.values(m.uniforms || {})) {
+          const t = u?.value;
+          if (t?.isTexture && !t.isRenderTargetTexture && t.version > 0 && t.image) { try { r.initTexture(t); } catch { /* sent on first use */ } }
+        }
+      }
+    } finally { r.setRenderTarget(previous); quad.material = null; }
+    await Promise.all(jobs);
   }
 
   /** The target the scene itself is drawn into (for compiling shaders ahead of time). */
@@ -155,6 +197,7 @@ export class PostStack {
   setSize(w, h, updateStyle) { this.composer.setSize(w, h, updateStyle); }
 
   dispose() {
+    this._warmQuad?.geometry.dispose();
     if (this.underwater && !this._uwOn) this.underwater.dispose();
     // N8AO's pass has no dispose of its own: the composer's generic one frees only its render targets,
     // materials and textures, not the helpers that hold them (the depth mip atlas with its float

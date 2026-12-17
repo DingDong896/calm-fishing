@@ -281,6 +281,7 @@ export class FishingController {
           this.fight = new FishFight(this.pending, this.size, dist, this.gear());
           this.bobber.setFish(this.pending, this.size);
           this.bobber.showFish(false);
+          this.hud.prepareCatch?.(this.pending); // the catch card's portrait, made a little at a time during the fight
           this.jumpT = 0; this._lastThrash = 0; this._msg = '';
           this.swimmer.fight();
           this.splash.burst(this.pos, 16, 0.9);

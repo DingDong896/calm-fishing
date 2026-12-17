@@ -128,6 +128,14 @@ export function loadTerrainTextures() {
     track('coral', loadTile('coral.webp').then((t) => { tex.coral.value = t; })),
   ]);
   if (!isLow()) normalPromise ??= track('ground detail', loadArray('_n.jpg', NORMAL_SIZE, false).then((t) => { tex.normal.value = t; }));
+  return terrainTexturesLoading();
+}
+
+/**
+ * The downloads asked for so far (none started here), for a graphics change to wait for: a sharper set
+ * arriving later would otherwise be sent to the graphics card on the first frame that draws it.
+ */
+export function terrainTexturesLoading() {
   return Promise.all([colorPromise, tilePromise, normalPromise]);
 }
 
@@ -607,6 +615,8 @@ export function createTerrainMaterial(mask, places = {}) {
   mat.customProgramCacheKey = () => `ground${pine ? '-pine' : ''}${mat.defines.GROUND_TEX ? 1 : 0}${mat.defines.GROUND_DETAIL ? 1 : 0}`;
 
   materials.add(mat);
+  // the textures its shader reads, for sending to the graphics card ahead of time (RenderPipeline.uploadTextures)
+  mat.userData.textures = () => [tex.color.value, tex.normal.value, tex.caustic.value, tex.coral.value, tex.noise.value];
   mat.userData.sync();
   Quality.on('foliage', () => {
     loadTerrainTextures();

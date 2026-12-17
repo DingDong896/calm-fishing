@@ -28,6 +28,7 @@ import { DockScreen } from '../ui/DockScreen.js';
 import { RadioScreen } from '../ui/RadioScreen.js';
 import { RenderPipeline } from '../render/RenderPipeline.js';
 import { prepareSkins, pumpSkins } from '../fishing/fishModel.js';
+import { pumpPreviews } from '../catalog/FishPreview.js';
 import { FISH } from '../data/fish.js';
 import { zoneAt } from '../world/zones.js';
 
@@ -152,6 +153,7 @@ export class Game {
    * The likeliest first: the waters within a long cast of the camera, the rod's level, by how common they are.
    */
   _prepareSkins(dt) {
+    pumpPreviews(); // portraits for the catch card and the catalog, made the same way (catalog/FishPreview.js)
     if (this.pipeline.hold) return;
     this._skinT = (this._skinT ?? 3) - dt;
     if (this._skinT <= 0) {

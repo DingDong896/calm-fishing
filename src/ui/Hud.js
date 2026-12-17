@@ -175,6 +175,7 @@ export class Hud {
     document.body.appendChild(root);
     this.status = root.querySelector('#status');
     this.card = root.querySelector('#card');
+    this._buildCard();
     this.power = root.querySelector('#power');
     this.powerFill = root.querySelector('#powerFill');
     this.edge = root.querySelector('#edge');
@@ -378,23 +379,58 @@ export class Hud {
     if (this._cardPending && (!this._holdCard || performance.now() - this._cardPending > 8000)) this._showCard();
   }
 
+  /**
+   * The catch card's elements, made once: a catch only fills them in. (Building the card from HTML on the
+   * catch made the browser parse, style and lay out a new tree in that frame.)
+   */
+  _buildCard() {
+    const el = (cls, tag = 'div') => { const e = document.createElement(tag); if (cls) e.className = cls; return e; };
+    const c = this._c = {
+      isNew: el('c-new'), pic: el('c-pic'), img: el('', 'img'), blob: el(''), name: el('c-name'),
+      rarRow: el(''), rar: el('c-rar', 'span'), wt: el('c-wt'), wtText: document.createTextNode(''), size: el('', 'span'),
+      rec: el('c-rec'), blurb: el('c-blurb'),
+    };
+    c.isNew.textContent = '★ NEW CATALOG ENTRY ★';
+    c.rec.textContent = '★ New personal best!';
+    c.img.alt = '';
+    c.blob.style.cssText = 'width:84px;height:34px;margin:30px auto;border-radius:50% 60% 60% 50%/60%';
+    c.pic.append(c.img, c.blob);
+    c.rarRow.append(c.rar);
+    c.wt.append(c.wtText, c.size);
+    this.card.replaceChildren(c.isNew, c.pic, c.name, c.rarRow, c.wt, c.rec, c.blurb);
+    this._fillCard(FISH[0], 0, 0, {});
+  }
+
+  _fillCard(fish, size, kg, { isNew, isRecord }, img = '') {
+    const r = RARITY[fish.rarity], c = this._c;
+    c.isNew.style.display = isNew ? '' : 'none';
+    c.pic.style.background = `radial-gradient(ellipse at 50% 45%, #f4fbfa 0%, #d6ece9 55%, ${r.color}66 130%)`;
+    if (img) { if (c.img.getAttribute('src') !== img) c.img.src = img; c.img.style.display = ''; c.blob.style.display = 'none'; }
+    else { c.img.style.display = 'none'; c.blob.style.display = ''; c.blob.style.background = fish.color; }
+    c.name.textContent = fish.name;
+    c.rar.style.background = r.color;
+    c.rar.textContent = r.label;
+    c.wtText.data = `${formatWeight(kg)} `;
+    c.size.textContent = `· ${size} cm`;
+    c.rec.style.display = isRecord ? '' : 'none';
+    c.blurb.textContent = fish.blurb;
+  }
+
+  /**
+   * The portrait of the fish just hooked, made a step at a time while it is played, so the catch card has it
+   * ready (FishPreview.prepare). Unused if it gets away.
+   */
+  prepareCatch(fish) {
+    try { getFishPreview().prepare(fish, { w: 360, h: 210 }); } catch (e) { /* made on the catch instead */ }
+  }
+
   showCatch(fish, size, kg, { isNew, isRecord }) {
     const r = RARITY[fish.rarity];
     // a studio portrait of the actual fish (same 3D model as in the water and the catalog)
     let img = '';
     try { img = getFishPreview().snapshot(fish, { w: 360, h: 210 }); } catch (e) { console.warn('fish portrait failed', e); }
-    const portrait = img
-      ? `<img alt="" src="${img}">`
-      : `<div style="width:84px;height:34px;margin:30px auto;border-radius:50% 60% 60% 50%/60%;background:${fish.color}"></div>`;
     this.card.style.boxShadow = `0 12px 36px rgba(0,0,0,.35), 0 0 0 2px ${r.color}55, 0 0 28px ${r.color}44`;
-    this.card.innerHTML = `
-      ${isNew ? '<div class="c-new">★ NEW CATALOG ENTRY ★</div>' : ''}
-      <div class="c-pic" style="background:radial-gradient(ellipse at 50% 45%, #f4fbfa 0%, #d6ece9 55%, ${r.color}66 130%)">${portrait}</div>
-      <div class="c-name">${fish.name}</div>
-      <div><span class="c-rar" style="background:${r.color}">${r.label}</span></div>
-      <div class="c-wt">${formatWeight(kg)} <span>· ${size} cm</span></div>
-      ${isRecord ? '<div class="c-rec">★ New personal best!</div>' : ''}
-      <div class="c-blurb">${fish.blurb}</div>`;
+    this._fillCard(fish, size, kg, { isNew, isRecord }, img);
     clearTimeout(this._cardTimer);
     this.card.classList.remove('show');
     this._cardShownAt = 0;

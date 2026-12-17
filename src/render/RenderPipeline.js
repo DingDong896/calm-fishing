@@ -12,7 +12,7 @@
  * which would show the page background instead of the held picture (e.g. switching to Low lowers the resolution).
  * Safe to import in Node (no DOM access at module top level).
  */
-import { Group, Vector2 } from 'three';
+import { BackSide, DoubleSide, FrontSide, Group, MeshDepthMaterial, Vector2, WebGLRenderTarget } from 'three';
 import { runWarmups, nextFrame } from './warmup.js';
 
 export class RenderPipeline {
@@ -36,6 +36,19 @@ export class RenderPipeline {
     const s = renderer.getSize(new Vector2());
     this._w = s.x || 1;
     this._h = s.y || 1;
+  }
+
+  /** Integrated or mobile graphics (by the name the browser gives), where compiling while drawing shows. */
+  get slowGpu() {
+    if (this._slowGpu === undefined) {
+      let name = '';
+      try {
+        const gl = this.renderer.getContext(), ext = gl.getExtension('WEBGL_debug_renderer_info');
+        name = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || '');
+      } catch { /* unknown: treated as fast */ }
+      this._slowGpu = /Intel(?!.*\bArc\b)|UHD|Iris|HD Graphics|Mali|Adreno|PowerVR|Radeon\(TM\)|Vega \d|SwiftShader|llvmpipe|Basic Render/i.test(name);
+    }
+    return this._slowGpu;
   }
 
   /** While true nothing is drawn and the canvas is not resized, so the last picture stays on screen. */
@@ -114,14 +127,59 @@ export class RenderPipeline {
     await runWarmups(ctx, { now: true });
     // things that only show up later in play (render/warmup.js): compiled in the background once the game
     // runs, where the driver can compile in parallel; otherwise right here with the scene
-    const parallel = r.extensions.has('KHR_parallel_shader_compile');
+    // (on integrated graphics the driver's work on them still held up drawing now and then, a few hundred
+    // milliseconds at a time: there they are compiled with the scene too, behind the loading screen)
+    const parallel = r.extensions.has('KHR_parallel_shader_compile') && !this.slowGpu;
     const extra = parallel ? [] : await runWarmups(ctx, { now: false });
     const visiting = new Group();
     visiting.name = 'warm-up';
     for (const o of extra) visiting.add(o);
     if (extra.length) scene.add(visiting);
-    try { await this._compileScene(sliceMs); } finally { if (extra.length) scene.remove(visiting); }
+    try {
+      await this._compileScene(sliceMs);
+      await this.compileShadows();
+    } finally { if (extra.length) scene.remove(visiting); }
+    await this.finishPrograms(sliceMs);
     if (parallel) this._warmLater(job, ctx);
+  }
+
+  /**
+   * Draw the scene once where it isn't seen (the post-processing chain's scene buffer). On Direct3D the browser
+   * builds each shader's final form for the buffer it draws into on its first real draw, a wait the program
+   * compile ahead doesn't cover (up to a second in all on integrated graphics after a graphics change): this
+   * way it falls in the loading screen or the held picture, not on the first frame shown.
+   */
+  async warmDraw() {
+    const r = this.renderer, target = this.composer?.sceneTarget;
+    if (!target) return;
+    const previous = r.getRenderTarget();
+    r.setRenderTarget(target);
+    try { r.render(this.scene, this.camera); } catch (e) { console.warn('Warm-up draw skipped', e); } finally { r.setRenderTarget(previous); }
+    await nextFrame();
+    await nextFrame();
+  }
+
+  /**
+   * Finish the programs compiled ahead. The first time three draws with a program it reads back its info log and
+   * its list of uniforms and attributes, each a wait on the graphics process (on integrated graphics often longer
+   * than the compile itself): after a graphics change that came to a second on the first drawn frame. Done here
+   * a few programs at a time instead. Programs still compiling are left for a later call (or their first draw).
+   */
+  async finishPrograms(sliceMs = 8) {
+    const r = this.renderer;
+    let start = performance.now();
+    for (const p of [...(r.info.programs || [])]) {
+      if (p.__finished) continue;
+      try {
+        if (!p.isReady()) continue;
+        p.getUniforms(); p.getAttributes();
+        p.__finished = true;
+      } catch { /* left for its first draw */ }
+      if (performance.now() - start > sliceMs) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        start = performance.now();
+      }
+    }
   }
 
   /**
@@ -146,11 +204,86 @@ export class RenderPipeline {
         let done;
         try { done = r.compileAsync(m, this.camera, this.scene); } finally { r.setRenderTarget(previous); }
         await done;
+        await this.finishPrograms(4);
         await nextFrame();
       }
     } catch (e) {
       console.warn('Warm-up skipped', e);
     }
+  }
+
+  /**
+   * The shadow pass's own shaders: the renderer makes a depth material per caster on the first frame that draws
+   * shadows and compiles it right there (half a second or more on integrated graphics after a graphics change).
+   * Here the same depth materials are compiled ahead, in parallel: three keeps one program per shader key, so
+   * the shadow pass then finds them ready. The stand-ins stay: a caster outside the shadow box today may come
+   * into it later, and its program has to be there then too (they are freed with the pipeline).
+   */
+  async compileShadows() {
+    const r = this.renderer, scene = this.scene;
+    if (!r.shadowMap.enabled) return;
+    let light = null;
+    scene.traverseVisible((o) => { if (!light && o.isLight && !o.isPointLight && o.castShadow && o.shadow) light = o; });
+    if (!light) return;
+    const cam = light.shadow.camera;
+    // the shadow pass draws without the scene's fog and environment, into a render target
+    const shadowScene = Object.create(scene);
+    shadowScene.fog = null; shadowScene.environment = null; shadowScene.overrideMaterial = null;
+    this._shadowRT ||= new WebGLRenderTarget(1, 1);
+    const warm = this._shadowWarm ||= { base: null, made: new Map(), list: [] };
+    warm.base ||= new MeshDepthMaterial();
+    const SIDE = { [FrontSide]: BackSide, [BackSide]: FrontSide, [DoubleSide]: DoubleSide };
+    // as WebGLShadowMap.getDepthMaterial does it
+    const depthFor = (object, m) => {
+      let d = object.customDepthMaterial;
+      if (!d) {
+        d = warm.made.get(m);
+        if (!d) { d = warm.base.clone(); warm.made.set(m, d); warm.list.push(d); }
+      }
+      d.visible = m.visible; d.wireframe = m.wireframe;
+      d.side = m.shadowSide !== null ? m.shadowSide : SIDE[m.side];
+      d.alphaMap = m.alphaMap; d.alphaTest = m.alphaToCoverage === true ? 0.5 : m.alphaTest; d.map = m.map;
+      d.clipShadows = m.clipShadows; d.clippingPlanes = m.clippingPlanes; d.clipIntersection = m.clipIntersection;
+      d.displacementMap = m.displacementMap; d.displacementScale = m.displacementScale; d.displacementBias = m.displacementBias;
+      d.wireframeLinewidth = m.wireframeLinewidth; d.linewidth = m.linewidth;
+      return d;
+    };
+    const casters = [];
+    const visit = (o) => {
+      if (!o.visible) return;
+      if ((o.isMesh || o.isLine || o.isPoints) && o.castShadow && o.material) casters.push(o);
+      for (const c of o.children) visit(c);
+    };
+    visit(scene);
+    const seen = new Set(), pending = [];
+    let start = performance.now();
+    for (const o of casters) {
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      const depth = mats.filter((m) => m && m.visible).map((m) => depthFor(o, m));
+      if (!depth.length) continue;
+      // one stand-in per kind of caster: the object itself (its instancing, skinning, morphs) with the depth material
+      const key = depth.map((d) => d.uuid).join() + (o.isInstancedMesh ? 'i' : '') + (o.isSkinnedMesh ? 's' : '') + (o.isBatchedMesh ? 'b' : '')
+        + (o.geometry?.morphAttributes?.position ? 'm' : '') + (o.receiveShadow ? 'r' : '') + (o.instanceColor ? 'c' : '');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const proxy = Object.create(o);
+      proxy.children = [];
+      proxy.material = Array.isArray(o.material) ? o.material.map((m) => (m && m.visible ? depthFor(o, m) : m)) : depth[0];
+      const previous = r.getRenderTarget();
+      r.setRenderTarget(this._shadowRT);
+      try { pending.push(r.compileAsync(proxy, cam, shadowScene)); } catch { /* compiled on first use instead */ } finally { r.setRenderTarget(previous); }
+      if (performance.now() - start > 8) { await new Promise((resolve) => setTimeout(resolve, 0)); start = performance.now(); }
+    }
+    await Promise.all(pending);
+  }
+
+  /** Free the shadow pass's stand-in materials (and so their programs, unless the shadow pass uses them). */
+  releaseShadowWarm() {
+    const warm = this._shadowWarm;
+    if (!warm) return;
+    this._shadowWarm = null;
+    for (const d of warm.list) d.dispose();
+    warm.base?.dispose();
   }
 
   async _compileScene(sliceMs) {
@@ -194,6 +327,7 @@ export class RenderPipeline {
       for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
         for (const k in m) if (m[k]?.isTexture) visit(m[k]);
         if (m.uniforms) for (const k in m.uniforms) visit(m.uniforms[k]?.value);
+        if (typeof m.userData?.textures === 'function') visit(m.userData.textures()); // added in onBeforeCompile
       }
     });
     let start = performance.now();
@@ -209,6 +343,8 @@ export class RenderPipeline {
   }
 
   dispose() {
+    this.releaseShadowWarm();
+    this._shadowRT?.dispose();
     this._targets.clear();
     this.composer?.dispose?.();
     this.composer = null;

@@ -56,6 +56,10 @@ export class CatalogScreen {
   hide() {
     this.root.classList.remove('open');
     this.preview?.stopLive();
+    // portraits not started yet wait for the next time it opens
+    this.preview?.cancelPrepare((j) => j.tag === 'catalog');
+    this._fillJob = (this._fillJob || 0) + 1;
+    this._filling = false;
   }
 
   render() {
@@ -106,20 +110,19 @@ export class CatalogScreen {
     const job = this._fillJob = (this._fillJob || 0) + 1;
     this._filling = todo.length > 0;
     if (!todo.length) return;
-    const step = () => {
-      if (job !== this._fillJob) return;
-      if (!this.isOpen) { this._filling = false; return; }
-      const t0 = performance.now();
-      do {
-        const { fish, opts, img } = todo.shift();
-        try { img.src = this.preview.snapshot(fish, opts); } catch (e) { console.warn('fish portrait failed', e); }
-      } while (todo.length && performance.now() - t0 < 8);
-      if (todo.length) { requestAnimationFrame(step); return; }
+    // made a step at a time by the studio (FishPreview.prepare: the skin painted in steps, one texture upload
+    // per frame, the picture encoded off the main thread), a few milliseconds per frame, in grid order
+    let left = todo.length;
+    const done = () => {
+      if (--left > 0 || job !== this._fillJob) return;
       this._filling = false;
+      if (!this.isOpen) return;
       const liveIn = this._liveIn, f = this._liveId && FISH.find((x) => x.id === this._liveId);
       if (f && liveIn?.isConnected) { liveIn.innerHTML = ''; this.preview.live(f, liveIn); }
     };
-    requestAnimationFrame(step);
+    for (const { fish, opts, img } of todo) {
+      this.preview.prepare(fish, { ...opts, tag: 'catalog' }, (url) => { if (job === this._fillJob) img.src = url; done(); });
+    }
   }
 
   select(id) {
@@ -157,18 +160,29 @@ export class CatalogScreen {
         </div>
         <div class="cat-hint">Found in: ${zones}</div>`;
       this._liveIn = this.detail.querySelector('.view'); this._liveId = fish.id;
-      if (this._filling) { // a still until the grid's portraits are done (see _fillPortraits)
-        this._liveIn.innerHTML = `<img alt="" src="${this.preview.snapshot(fish, { w: 420, h: 260 })}">`;
-      } else this.preview.live(fish, this._liveIn);
+      if (this._filling) this._still(fish, this._liveIn, false); // a still until the grid's portraits are done (see _fillPortraits)
+      else this.preview.live(fish, this._liveIn);
     } else {
       this._liveIn = this._liveId = null;
       this.detail.innerHTML = `
-        <div class="view"><img alt="" src="${this.preview.snapshot(fish, { silhouette: true, w: 420, h: 260 })}"></div>
+        <div class="view"></div>
         <h2>???</h2>
         <div class="rarity"><span class="pill">${r.label}</span> ${fish.habitat || 'Unknown waters'}</div>
         <div class="cat-hint">Not caught yet. Its habitat is a clue to where it swims.</div>
         <div class="cat-hint">Found in: ${zones}</div>
         ${needs}`;
+      this._still(fish, this.detail.querySelector('.view'), true);
     }
+  }
+
+  /**
+   * The detail panel's still, made ahead of the grid's portraits (FishPreview.prepare) rather than right away:
+   * made on the spot it held the game still for a moment the first time a fish was shown.
+   */
+  _still(fish, view, silhouette) {
+    const img = document.createElement('img');
+    img.alt = '';
+    view.appendChild(img);
+    this.preview.prepare(fish, { silhouette, w: 420, h: 260, tag: 'catalog' }, (url) => { if (img.isConnected) img.src = url; }, true);
   }
 }

@@ -715,6 +715,19 @@ export function pumpSkins(budgetMs = 3, renderer = null) {
   }
 }
 
+/**
+ * One step (a few milliseconds) of painting a species' skin ahead of time, for callers that keep their own
+ * queue (the catalog's portraits). True once the skin is ready, so createFishModel() won't paint on the spot.
+ */
+export function skinStep(fish) {
+  if (!HAS_DOM || skinCache.has(fish.id)) return true;
+  let job = skinJobs.get(fish.id);
+  if (!job) { job = paintSkin(fish, skinArgs(fish)); skinJobs.set(fish.id, job); }
+  const r = job.next();
+  if (r.done) { skinJobs.delete(fish.id); return true; }
+  return false;
+}
+
 /** The skin painting, in steps of a few milliseconds each (it yields between them); returns the texture. */
 function* paintSkin(fish, { eyeU = 0.29, pockets = 0.3, low = false, anatomy = ANATOMY.torpedo, scales = 'mid' } = {}) {
   const look = fish.look || {};

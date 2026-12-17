@@ -16,6 +16,8 @@ import { setDockLevel, DOCK } from './world/Dock.js';
 import { createSubmerged } from './world/submerged.js';
 import { VILLAGE } from './world/terrain.js';
 import { loadFishParts } from './fishing/fishModel.js';
+import { getFishPreview } from './catalog/FishPreview.js';
+import { FISH } from './data/fish.js';
 import { loadCharacterParts } from './player/Character.js';
 import { loadBoatParts } from './world/Boat.js';
 import { loadSceneryParts } from './world/Scenery.js';
@@ -220,11 +222,17 @@ await Promise.race([game.world.skyReady, new Promise((r) => setTimeout(r, 8000))
 {
   try {
     await Promise.race([
-      fx.ready.then(() => game.pipeline.compileAsync()),
+      fx.ready.then(() => fx.stack?.compilePasses?.()).then(() => game.pipeline.compileAsync()).then(() => game.pipeline.warmDraw()),
       new Promise((resolve) => setTimeout(resolve, 8000)),
     ]);
   } catch (e) {
     console.warn('Shader pre-compile skipped', e);
+  }
+  // the fish portrait studio too (its own graphics context and lighting): made on the first bite, it held up a frame
+  try {
+    await Promise.race([getFishPreview().warm(FISH[0]), new Promise((resolve) => setTimeout(resolve, 3000))]);
+  } catch (e) {
+    console.warn('Fish portraits set up later', e);
   }
   clearInterval(creep);
   shaderTask.end();
