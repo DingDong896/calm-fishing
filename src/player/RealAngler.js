@@ -75,33 +75,42 @@ export const CHOP_HIT = 0.42;
 const ONCE = new Set(['cast', 'chop']);
 /** How far look() turns the head (rad): either side, up, down. */
 const LOOK = { yaw: 1.2, up: 0.6, down: 0.7 };
-/** The most a held hand's roll on the forearm is followed round (rad, either way), see _solveArm's twist. */
-const TWIST_MOST = 1.3 * Math.PI;
+/** A grip's face (reach) rolls the hand fully once it is this far off the held thing's way (the sine), none below the first. */
+const FACE_DEF = [0.1, 0.3];
+/** How far past half a turn (rad from straight) a hand's roll on the forearm is followed the way it went before it flips. */
+const TWIST_WRAP = 1.2 * Math.PI;
+/** The most the forearm's roll along its length changes (rad/s), see RealAngler._steadyFore. */
+const FORE_ROLL = 7;
 /**
  * A hand on a reel's knob (knobReach): pole, where the elbow would rather be (root space for the person's left arm: down
  * and out; mirrored for the right); keep, how much that weighs, and tiltW, how much each radian of the hand's tilt left
  * over weighs; step, the most the elbow's place goes round in a frame (rad); tilt, how far the knob may lean in the pinch
- * before the wrist bends (rad); body, the torso as an upright elliptic column (root space, m: its middle x and z, half
+ * before the wrist bends (rad); rollFrom .. rollTo, how far (the sine of the angle) the knob's axis and the hand's must be
+ * off the forearm's line for the hand to be rolled about it to line them up (eased in between), along, what a forearm
+ * nearer the knob's axis than rollTo costs (at most, lying along it), roll, how fast that roll may go (rad/s), and most,
+ * the most it goes either way from the clip hand's own (rad); body, the torso as an upright elliptic column (root space, m: its middle x and z, half
  * width, depth in front and behind, from bottom to top) that the upper arm's lower part, the elbow and the forearm, each
  * limb thick, are kept out of, at cost (per unit of depth, as a share of the column's size, summed over BODY_PTS).
  */
-const KNOB_ARM = { pole: [0.55, -1, -0.2], keep: 2, tiltW: 0.2, step: 0.06, tilt: 0.35,
+const KNOB_ARM = { pole: [0.55, -1, -0.2], keep: 2, tiltW: 0.2, step: 0.06, tilt: 0.35, rollFrom: 0.15, rollTo: 0.45, along: 3, roll: 5, most: 1.75,
   body: { x: 0.015, half: 0.195, z: 0.05, front: 0.16, back: 0.16, limb: 0.045, bottom: 0.84, top: 1.3, cost: 60 } };
 /**
  * The torso the arms are kept out of (RealAngler._clearArm), measured on the jacket: an upright elliptic column, its
  * middle x across and z forward of the Spine1 bone in the chest's own frame (m), its half width, its depth in front and
  * behind, from bottom to top (m from Spine1's height); limb, an arm's thickness about its bones; from, how deep the arm
  * may be (summed over its test points, as a share of the column) before it is turned out; cost, what depth weighs against
- * keep (per radian of turn) when the way out is chosen; rate, the most the turn changes (rad/s).
+ * keep (per radian of turn) when the way out is chosen; rate, the most the turn changes (rad/s); most, the most turn
+ * either way (rad), tried in steps steps each way; stay, what each radian away from the last frame's turn weighs.
  */
-const TORSO = { x: 0, z: 0.035, half: 0.195, front: 0.16, back: 0.16, limb: 0.04, bottom: -0.28, top: 0.17, from: 0.03, cost: 30, keep: 0.3, rate: 6 };
+const TORSO = { x: 0, z: 0.035, half: 0.195, front: 0.16, back: 0.16, limb: 0.04, bottom: -0.28, top: 0.17, from: 0.03, cost: 30, keep: 0.3, rate: 6,
+  most: 0.55 * Math.PI, steps: 11, stay: 0.4 };
+/** A rotation q's turn about the unit axis v (rad, -pi..pi): its twist part. */
+function twistAbout(q, v) { const a = 2 * Math.atan2(q.x * v.x + q.y * v.y + q.z * v.z, q.w); return Math.atan2(Math.sin(a), Math.cos(a)); }
 const _cM = new THREE.Matrix4(), _cC = new THREE.Vector3(), _cA = new THREE.Vector3(), _cP = new THREE.Vector3(), _cF = new THREE.Vector3();
 const _cR = new THREE.Vector3(), _cS = new THREE.Vector3(), _cE = new THREE.Vector3(), _cW = new THREE.Vector3(), _cX = new THREE.Vector3();
 const _cQ = new THREE.Vector3(), _cQ2 = new THREE.Vector3(), _cK = new THREE.Quaternion(), _cU = new THREE.Quaternion(), _cT = new THREE.Quaternion();
 /** Where the knob arm is tested against the body (KNOB_ARM.body): 0..1 down the upper arm's lower part, 1..2 the forearm. */
 const BODY_PTS = [0, 0.5, 1, 1.25, 1.5, 1.75];
-/** A forearm wound round past half a turn unwinds (`step` rad a frame) once the wanted roll is within `within` (rad). */
-const UNWIND = { within: 0.6 * Math.PI, step: 0.08 };
 /**
  * A rod arm's elbow (reach's face.swivel, see _solveArm): drawn toward where the forearm runs on straight back from the
  * fist only as far as that place is off the shoulder-wrist line (from .. to: its distance off it over the forearm's
@@ -130,7 +139,7 @@ const _V = new THREE.Vector3(), _M = new THREE.Matrix4(), _M2 = new THREE.Matrix
 const _kK = new THREE.Vector3(), _kT = new THREE.Vector3(), _kO = new THREE.Vector3(), _kP = new THREE.Vector3(), _kW = new THREE.Vector3();
 const _kv = new THREE.Vector3(), _kd = new THREE.Vector3(), _kc = new THREE.Vector3(), _kr = new THREE.Vector3(), _ku = new THREE.Vector3();
 const _kn = new THREE.Vector3(), _kE = new THREE.Vector3(), _kf = new THREE.Vector3(), _kx = new THREE.Vector3();
-const _kQ = new THREE.Quaternion(), _kq = new THREE.Quaternion(), _kM = new THREE.Matrix4();
+const _kQ = new THREE.Quaternion(), _kq = new THREE.Quaternion(), _kQ0 = new THREE.Quaternion(), _kM = new THREE.Matrix4();
 
 export class RealAngler {
   constructor({ hands = 'anatomical' } = {}) {
@@ -191,11 +200,12 @@ export class RealAngler {
     // fingers: the clips carry one closed fist; the hands are posed here instead (see grip())
     this._hands = {};
     this._restHand = {};       // the hand bones' rest turn on the forearm (the wrist straight): see _solveArm's twist
-    this._unwind = {};         // per side and pose: true while a wound-round forearm unwinds (_solveArm's twist)
+    this._fore = {};
+    this._twistWas = {};           // per side and pose: the forearm's last turn (root space) and its frame (_steadyFore)
+    this._frame = 0;           // animate() calls so far
     this._swivelAt = {};       // per side and pose: the swivel elbow's last wanted way round from the pole (rad, _solveArm)
     this._swivelPhi = {};      // ... and the last turn it was given (rad)
     this._dt = 1 / 60;         // the last animate()'s step (s)
-    this._twistAt = {};        // per side and pose (reach's face.pose): the hand's last wanted roll on the forearm (rad)
     this._hinge = {};          // per side: the way the elbow bends, in the upper arm's own space (aimArm)
     for (const s of ['Left', 'Right']) {
       const hr = handRig(this.bones, s);
@@ -315,6 +325,9 @@ export class RealAngler {
     const a = _S.distanceTo(_E), bl = _E.distanceTo(_W);
     const Q = hd.getWorldQuaternion(_kQ);
     const off = _kO.copy(_G).sub(_W).applyQuaternion(_kq.copy(Q).invert());   // the knob's middle from the wrist, hand frame
+    const Q0 = _kQ0.copy(Q);   // the clip's own hand: its roll on the forearm is the natural one
+    if (st.theta === undefined) st.roll = undefined;
+    let roll = 0;
     const sx = s === 'Left' ? 1 : -1;
     const want = _kP.set(KNOB_ARM.pole[0] * sx, KNOB_ARM.pole[1], KNOB_ARM.pole[2]).transformDirection(this.root.matrixWorld);
     const cone = Math.acos(THREE.MathUtils.clamp(F.fore.dot(kn.axis), -1, 1));   // forearm to knob axis on a straight wrist
@@ -328,6 +341,9 @@ export class RealAngler {
       const u = _ku.copy(want).addScaledVector(d, -want.dot(d)).normalize(), v = _kn.crossVectors(d, u);
       const elbowAt = (t, out) => out.copy(C0).addScaledVector(u, a * sA * Math.cos(t)).addScaledVector(v, a * sA * Math.sin(t));
       const tiltAt = (t) => { elbowAt(t, _kE); _kf.copy(Wr).sub(_kE).normalize(); return Math.abs(Math.acos(THREE.MathUtils.clamp(_kf.dot(K), -1, 1)) - cone); };
+      // (a forearm along the knob's axis leaves the hand's roll on it undefined: passing through there it would have to
+      // roll round; costs the more the nearer it is, from rollTo on, after tiltAt, which leaves _kf as the forearm's way)
+      const alongAt = () => { const c = _kf.dot(K), sn = Math.sqrt(Math.max(0, 1 - c * c)); return Math.max(0, 1 - sn / KNOB_ARM.rollTo); };
       // (an elbow inside the torso, a box round the chest and belly in root space, costs by how deep it is: the arm
       // never goes through the body or round behind the back to line the hand up)
       // (the upper arm's lower part, the elbow and the forearm, each a limb's thickness round, against the torso: an
@@ -351,7 +367,7 @@ export class RealAngler {
         let best = th, bc = Infinity;
         for (let i = 0; i < 36; i++) {
           const t = -Math.PI + (i / 36) * 2 * Math.PI;
-          const cost = KNOB_ARM.tiltW * tiltAt(t) + KNOB_ARM.keep * (1 - Math.cos(t)) + inBody();
+          const cost = KNOB_ARM.tiltW * tiltAt(t) + KNOB_ARM.along * alongAt() + KNOB_ARM.keep * (1 - Math.cos(t)) + inBody();
           if (cost < bc) { bc = cost; best = t; }
         }
         let dt = Math.atan2(Math.sin(best - th), Math.cos(best - th));
@@ -360,14 +376,26 @@ export class RealAngler {
         th += dt;
       }
       const f = _kf.copy(Wr).sub(elbowAt(th, _kE)).normalize();
-      // the hand straight on from the forearm, then rolled about it so the knob's axis comes nearest its own
-      Q.premultiply(_kq.setFromUnitVectors(_kv.copy(F.fore).applyQuaternion(Q), f));
+      // the hand straight on from the forearm (the clip's hand turned the shortest way onto it: its natural roll), then
+      // rolled about it so the knob's axis comes nearest its own
+      Q.copy(Q0).premultiply(_kq.setFromUnitVectors(_kv.copy(F.fore).applyQuaternion(Q0), f));
       const ka = _kv.copy(kn.axis).applyQuaternion(Q);
       ka.addScaledVector(f, -ka.dot(f)); _ku.copy(K).addScaledVector(f, -K.dot(f));
-      if (ka.lengthSq() > 1e-8 && _ku.lengthSq() > 1e-8) {
-        const ang = Math.atan2(f.dot(_kx.crossVectors(ka, _ku)), ka.dot(_ku));
-        Q.premultiply(_kq.setFromAxisAngle(f, ang));
+      // (the roll is followed on from last frame's, never across half a turn, and kept within what a forearm turns
+      // (KNOB_ARM.most) and eased (KNOB_ARM.roll); and only as far as it is well defined: with the knob's axis or the
+      // hand's own nearly along the forearm the roll that lines them up swings round in a frame, there the hand stays
+      // near its natural roll and the wrist takes the rest. The hand never spins round on the forearm)
+      const wr = THREE.MathUtils.smoothstep(Math.min(ka.length(), _ku.length()), KNOB_ARM.rollFrom, KNOB_ARM.rollTo);
+      const raw = wr > 0 ? Math.atan2(f.dot(_kx.crossVectors(ka, _ku)), ka.dot(_ku)) : 0;
+      let r = raw;
+      if (st.roll !== undefined) {
+        r += 2 * Math.PI * Math.round((st.roll - r) / (2 * Math.PI));
+        if (Math.abs(r) > KNOB_ARM.most && Math.abs(raw) <= KNOB_ARM.most) r = raw;
       }
+      r = THREE.MathUtils.clamp(r, -KNOB_ARM.most, KNOB_ARM.most) * wr;
+      if (st.roll !== undefined) r = st.roll + THREE.MathUtils.clamp(r - st.roll, -KNOB_ARM.roll * this._dt, KNOB_ARM.roll * this._dt);
+      Q.premultiply(_kq.setFromAxisAngle(f, r));
+      roll = r;
       // what is still off beyond the knob's give in the fingers, the wrist takes
       const kw = _kv.copy(kn.axis).applyQuaternion(Q), left = Math.acos(THREE.MathUtils.clamp(kw.dot(K), -1, 1));
       if (left > KNOB_ARM.tilt) {
@@ -376,7 +404,7 @@ export class RealAngler {
       }
       W.copy(T).sub(_kv.copy(off).applyQuaternion(Q));
     }
-    st.theta = th;
+    st.theta = th; st.roll = roll;
     this.root.getWorldQuaternion(_kq).invert();
     const R = st.out || (st.out = { dir: new THREE.Vector3(), face: new THREE.Vector3(), fore: F.fore, along: h.rig.along });
     R.dir.copy(F.g).applyQuaternion(Q).applyQuaternion(_kq);
@@ -412,6 +440,7 @@ export class RealAngler {
   /** speed: ground speed in m/s (0 = standing). */
   animate(dt, speed = 0) {
     if (dt > 0) this._dt = Math.min(dt, 0.1);
+    this._frame++;
     let want;
     if (this.seated) want = this.steering ? 'sit_tiller' : 'sit';
     else want = speed > RUN_FROM ? 'run' : speed > 0.2 ? 'walk' : 'idle';
@@ -493,7 +522,7 @@ export class RealAngler {
       chain.forEach((c, i) => _keep[i].copy(c.quaternion));
       _Bt.copy(this.balanceHand).applyMatrix4(this.root.matrixWorld);
       _Bp.set(0.8 * sx, -0.6, -1.2).transformDirection(this.root.matrixWorld);
-      this._solveArm(off, _Bt, _Bp, null);
+      this._solveArm(off, _Bt, _Bp, null, null, 0, 0, off + 'balance');   // (its own pose name: its roll followed on its own)
       chain.forEach((c, i) => { _q2.copy(c.quaternion); c.quaternion.copy(_keep[i]).slerp(_q2, P.offArm); });
     }
     this.root.updateMatrixWorld(true);
@@ -653,11 +682,11 @@ export class RealAngler {
       if (face) _F.copy(face.dir).transformDirection(this.root.matrixWorld);
       this._solveArm(side, _T.copy(t).applyMatrix4(this.root.matrixWorld), _P,
         dir ? _dir.copy(dir).transformDirection(this.root.matrixWorld) : null,   // own vector: _d is scratch below
-        face ? face.local : null, face?.elbow ?? 0, face?.twist ?? 0, side + (face?.pose ?? ''), face?.axis, face?.fore, face?.swivel ?? false);
+        face ? face.local : null, face?.elbow ?? 0, face?.twist ?? 0, side + (face?.pose ?? ''), face?.axis, face?.fore, face?.swivel ?? false, face?.clear ?? 1);
     }
   }
 
-  _solveArm(side, T, pole, dir, faceLocal = null, elbow = 0, twist = 0, track = side, axis = null, fore = null, swivel = false) {
+  _solveArm(side, T, pole, dir, faceLocal = null, elbow = 0, twist = 0, track = side, axis = null, fore = null, swivel = false, clear = 1) {
     const up = this.bones[`${side}Arm`], lo = this.bones[`${side}ForeArm`];
     const hand = this.bones[`${side}Hand`], grip = this.bones[`${side}HandGrip`];
     // with a direction, the hand's final world rotation is fixed up front (the clip's hand, turned so the grip
@@ -674,9 +703,12 @@ export class RealAngler {
         _a.copy(faceLocal).applyQuaternion(_q).applyQuaternion(_qp);
         _a.addScaledVector(_c, -_a.dot(_c));
         _b.copy(_F).addScaledVector(_c, -_F.dot(_c));
-        if (_a.lengthSq() > 1e-8 && _b.lengthSq() > 1e-8) {
+        // (only as far as both are well clear of dir: a thumb side nearly along the held thing's way leaves the roll
+        // undefined, and it would swing round in a frame; there the hand keeps the clip's roll)
+        const wf = THREE.MathUtils.smoothstep(Math.sqrt(Math.min(_a.lengthSq(), _b.lengthSq())), FACE_DEF[0], FACE_DEF[1]);
+        if (wf > 0) {
           const ang = Math.atan2(_c.dot(_S.crossVectors(_a, _b)), _a.dot(_b));
-          Qh.premultiply(_qp.setFromAxisAngle(_c, ang));
+          Qh.premultiply(_qp.setFromAxisAngle(_c, ang * wf));
         }
       }
     }
@@ -696,7 +728,9 @@ export class RealAngler {
         // elbow: toward where the forearm runs on straight back from the knuckles, so the wrist stays near straight
         _a.copy(fore || this._hands[side].rig.along).applyQuaternion(Qh).multiplyScalar(-b).add(_Tw).sub(_S);
         _a.addScaledVector(_d, -_a.dot(_d));
-        if (!swivel) { if (_a.lengthSq() > 1e-8) _b.lerp(_a.normalize(), elbow); }
+        // (only as far as that place is clear of the shoulder-wrist line: near it, its way round the line, the elbow's,
+        // would swing round in a frame and the arm's roll with it; there the pole's way holds)
+        if (!swivel) { const la = _a.length(); if (la > 1e-6) _b.lerp(_a.divideScalar(la), elbow * THREE.MathUtils.smoothstep(la / b, SWIVEL.from, SWIVEL.to)); }
         else {
           // (swivel, the rod arm: the elbow is turned round the shoulder-wrist line from the pole's way by the turn the
           // pull above gives, worked out as a turn: that way followed only as far as it is clear of the line (its
@@ -737,7 +771,8 @@ export class RealAngler {
       // (swivel: the upper arm turned so the arm's bend, shoulder-elbow-wrist, lies where it is solved to lie, and its
       // roll goes with the elbow; turned the shortest way from the clip's arm instead, that roll swings round in a frame
       // where the arm is solved to point nearly opposite the clip's: up and forward)
-      if (!swivel || !aimArm(up, _E.sub(_S), _W.sub(lo.getWorldPosition(_V)), _c.copy(_a).sub(_S), _V.crossVectors(_b, _d),
+      // (the same for an arm whose elbow is drawn toward the forearm's line, a hand on the rod or the reel knob)
+      if (!(swivel || (Qh && elbow > 0)) || !aimArm(up, _E.sub(_S), _W.sub(lo.getWorldPosition(_V)), _c.copy(_a).sub(_S), _V.crossVectors(_b, _d),
         this._hinge[side] ||= new THREE.Vector3())) aim(up, _E.copy(lo.getWorldPosition(_E)).sub(_S), _c.copy(_a).sub(_S));
       lo.getWorldPosition(_E); hand.getWorldPosition(_W);
       _Tw.copy(_S).addScaledVector(_d, dist);
@@ -751,42 +786,66 @@ export class RealAngler {
     if (swivel) this._swivelPhi[track] = phiOut;
     // the hand's roll about the forearm is shared with the forearm itself (it turns along its length, as the two
     // forearm bones do), so the wrist never twists further than a wrist can (twist: the forearm's share)
-    if (Qh && twist > 0) {
+    if (Qh && twist > 1e-3) {
       const ax = _tA.copy(hand.position).normalize();            // the forearm's own axis, toward the wrist
       lo.getWorldQuaternion(_tq).invert().multiply(Qh);          // the hand's wanted turn on the forearm
       _tq.multiply(_tr.copy(this._restHand[side]).invert());     // ... away from a straight wrist, in the forearm's frame
-      const d = _tq.x * ax.x + _tq.y * ax.y + _tq.z * ax.z;
-      let ang = 2 * Math.atan2(d, _tq.w);
-      ang = Math.atan2(Math.sin(ang), Math.cos(ang));
-      // a turn past half a turn either way stays on the side it came from (no flip of the forearm from one end of
-      // its roll to the other in a frame), up to TWIST_MOST; but a forearm left wound round the far way while the
-      // wanted roll is back within UNWIND.within of straight unwinds to it, UNWIND.step a frame, instead of staying wound
-      const last = this._twistAt[track];
-      if (last !== undefined) {
-        const wound = THREE.MathUtils.clamp(ang + 2 * Math.PI * Math.round((last - ang) / (2 * Math.PI)), -TWIST_MOST, TWIST_MOST);
-        if (Math.abs(ang) < UNWIND.within && Math.abs(wound - ang) > 1e-3) this._unwind[track] = true;
-        if (this._unwind[track] && Math.abs(ang - last) > UNWIND.step) ang = last + Math.sign(ang - last) * UNWIND.step;
-        else { this._unwind[track] = false; ang = wound; }
-      }
-      this._twistAt[track] = ang;
-      lo.quaternion.multiply(_tr.setFromAxisAngle(ax, ang * twist));
+      // (the roll kept on the way round it was last frame while that is within TWIST_WRAP, so a roll passing half a
+      // turn does not flip the forearm's share from one side to the other)
+      let a = twistAbout(_tq, ax);
+      const was = this._twistWas[track];
+      if (was !== undefined && Math.abs(a + 2 * Math.PI * Math.round((was - a) / (2 * Math.PI))) <= TWIST_WRAP) a += 2 * Math.PI * Math.round((was - a) / (2 * Math.PI));
+      this._twistWas[track] = a;
+      lo.quaternion.multiply(_tr.setFromAxisAngle(ax, a * twist));
       lo.updateMatrixWorld(true);
       hand.parent.getWorldQuaternion(_qp);
       hand.quaternion.copy(_qp.invert().multiply(Qh));
       hand.updateMatrixWorld(true);
     }
-    this._clearArm(side, track, Qh);
+    this._clearArm(side, track, Qh, clear);
+    this._steadyFore(side, track, Qh);
+  }
+
+  /**
+   * The forearm's roll along its length changes no faster than FORE_ROLL (rad/s) from the last frame's (that one carried
+   * onto this frame's forearm the shortest way): whatever asks for a sudden turn (the wanted roll passing half a turn, the
+   * elbow's plane swinging round as the arm straightens, the turn out of the body), the forearm turns round steadily the
+   * shortest way instead of in a frame; the hand keeps its turn (Qh) and the wrist takes the difference meanwhile.
+   */
+  _steadyFore(side, track, Qh) {
+    const lo = this.bones[`${side}ForeArm`], hand = this.bones[`${side}Hand`];
+    const ax = _tA.copy(hand.position).normalize();
+    const rq = this.root.getWorldQuaternion(_sq0), cur = lo.getWorldQuaternion(_sq1);
+    const st = this._fore[track] || (this._fore[track] = { q: new THREE.Quaternion(), n: -9, pq: new THREE.Quaternion(), pn: -9 });
+    if (st.n !== this._frame) { st.pq.copy(st.q); st.pn = st.n; }   // (posed again this frame: still from last frame's)
+    if (st.pn === this._frame - 1) {
+      const prev = _sq2.copy(rq).multiply(st.pq);                 // last frame's forearm, with the body as it is now
+      const a0 = _sv0.copy(ax).applyQuaternion(prev), a1 = _sv1.copy(ax).applyQuaternion(cur);
+      prev.premultiply(_sq3.setFromUnitVectors(a0, a1));          // carried onto this frame's forearm
+      const d = twistAbout(_sq3.copy(prev).invert().multiply(cur), ax), most = FORE_ROLL * this._dt;
+      if (Math.abs(d) > most) {
+        cur.copy(prev).multiply(_sq3.setFromAxisAngle(ax, Math.sign(d) * most));
+        lo.parent.getWorldQuaternion(_sq3);
+        lo.quaternion.copy(_sq3.invert().multiply(cur));
+        lo.updateMatrixWorld(true);
+        const Qk = Qh ? _sq3.copy(Qh) : null;
+        if (Qk) { hand.parent.getWorldQuaternion(_qp); hand.quaternion.copy(_qp.invert().multiply(Qk)); hand.updateMatrixWorld(true); }
+        lo.getWorldQuaternion(cur);
+      }
+    }
+    st.q.copy(rq).invert().multiply(cur); st.n = this._frame;
   }
 
   /**
    * Keeps a solved arm out of the torso: the upper arm's lower part, the elbow and the forearm (each a limb thick) are
    * tested against the torso, an upright elliptic column round the chest and belly that turns and leans with the chest
    * (TORSO). If they are in it, the whole arm is turned about the shoulder-to-wrist line (the wrist stays where it is, the
-   * hand keeps its turn) the least way round that brings it out, not round behind the back nor up over the shoulder; the
+   * hand keeps its turn, the forearm turning along its length with it so the wrist never twists) the least way round that
+   * brings it out, not round behind the back nor up over the shoulder; the
    * turn eases (TORSO.rate), so the elbow never jumps. track: the arm pose's name (as _solveArm's), Qh: the hand's world
-   * turn to keep (null: as it is).
+   * turn to keep (null: as it is), clear: how much of the turn out is wanted (0: it eases back to none).
    */
-  _clearArm(side, track, Qh) {
+  _clearArm(side, track, Qh, clear = 1) {
     const B = this.bones, up = B[`${side}Arm`], lo = B[`${side}ForeArm`], hand = B[`${side}Hand`];
     if (!B.Spine1 || !B.LeftArm || !B.RightArm) return;
     const T = TORSO, st = this._clear || (this._clear = {});
@@ -820,25 +879,35 @@ export class RealAngler {
       const back = Math.max(0, -(_cR.dot(Fw) - T.z) - T.back), high = Math.max(0, E.y - S.y + 0.05);
       return { d, c: T.cost * d + T.keep * Math.abs(phi) + 20 * back + 20 * high };
     };
+    // (only within T.most either way: the elbow is never swung right over, which turns the forearm round with it; and
+    // the last frame's turn is kept unless another is plainly better, so the way out never flips from one side to the other)
+    const was = st[track] ?? 0;
     let want = 0;
-    if (cost(0, _cQ2).d > T.from) {
+    if (clear > 0 && cost(0, _cQ2).d > T.from) {
       let bc = Infinity;
-      for (let i = -18; i <= 18; i++) {
-        const phi = (i / 18) * Math.PI, k = cost(phi, _cQ2).c;
+      for (let i = -T.steps; i <= T.steps; i++) {
+        const phi = (i / T.steps) * T.most, k = cost(phi, _cQ2).c + T.stay * Math.abs(phi - was);
         if (k < bc) { bc = k; want = phi; }
       }
+      want *= clear;
     }
     // (eased from the last frame's turn of this arm pose)
-    const was = st[track] ?? 0, most = T.rate * this._dt;
-    const phi = was + THREE.MathUtils.clamp(Math.atan2(Math.sin(want - was), Math.cos(want - was)), -most, most);
+    const most = T.rate * this._dt;
+    const phi = was + THREE.MathUtils.clamp(want - was, -most, most);
     st[track] = Math.abs(phi) < 1e-4 ? 0 : phi;
     if (Math.abs(phi) < 1e-4) return;
     const Qkeep = Qh ? _cK.copy(Qh) : hand.getWorldQuaternion(_cK);
+    // the hand's roll on the forearm before the turn: the forearm turns along its length to keep it (the wrist never twists)
+    const fax = _cQ.copy(hand.position).normalize();
+    const roll0 = twistAbout(lo.getWorldQuaternion(_cT).invert().multiply(Qkeep), fax);
     _cX.transformDirection(this.root.matrixWorld);   // the shoulder-wrist line, world space
     up.getWorldQuaternion(_cU).premultiply(_cT.setFromAxisAngle(_cX, phi));
     up.parent.getWorldQuaternion(_cT);
     up.quaternion.copy(_cT.invert().multiply(_cU));
     up.updateMatrixWorld(true);
+    const roll1 = twistAbout(lo.getWorldQuaternion(_cT).invert().multiply(Qkeep), fax);
+    lo.quaternion.multiply(_cU.setFromAxisAngle(fax, Math.atan2(Math.sin(roll1 - roll0), Math.cos(roll1 - roll0))));
+    lo.updateMatrixWorld(true);
     hand.parent.getWorldQuaternion(_cT);
     hand.quaternion.copy(_cT.invert().multiply(Qkeep));
     hand.updateMatrixWorld(true);
@@ -857,6 +926,8 @@ const _ql = new THREE.Quaternion(), _qa = new THREE.Quaternion(), _qi = new THRE
 const _eu = new THREE.Euler(0, 0, 0, 'YXZ'), _Bt = new THREE.Vector3(), _Bp = new THREE.Vector3();
 const _keep = [new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion()];
 const _tA = new THREE.Vector3(), _tq = new THREE.Quaternion(), _tr = new THREE.Quaternion();
+const _sq0 = new THREE.Quaternion(), _sq1 = new THREE.Quaternion(), _sq2 = new THREE.Quaternion(), _sq3 = new THREE.Quaternion();
+const _sv0 = new THREE.Vector3(), _sv1 = new THREE.Vector3();
 
 /**
  * The bones the fishing layers move, their rest pose and this frame's clip pose, and a sampler per bone for the

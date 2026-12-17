@@ -90,6 +90,7 @@ export class Player {
     this._tillerL = v(); this._tillerLd = new THREE.Vector3(0, 0, 1);
     this._rf = { top: v(), axis: v(), fore: null };   // the rod fist's frame this frame (_rodFrame)
     this._knobSt = {}; this._knobArm = null;           // the knob hand's arm (RealAngler.knobReach), kept between frames
+    this._letGo = {};                                  // per hand: the arm's last posed turn, easing into the clip's (letGo)
     this._armClip = []; this._armEye = []; this._outerOn = false;
     /**
      * The fish-in-hand anchor, on the off hand's palm (see _placeFishHand): the landed fish goes here while it is
@@ -270,7 +271,7 @@ export class Player {
     }
     // the rod's tilt: the key pose's on top of the rig's while fishing; the carry's while carrying (third person, standing)
     const ck = nc * (1 - fk) * (1 - sk);
-    pitch += K.p * ac * (1 - fk) + CARRY_PITCH * ck; swing += K.s * ac * (1 - fk) + CARRY_SWING * ck;
+    pitch += K.p * ac * (1 - fk) + CARRY_PITCH * ck; swing += (K.s + SEAT_SWING * sk * THREE.MathUtils.clamp(K.s / KEY.ready.s, 0, 1)) * ac * (1 - fk) + CARRY_SWING * ck;
     // first person: the eye's own hold, from the eye (FP_HOLD): low and to the rod hand's side, the rod rising from there
     // up and away toward the middle of the view; the shadow and the water's mirror keep the third-person hold
     if (fk > 0.001) {
@@ -299,6 +300,8 @@ export class Player {
     // casting nor in a sweep, which keep their own way)
     const bk = this.real ? ac * (1 - fk) * (1 - sw2) * (1 - st) * (rig && (rig.state === 'charge' || rig.state === 'cast') ? 0 : 1) : 0;
     if (bk > 0.001) swing += bk * this._buttSwing(pitch, swing, _holdT);
+    // (and never through the head: turned round just far enough for the blank to pass the hood, any state)
+    if (this.real && st < 0.5) swing += this._hoodSwing(pitch, swing, _holdE);
     pitch = pitch + (-1.92 - pitch) * st;   // past vertical: leaning back over the shoulder
     swing = swing + (0.62 - swing) * st;    // diagonal across the back
     if (st > 0.02) { load *= 1 - st; target = st > 0.5 ? null : target; }
@@ -378,6 +381,32 @@ export class Player {
   }
 
   /**
+   * The turn (rad) the rod needs on top of swing for the blank, from the fist at hold (angler space) out to HOOD.reach,
+   * to pass clear of the hood (a ball HOOD.r round the head); 0 when it already does. The way round is the one it
+   * took last time while it still clears within HOOD.most, else the nearer one, so it never flips from side to side.
+   */
+  _hoodSwing(pitch, swing, hold) {
+    const H = HOOD, h = this._headAt;
+    if (!h) return 0;
+    const hits = (s) => {
+      _bd.set(0, 0, 1).applyEuler(_be.set(pitch, s, 0, this.rodPivot.rotation.order));
+      const t = Math.max(0, Math.min(H.reach, _bq.subVectors(h, hold).dot(_bd)));
+      return _bq.copy(hold).addScaledVector(_bd, t).distanceToSquared(h) < H.r * H.r;
+    };
+    if (!hits(swing)) { this._hoodWay = 0; return 0; }
+    const ways = this._hoodWay ? [this._hoodWay, -this._hoodWay] : [1, -1];
+    let best = 0, way = 0;
+    for (const w of ways) {
+      for (let k = H.step; k <= H.most + 1e-6; k += H.step) {
+        if (!hits(swing + w * k)) { if (!way || k < best - H.step * 2) { best = k; way = w; } break; }
+      }
+      if (way && way === this._hoodWay) break;
+    }
+    this._hoodWay = way;
+    return way * best;
+  }
+
+  /**
    * How far the rod is swept out to the side by steering (A/D in the fight): -1 (right) .. 1 (left), from the rig's own
    * smoothed steer, eased on a spring (STEER.w) so the sweep starts and stops softly; 0 out of the fight. Also keeps
    * _steerLow, how far down the rod is held (0..1).
@@ -441,6 +470,8 @@ export class Player {
     this._shR.setFromMatrixPosition(c.bones[c._side.right + 'Arm'].matrixWorld).applyMatrix4(_inv);
     this._shL.setFromMatrixPosition(c.bones[c._side.left + 'Arm'].matrixWorld).applyMatrix4(_inv);
     (this._spineAt ||= new THREE.Vector3()).setFromMatrixPosition(c.bones.Spine.matrixWorld).applyMatrix4(_inv);   // (for the next frame's steerYaw)
+    (this._headAt ||= new THREE.Vector3()).setFromMatrixPosition(c.bones.Head.matrixWorld).applyMatrix4(_inv);       // (next frame's hood guard)
+    this._headAt.y += HOOD.up;
     this._bodyCaps();
     const onRod = this._axeT < 0 && this._stow <= 0.5;
     const changed = R.request(onRod ? 'rod' : 'free', dt, 0);
@@ -492,7 +523,10 @@ export class Player {
     // side to the other; but free in the cast's wind-up and whip, eased between)
     const whip = this.rig && (this.rig.state === 'charge' || this.rig.state === 'cast');
     this._swivelTurn += ((whip ? SWIVEL_TURN.free : SWIVEL_TURN.hold) - this._swivelTurn) * Math.min(1, dt * SWIVEL_TURN.ease);
-    if (!(R.mode === 'free' && R.done)) c.reach({ right: R.outAt, rightDir: R.outDir, rightFace: { local: rf.top, dir: R.outFace, elbow, twist: ROD_TWIST_R * blendOn(R, ON_ROD), axis: rf.axis, fore: rf.fore, swivel: this._swivelTurn, pole: ROD_POLE } });
+    // (going free, the arm's turn out of the body eases off over the move, so the clip's own arm takes over without a jump)
+    if (!(R.mode === 'free' && R.done)) c.reach({ right: R.outAt, rightDir: R.outDir, rightFace: { local: rf.top, dir: R.outFace, elbow, twist: ROD_TWIST_R * blendOn(R, ON_ROD), axis: rf.axis, fore: rf.fore, swivel: this._swivelTurn, pole: ROD_POLE, clear: R.mode === 'free' ? 1 - ease(R.s) : 1 } });
+    else clearDone(c, 'right');
+    letGo(c, 'right', this._letGo, dt, !(R.mode === 'free' && R.done));
     gripLocal(c.socket('right'), _inv, this._gripR, _gd, rf.axis);
     R.record(this._gripR, _gd, dt, gripFace(c.socket('right'), rf.top, _inv, _gf));
     // the rod: in the fist, or on its way to or from the sling
@@ -500,6 +534,8 @@ export class Player {
     if (R.mode === 'rod') {
       const k = R.done ? 1 : ease(R.s);
       rp.position.lerpVectors(_sp3, this._gripR, k);
+      // (the fist sits SEAT_BACK behind the reel seat's middle: the reel's stem between the middle and ring fingers)
+      rp.position.addScaledVector(_rd.set(0, 0, 1).applyQuaternion(rp.quaternion), SEAT_BACK * k);
       if (k >= 1) this._handOff.copy(this._gripR).sub(_holdE);
     } else rp.position.copy(_sp3);
   }
@@ -647,7 +683,9 @@ export class Player {
     c.grip('left', this._gripR0(gm), gm === 'knob');   // the reel knob: thumb, index and middle round it
     const fL = c.gripFrame('left');
     // free: the clip's own arm; in first person it is drawn back to hang by the side, out of the view (_leftLive)
-    if (!(m === 'free' && L.done && !this._sideRest)) c.reach({ left: L.outAt, leftDir: L.outDir, leftFace: this._armL(L, { local: fL.top, dir: L.outFace }) });
+    if (!(m === 'free' && L.done && !this._sideRest)) c.reach({ left: L.outAt, leftDir: L.outDir, leftFace: this._armL(L, { local: fL.top, dir: L.outFace, clear: m === 'free' && !this._sideRest ? 1 - ease(L.s) : 1 }) });
+    else clearDone(c, 'left');
+    letGo(c, 'left', this._letGo, dt, !(m === 'free' && L.done && !this._sideRest));
     gripLocal(c.socket('left'), _inv, this._gripL, _gd);
     L.record(this._gripL, _gd, dt, gripFace(c.socket('left'), fL.top, _inv, _gf));
     if (this.axeHeld?.visible) {
@@ -700,11 +738,12 @@ export class Player {
       // winding, so it never has to reach across the body for the rear grip beside the hip
       if (s === 'charge' || (s === 'cast' && (rig.t ?? 0) < CAST_FREE)) return 'grip';
       if (s !== 'idle') return 'knob';
-      return this.fishingActive ? 'grip' : free;
+      // (carried, standing: the other hand rests on the knob beside the rod fist, the rod across the front)
+      return this.fishingActive ? 'grip' : this.tiller ? free : 'knob';
     }
     if ((this.rod.reelSpin || 0) > 0.05 && this.rod.handle) return 'knob';
     if (this._active > 0.5) return 'grip';
-    return free;
+    return this.tiller || !this.rod.handle ? free : 'knob';
   }
 
   /** The rear grip, or the fore grip above the reel when the rear is out of reach (rod swung back to cast). */
@@ -826,8 +865,8 @@ export class Player {
     if (!(L.mode === 'free' && L.done)) {   // (free: the clip's own arm, as third person shows it)
       const k = L.done ? 1 : ease(L.s);
       this._outerOff(L.from, shift, _oa); this._outerOff(L.mode, shift, _ob);
-      c.reach({ left: _lt.copy(L.outAt).add(_oa.lerp(_ob, k)), leftDir: L.outDir, leftFace: this._armL(L, { local: c.gripFrame('left').top, dir: L.outFace, pose: 'outer' }) });
-    }
+      c.reach({ left: _lt.copy(L.outAt).add(_oa.lerp(_ob, k)), leftDir: L.outDir, leftFace: this._armL(L, { local: c.gripFrame('left').top, dir: L.outFace, pose: 'outer', clear: L.mode === 'free' ? 1 - ease(L.s) : 1 }) });
+    } else clearDone(c, 'left', 'outer');
     c.captureOuterPose();
     loadArms(this._arms, this._armEye);
     this._outerRod.copy(shift);
@@ -1028,11 +1067,13 @@ const STEEP = { from: 0.66, to: 0.85, square: 0.8 };
  */
 const OBLIQUE = { rate: 0.55, turn: 0.45, accel: 2.5, gain: 4 };
 /**
- * The one-hand carry (angler space, m): standing, the fist beside the hip a little forward, the arm hanging easy with
- * the elbow soft; seated (and the first-person eye's base) the fist over the lap. The rod's carry angle (rad, third
- * person standing): pitch < 0 raises it, swing + turns the tip out from the body (the rod hand is on the +x side).
+ * The carry, both hands on the rod (angler space, m): standing, the rod fist round the seat in front of its hip, the
+ * other hand on the reel's knob beside it, both elbows bent and in at the sides; seated (and the first-person eye's
+ * base) the fist over the lap. The rod's carry angle (rad, third person standing): pitch < 0 raises it, swing + turns
+ * the tip out from the body (the rod hand is on the +x side): here across the front, about 40 degrees up toward the
+ * other shoulder and out past it, the butt out beside the rod hand's hip, so the rod never stands up by the head.
  */
-const CARRY = [0.21, 0.97, 0.24], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -0.18, CARRY_SWING = 0.12;
+const CARRY = [0.13, 0.98, 0.26], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -0.1, CARRY_SWING = -1.0;
 /**
  * The key poses while fishing (third person, standing, and the shadow's; Player._keyPose): at, the rod fist's hold
  * (angler space, m) out in front of the belly, near the middle, at the waist, clear of the jacket; p and s, the rod's
@@ -1040,16 +1081,16 @@ const CARRY = [0.21, 0.97, 0.24], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -
  * under the rod in front of the belly, the rod pointing forward and out with its butt back along the inside of the rod
  * forearm and past the hip (Player._buttSwing turns it further if the butt would still meet the body), both elbows down
  * by the sides, so the other hand comes to the knob from its own side, low, and its forearm stays outside the body.
- * ready (waiting, the bite, landed): the rod about 33 degrees up; retrieve: the same a little higher, winding; fight:
- * the fist a little higher, the rod lowered from the rig's (its pump and the hook set top out about 45 degrees up instead
- * of standing up over the head); lift: higher still, the fist to the rod hand's side; cast (charge, cast, present): the
+ * ready (waiting, the bite, landed): the fist at the elbow's height, the forearm level and the rod along it about 15
+ * degrees up, its tip out over the water; retrieve: the same, winding; fight: the rod lowered from the rig's (its pump
+ * and the hook set top out about 45 degrees up instead of standing up over the head); lift: higher still, the fist to the rod hand's side; cast (charge, cast, present): the
  * fist low in front, the rig's strokes as they are.
  */
 const KEY = {
-  ready: { at: [0.03, 1.05, 0.36], p: 0.02, s: -0.5 },
-  retrieve: { at: [0.03, 1.06, 0.36], p: 0.04, s: -0.45 },
-  fight: { at: [0.04, 1.07, 0.36], p: 0.3, s: -0.4 },
-  lift: { at: [0.14, 1.16, 0.3], p: 0, s: -0.04 },
+  ready: { at: [0.06, 1.08, 0.32], p: 0.42, s: -0.42 },
+  retrieve: { at: [0.06, 1.09, 0.32], p: 0.42, s: -0.4 },
+  fight: { at: [0.07, 1.1, 0.33], p: 0.4, s: -0.36 },
+  lift: { at: [0.14, 1.13, 0.3], p: 0, s: -0.04 },
   cast: { at: [0.12, 1.0, 0.3], p: 0, s: 0 },
 };
 /**
@@ -1067,7 +1108,13 @@ const STEER = {
 /** The key pose's spring (rad/s): changing state (ease, settles in about 0.6 s), and into the charge, cast and fight (quicker). */
 const KEY_W = { ease: 7, cast: 14 };
 /** Seated (the boat): the fishing hold moved this far, higher and out over the rod hand's thigh, clear of the lap (m). */
-const SEAT_SHIFT = [0.08, 0.12, -0.04];
+const SEAT_SHIFT = [0.08, 0.05, -0.04];
+/**
+ * Seated, fishing: the rod's tip turned this much further in across the front (rad), so seen from behind (the boat's
+ * camera) it shows out past the head instead of straight over the bow behind the body (as much of it as the key pose
+ * turns its own way: none for the cast's straight strokes).
+ */
+const SEAT_SWING = -0.25;
 /** The hold rises (m per rad) and comes back (m per rad) as the chest leans back (FishingPose.pitch). */
 const CHEST_LEAN = [0.25, 0.08];
 /**
@@ -1103,6 +1150,8 @@ const ROD_POLE = [0.25, -1, -0.25];
  * (the push's forward share) a butt must be to be pushed straight out, else it goes out past the rod hand's hip.
  */
 const BUTT = { from: 0.07, to: 0.37, r: 0.03, front: 0.35 };
+/** How far the rod fist's middle sits behind the reel seat's (m, along the rod): two fingers in front of the reel's stem, two behind. */
+const SEAT_BACK = 0.032;
 /** The rod hand's side of the body (angler space x sign): the rod is in the person's left hand, Character.js's +x "right". */
 const RS = 1;
 /**
@@ -1110,6 +1159,11 @@ const RS = 1;
  * and z, half width, depth in front and behind, bottom and top (each a butt's thickness wider than the jacket); at, the
  * points tested along the butt (m behind the reel seat); most, the most turn (rad).
  */
+/**
+ * The hood the rod keeps clear of (Player._hoodSwing): a ball r (m) round the head bone raised up (m), tested along
+ * the blank out to reach (m) from the fist; the turn searched in steps up to most (rad).
+ */
+const HOOD = { r: 0.19, up: 0.06, reach: 2.0, step: 0.03, most: 1.2 };
 const BUTT_TORSO = { x: 0.0, z: 0.04, half: 0.225, front: 0.19, back: 0.19, bottom: -0.25, top: 0.3, at: [0.2, 0.28, 0.37], most: 0.8 };
 const _be = new THREE.Euler(), _bd = new THREE.Vector3(), _bq = new THREE.Vector3();
 /**
@@ -1378,20 +1432,23 @@ class HandBlend {
       this.t = 0;
     } else this.t += dt;
     const s = this.s;
+    if (s >= 1) { this.outAt.copy(live); this.outDir.copy(liveDir); if (liveFace) this.outFace.copy(liveFace).normalize(); return; }
+    // (the fist turns from its old way to the new one as one even rotation: the held thing's way and the thumb side
+    // together, so it never flips over partway as two separately eased directions can when they pass opposite ways)
+    const e = ease(s);
     if (liveFace) {
-      if (s >= 1) this.outFace.copy(liveFace);
-      else this.outFace.copy(this.f0).lerp(liveFace, ease(s));
-      if (this.outFace.lengthSq() < 0.01) this.outFace.copy(liveFace);
-      this.outFace.normalize();
+      gripTurn(this.d0, this.f0, _hq0); gripTurn(liveDir, liveFace, _hq1);
+      _hq0.slerp(_hq1, e);
+      this.outFace.set(1, 0, 0).applyQuaternion(_hq0);
+      this.outDir.set(0, 1, 0).applyQuaternion(_hq0);
+    } else {
+      _hq0.setFromUnitVectors(_hv0.copy(this.d0).normalize(), _hv1.copy(liveDir).normalize());
+      this.outDir.copy(_hv0).applyQuaternion(_hq1.identity().slerp(_hq0, e));
     }
-    if (s >= 1) { this.outAt.copy(live); this.outDir.copy(liveDir); return; }
     const s2 = s * s, s3 = s2 * s;
     const h00 = 2 * s3 - 3 * s2 + 1, h10 = s3 - 2 * s2 + s, h01 = 3 * s2 - 2 * s3;
     this.outAt.copy(this.p0).multiplyScalar(h00).addScaledVector(this.v0, h10 * this.dur).addScaledVector(live, h01);
     this.outAt.y += Math.sin(Math.PI * s) * Math.min(ARC_UP, this.p0.distanceTo(live) * 0.2);
-    this.outDir.copy(this.d0).lerp(liveDir, ease(s));
-    if (this.outDir.lengthSq() < 0.01) this.outDir.copy(liveDir);
-    this.outDir.normalize();
   }
 
   record(at, dir, dt, face = null) {
@@ -1400,6 +1457,34 @@ class HandBlend {
     if (face) this.face.copy(face);
   }
 }
+const _hq0 = new THREE.Quaternion(), _hq1 = new THREE.Quaternion(), _hv0 = new THREE.Vector3(), _hv1 = new THREE.Vector3(), _hv2 = new THREE.Vector3(), _hm = new THREE.Matrix4();
+/** The fist's turn (into out) with the held thing along +y (dir) and the thumb side along +x (face, taken across dir). */
+function gripTurn(dir, face, out) {
+  const y = _hv0.copy(dir).normalize(), x = _hv1.copy(face).addScaledVector(y, -face.dot(y));
+  if (x.lengthSq() < 1e-8) x.set(Math.abs(y.x) < 0.9 ? 1 : 0, Math.abs(y.x) < 0.9 ? 0 : 1, 0).addScaledVector(y, -(Math.abs(y.x) < 0.9 ? y.x : y.y));
+  x.normalize();
+  return out.setFromRotationMatrix(_hm.makeBasis(x, y, _hv2.crossVectors(x, y)));
+}
+/**
+ * An arm handed back to the clip's own pose (a hand let go to hang free) eases into it over LET_GO s from where it was
+ * last posed, instead of jumping to the clip's arm in a frame. posed: the arm was posed (reach) this frame.
+ */
+function letGo(c, hand, all, dt, posed) {
+  const side = c._side?.[hand], B = c.bones;
+  if (!side || !B[side + 'Arm']) return;
+  const bones = [B[side + 'Arm'], B[side + 'ForeArm'], B[side + 'Hand']];
+  const st = all[hand] || (all[hand] = { q: bones.map(() => new THREE.Quaternion()), k: 1 });
+  if (posed) { bones.forEach((b, i) => st.q[i].copy(b.quaternion)); st.k = 0; return; }
+  if (st.k >= 1) return;
+  st.k = Math.min(1, st.k + dt / LET_GO);
+  const e = ease(st.k);
+  bones.forEach((b, i) => { _lgq.copy(b.quaternion); b.quaternion.copy(st.q[i]).slerp(_lgq, e); });
+  bones[0].updateMatrixWorld(true);
+}
+/** How long an arm let go eases into the clip's own (s). */
+const LET_GO = 0.25, _lgq = new THREE.Quaternion();
+/** An arm left to the clip's own pose: its turn out of the body (RealAngler._clearArm) starts again from none. */
+function clearDone(c, hand, pose = '') { const k = c._side?.[hand] + pose; if (c._clear && c._clear[k]) c._clear[k] = 0; }
 /** The most a hand's path lifts between grips (m). */
 const ARC_UP = 0.04;
 /** Top speed of a hand moving to or from a grip off the rod (m/s). */
