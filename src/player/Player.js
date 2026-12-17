@@ -67,6 +67,7 @@ export class Player {
     this._fp = false;          // first person (setFirstPerson)
     this._fpK = 0;             // 0 third person .. 1 first person rod hold (animated)
     this._eyeL = null;         // first-person eye, eased, in the angler's frame
+    this._outerRod = new THREE.Vector3();   // first person: the rod's hold minus the one the shadow shows (angler space)
   }
 
   /**
@@ -186,10 +187,12 @@ export class Player {
     const fk = this._fpK * this._fpK * (3 - 2 * this._fpK);
     // fishing: in front of the belly, low, so the other hand reaches the rear grip and the reel knob
     const rl = Math.min(1, (this.rod.reelSpin || 0) * 4) * ac;   // cranking: the reel comes over toward the other hand
-    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl + fk * (FP_ROD.x - 0.02 * ac);
-    const py = 1.0 + fk * (FP_ROD.y + FP_ROD.yFish * ac);
-    const pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl + fk * (FP_ROD.z + FP_ROD.zFish * ac);
+    const ox = fk * (FP_ROD.x - 0.02 * ac), oy = fk * (FP_ROD.y + FP_ROD.yFish * ac), oz = fk * (FP_ROD.z + FP_ROD.zFish * ac);
+    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl + ox;
+    const py = 1.0 + oy;
+    const pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl + oz;
     this.rodPivot.position.set(px + (0.16 - px) * st, py + (0.98 - py) * st, pz + (-0.21 - pz) * st);
+    this._outerRod.set(ox, oy, oz).multiplyScalar(1 - st);   // the first-person lift, as much as the sling leaves of it
     pitch = pitch + (-1.92 - pitch) * st;   // past vertical: leaning back over the shoulder
     swing = swing + (0.62 - swing) * st;    // diagonal across the back
     if (st > 0.02) { load *= 1 - st; target = st > 0.5 ? null : target; }
@@ -218,7 +221,34 @@ export class Player {
     _force.y += clamp(pitchAcc * 0.0045);
     _force.x -= clamp(swingAcc * 0.0045);
     this.rod.update(dt, _force);
+    this._outerHold();
     this._holdRod();
+  }
+
+  /**
+   * First person: the hold the shadow and the water's reflection show. The eye's own view holds the rod higher
+   * and further out (FP_ROD) so the hands and reel are in view; seen from outside that looks odd, so the world
+   * sees the ordinary third-person hold: the arms are posed on the rod moved back by _outerRod, the angler keeps
+   * that pose for its shadow and mirror image (captureOuterPose), and everything is put back for the eye's pose
+   * that follows. The rod's own meshes take the same offset while drawn into the shadow and the mirror
+   * (_rodOuter). This is the one seam for a later rework of the hold: leave it out and one pose shows everywhere.
+   */
+  _outerHold() {
+    if (!OUTER_HOLD || !this.real || this._fpK < 0.001 || this._axeT >= 0 || this._stow > 0.98) return;
+    const c = this.character, rp = this.rodPivot;
+    if (!this._armSave) {
+      this._armSave = ['Left', 'Right'].flatMap((s) => ['Arm', 'ForeArm', 'Hand'].map((n) => ({ b: c.bones[s + n], q: new THREE.Quaternion() })));
+      this._rodOuter = rodOuterHooks(this);
+    }
+    for (const a of this._armSave) a.q.copy(a.b.quaternion);
+    const low = this._lowHand;
+    rp.traverse((o) => { if ((o.isMesh || o.isLine) && o.onBeforeShadow !== this._rodOuter.onBeforeShadow) Object.assign(o, this._rodOuter); });
+    rp.position.sub(this._outerRod); rp.updateMatrixWorld(true);
+    this._holdRodReal();
+    c.captureOuterPose();
+    rp.position.add(this._outerRod); rp.updateMatrixWorld(true);
+    this._lowHand = low;
+    for (const a of this._armSave) a.b.quaternion.copy(a.q);   // the eye's pose starts from the clip's arms again
   }
 
   /**
@@ -432,6 +462,8 @@ const _e = new THREE.Euler(), _qi = new THREE.Quaternion(), _hw = new THREE.Vect
 const FP_EYE = { up: 0.11, fwd: 0.1, lean: 0.14, clipUp: 0.06, clipR: 0.14 };
 /** First person: how far the rod's hold moves (angler space, m): carrying, plus extra while fishing. */
 const FP_ROD = { x: 0.0, y: 0.14, yFish: 0.22, z: 0.12, zFish: 0.2 };
+/** First person: the shadow and the water's reflection show the third-person hold, not the raised one (Player._outerHold). */
+const OUTER_HOLD = true;
 /** First person: the most the body's facing trails a mouse turn (rad). */
 const FP_LAG = 0.3;
 /**
@@ -451,6 +483,33 @@ const FP_CHOP = {
 /** Handle radii the fists close round (m): reel knob, tiller twist grip, hatchet handle. */
 const KNOB_R = 0.012, TILLER_R = 0.022, AXE_R = 0.016;
 const AXE_BOW = 0.009;
+
+/**
+ * Draw hooks for the rod's meshes (Player._outerHold): drawn into the shadow map, or into any view but the eye's
+ * own (the water's mirror), the mesh is moved back by the player's _outerRod for that one draw.
+ */
+function rodOuterHooks(player) {
+  const shift = (o, s) => {
+    _rs.copy(player._outerRod).applyMatrix3(_m3.setFromMatrix4(player.object.matrixWorld)).multiplyScalar(s);
+    const e = o.matrixWorld.elements;
+    e[12] += _rs.x; e[13] += _rs.y; e[14] += _rs.z;
+  };
+  const on = () => player.character.outerPose;
+  return {
+    onBeforeShadow(r, o, camera, shadowCamera) {
+      if (!on()) return;
+      shift(this, -1); this._outerShift = true;
+      this.modelViewMatrix.multiplyMatrices(shadowCamera.matrixWorldInverse, this.matrixWorld);   // already worked out
+    },
+    onAfterShadow() { if (this._outerShift) { shift(this, 1); this._outerShift = false; } },
+    onBeforeRender(r, scene, camera) {
+      if (!on() || player.character.isEyeView(camera)) return;
+      shift(this, -1); this._outerShift = true;
+    },
+    onAfterRender() { if (this._outerShift) { shift(this, 1); this._outerShift = false; } },
+  };
+}
+const _rs = new THREE.Vector3(), _m3 = new THREE.Matrix3();
 
 /** Hatchet in the fist: handle along the grip (head on the thumb side), edge toward the knuckles. */
 function orientInFist(axe, bones, side) {

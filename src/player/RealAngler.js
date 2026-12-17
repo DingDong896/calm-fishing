@@ -21,6 +21,8 @@ import { loadGLTF } from '../core/loadModel.js';
  * Extras:
  *   angler.steering = true         while seated: the right hand rests on a tiller (clip sit_tiller)
  *   angler.play('chop' | 'cast')   a one-shot clip on top of the base pose; returns its duration (s)
+ *   angler.captureOuterPose()      the arms as posed now are what the shadow and the water's reflection show
+ *                                  this frame; reach() again for the eye's own view (first person)
  *   angler.turnWrist(hand, axis, a) cock the wrist: turn the hand by a (rad) about an axis in its own space
  *   angler.socket('right'|'left')  the hand's grip bone: add a rod, axe or tiller grip to it (its +y runs
  *                                  along the held object, the origin is the middle of the fist)
@@ -73,6 +75,7 @@ const _S = new THREE.Vector3(), _E = new THREE.Vector3(), _W = new THREE.Vector3
 const _T = new THREE.Vector3(), _Tw = new THREE.Vector3(), _P = new THREE.Vector3(), _d = new THREE.Vector3();
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _q = new THREE.Quaternion(), _qp = new THREE.Quaternion();
 const _qw = new THREE.Quaternion(), _y = new THREE.Vector3(), _c = new THREE.Vector3(), _dir = new THREE.Vector3(), _F = new THREE.Vector3();
+const _V = new THREE.Vector3(), _M = new THREE.Matrix4(), _M2 = new THREE.Matrix4();
 
 export class RealAngler {
   constructor({ hands = 'anatomical' } = {}) {
@@ -83,6 +86,7 @@ export class RealAngler {
     // first person: a sphere round the head that the view does not draw (see fpClip), shared by every material
     // uFpBones: skeleton indices of the neck and head; what they carry (head, hood, collar) is left out too
     this._clip = { uFpCenter: { value: new THREE.Vector3() }, uFpR: { value: 0 }, uFpBones: { value: new THREE.Vector2(-9, -9) } };
+    const skins = [];
     this.model.traverse((o) => {
       if (o.isBone) this.bones[o.name] = o;
       if (o.isMesh) {
@@ -93,9 +97,12 @@ export class RealAngler {
         if (o.isSkinnedMesh) {
           const list = o.skeleton.bones.map((b) => b.name);
           this._clip.uFpBones.value.set(list.indexOf('Neck'), list.indexOf('Head'));
+          skins.push(o);
         }
       }
     });
+    this._outer = { on: false, skins: [] };   // the outer pose (captureOuterPose), per skeleton
+    for (const o of skins) this._outerSkin(o);
     // the person's right hand is on the -x side; 'game' maps Character.js's +x "right" hand instead
     const swap = hands === 'game';
     this._side = { right: swap ? 'Left' : 'Right', left: swap ? 'Right' : 'Left' };
@@ -186,6 +193,7 @@ export class RealAngler {
     // undo last frame's wrist turn first: the mixer only rewrites a bone when its clip value changes
     if (this._wrist) { this._wrist.bone.quaternion.multiply(this._wrist.q.invert()); this._wrist = null; }
     if (this._headQ) { this.bones.Head.quaternion.copy(this._headQ); this._headQ = null; }   // ... and last frame's look()
+    this._outer.on = false;                                                                // ... and its outer pose
     this.mixer.update(dt);
     this._poseHands(1 - Math.exp(-dt * 16));
   }
@@ -247,6 +255,70 @@ export class RealAngler {
     if (!this._fp) return;
     this._clip.uFpCenter.value.copy(center);
     this._clip.uFpR.value = r;
+  }
+
+  /** True for the eye's own view in first person (the camera at the head); false for the water's mirror and the rest. */
+  isEyeView(camera) {
+    const r = this._clip.uFpR.value;
+    if (!this._fp || !(r > 0)) return false;
+    return _V.setFromMatrixPosition(camera.matrixWorld).distanceTo(this._clip.uFpCenter.value) < r + 0.4;
+  }
+
+  /**
+   * The outer pose: the arms as the shadow and the water's reflection show them, while the eye's own view shows
+   * another pose (first person holds the rod up into view). Pose the arms for the world (reach()), call this,
+   * then pose them for the eye (reach() again): until the next animate() the shadow map and every view but the
+   * eye's draw the captured arms. Only the arms are kept (upper arm down, fingers included), relative to the
+   * root, so the body may still turn or move before the frame is drawn. Not captured: no cost, one pose.
+   */
+  captureOuterPose() {
+    _M.copy(this.root.matrixWorld).invert();
+    for (const s of this._outer.skins) {
+      const bones = s.skeleton.bones, inv = s.skeleton.boneInverses;
+      for (let k = 0; k < s.idx.length; k++) {
+        const i = s.idx[k];
+        _M2.multiplyMatrices(_M, bones[i].matrixWorld).multiply(inv[i]).toArray(s.local, k * 16);
+      }
+    }
+    this._outer.on = true;
+  }
+
+  /** True from captureOuterPose() until the next animate(). */
+  get outerPose() { return this._outer.on; }
+
+  /** Per skeleton: which bones are the arms, and the swap round the shadow and mirror draws (see captureOuterPose). */
+  _outerSkin(mesh) {
+    const sk = mesh.skeleton;
+    let s = this._outer.skins.find((x) => x.skeleton === sk);
+    if (!s) {
+      const arms = new Set();
+      for (const side of ['Left', 'Right']) this.bones[`${side}Arm`]?.traverse((b) => arms.add(b));
+      const idx = [];
+      sk.bones.forEach((b, i) => { if (arms.has(b)) idx.push(i); });
+      s = { skeleton: sk, idx, local: new Float32Array(idx.length * 16), view: new Float32Array(idx.length * 16), outer: false };
+      this._outer.skins.push(s);
+      const update = sk.update;
+      sk.update = function () { update.call(this); s.outer = false; };   // three re-read the bones: the eye's pose again
+    }
+    mesh.onBeforeShadow = () => this._useOuter(s, true);
+    mesh.onBeforeRender = (r, scene, camera) => this._useOuter(s, !this.isEyeView(camera));
+  }
+
+  /** Put the outer arms (true) or the eye's (false) into the skeleton's bone texture; only uploads on a change. */
+  _useOuter(s, outer) {
+    outer = outer && this._outer.on;
+    if (outer === s.outer) return;
+    const M = s.skeleton.boneMatrices, idx = s.idx;
+    if (outer) {
+      _M.copy(this.root.matrixWorld);
+      for (let k = 0; k < idx.length; k++) {
+        const o = idx[k] * 16;
+        s.view.set(M.subarray(o, o + 16), k * 16);
+        _M2.fromArray(s.local, k * 16).premultiply(_M).toArray(M, o);
+      }
+    } else for (let k = 0; k < idx.length; k++) M.set(s.view.subarray(k * 16, k * 16 + 16), idx[k] * 16);
+    s.outer = outer;
+    if (s.skeleton.boneTexture) s.skeleton.boneTexture.needsUpdate = true;
   }
 
   /**
