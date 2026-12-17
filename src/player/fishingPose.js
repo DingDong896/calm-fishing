@@ -21,6 +21,7 @@
  * +1 when the rod hand is on the angler's left, -1 on the right; turning toward it brings the free hand, with
  * the fish, round to the front.
  */
+import { springTo } from '../core/motion.js';
 
 /** Metres of line wound in per turn of the reel handle (2.6 m/s at full reel speed is about 16 rad/s). */
 export const LINE_PER_TURN = 1.0;
@@ -56,10 +57,7 @@ const FISHING = new Set(['charge', 'cast', 'wait', 'bite', 'fight', 'lift', 'pre
  * about 4 / omega s). Exact for a target held over the step, so it is steady at any frame rate.
  */
 export function spring(s, target, omega, dt) {
-  const x = s.x - target, e = Math.exp(-omega * dt), k = (s.v + omega * x) * dt;
-  s.x = target + (x + k) * e;
-  s.v = (s.v - omega * k) * e;
-  return s.x;
+  return springTo(s, target, (2 * Math.LN2) / omega, dt);   // the shared spring (core/motion.js), same curve
 }
 
 const S = () => ({ x: 0, v: 0 });
@@ -148,7 +146,9 @@ export class FishingPose {
     // ---------------------------------------------------------------- the reel clip
     const speed = rig && (fighting || state === 'retrieve') ? Math.max(0, rig.reelSpeed || 0) : 0;
     const reeling = clamp01(speed / 1.2);
-    this.crank += speed * dt / LINE_PER_TURN;
+    // in step with the drawn reel handle when the rig turns it (rig.crankAngle), so the arm and the knob agree
+    if (rig && rig.crankAngle !== undefined) this.crank = rig.crankAngle / (2 * Math.PI);
+    else this.crank += speed * dt / LINE_PER_TURN;
     if (this.crank > 1e6) this.crank -= 1e6;
     this.reelT = (this.crank % 1) * REEL_CLIP;
     const reelW = fighting ? 0.55 + 0.45 * reeling : state === 'retrieve' ? reeling : 0;

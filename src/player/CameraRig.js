@@ -155,7 +155,8 @@ export class CameraRig {
     if (has('release') && fp) this._kUp.kick(-0.6 * DEG);                    // the cast's follow-through
     if (has('splashdown')) this._kUpF.kick(-(fp ? 0.15 : 0.1) * DEG);
     if (has('bite')) this._kUpF.kick((fp ? 0.25 : 0.12) * DEG);
-    if (has('hook')) { this._kUp.kick((fp ? 1.3 : 0.55) * DEG); this._kH.kick(fp ? 0.012 : 0.008); }
+    // (first person: the body's own hook-set lean already lifts the eye a little, so the view's kick is smaller)
+    if (has('hook')) { this._kUp.kick((fp ? 1.0 : 0.55) * DEG); this._kH.kick(0.008); }
     if (has('headShake')) {
       const s = this._headSign; this._headSign = -s;
       this._kYawF.kick(s * (fp ? 0.18 : 0.1) * DEG);
@@ -196,7 +197,9 @@ export class CameraRig {
       this._swUp.to = fp && st === 'charge' ? 0.8 * (r.phase || r.charge || 0) * DEG : 0;
       this._swYaw.to = 0; this._swRoll.to = 0;
     }
-    this._frame.to = fp && (st === 'present' || lift) && r.fishPos ? this._frameLift(r.fishPos) : 0;
+    // (only while it hangs on the line: once in hand it is held where the eyes look, and r.fishPos is then the
+    // line's old hang point under the tip, not the fish)
+    this._frame.to = fp && lift && r.fishPos ? this._frameLift(r.fishPos) : 0;
 
     for (const s of this._springs) s.step(dt);
   }

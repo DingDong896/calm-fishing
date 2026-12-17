@@ -31,6 +31,7 @@ const LANDED_TIME = 1.8;
 // ---- presentation only (none of these change what is caught or when)
 const PRESENT_TIME = 1.5;    // the fish held up in hand after the lift; any key skips it
 const LINE_PER_TURN = 0.7;   // metres of line wound in per turn of the reel handle (drives the crank)
+const MAX_CRANK_TURNS = 2.5; // the drawn crank turns at most this many times a second (the knob hand stays near 4 cm a frame)
 const CAST_BACK = 0.08, CAST_FWD = 0.16, CAST_FWD_PITCH = -0.1, CAST_BACK_EXTRA = 0.18; // the cast stroke
 const YANK_TIME = 0.45, YANK_PITCH = -1.05;   // the hook set: a sharp lift that eases into its end
 const HOOK_CARRY = 0.8;      // seconds the bite's load is carried into the fight while the fight's tension builds
@@ -346,8 +347,9 @@ export class FishingController {
   /**
    * The line, float and swimming fish, from this frame's rod tip. Call after the rod is posed from `rig`
    * (when update() got lineLater: true). Points that hang from the tip follow the fresh tip too.
+   * beforeLine (optional): called after the float and the swimming fish, just before the line is stepped.
    */
-  updateLine(tip, dt = this._lineDt ?? 0, t = this._lineT ?? 0) {
+  updateLine(tip, dt = this._lineDt ?? 0, t = this._lineT ?? 0, beforeLine = null) {
     const d = this._tipDelta.subVectors(tip, this._ruleTip || tip);
     let w = 0;
     if (this.state === S.LIFT || this.state === S.RETRIEVE) {
@@ -358,8 +360,11 @@ export class FishingController {
     this.tip.copy(tip);
     // with the rig the float moves itself (a real cast flight, drag, dunks); `pos` is where the rules put it
     this.bobber.update(t, dt, this.pos, this.dip, this.tip, this.tension, this.rig);
-    this.bobber.updateLine?.(t, dt, this.tip);
     this.swimmer.update(dt, t, this.pos, this.origin);
+    // beforeLine: the caller's last word before the line is drawn (the caught fish out of the water, so the
+    // line can end at its mouth: see ShoreMode.updateFishing and Bobber.hookTo)
+    beforeLine?.();
+    this.bobber.updateLine?.(t, dt, this.tip);
   }
 
   /** swing: rotates the rod sideways (used to show off a catch). */
@@ -692,7 +697,8 @@ export class FishingController {
     if (!f) this._lastDist = null;
     r.reelSpeed = Math.max(0, springTo(this._speedS, Math.min(raw, 8), 0.03, dt));
     r.lineOut = lineOut;
-    r.crankRate = r.reelSpeed / LINE_PER_TURN * Math.PI * 2;
+    // the handle follows the line, but never faster than a hand can turn it (a fast retrieve would spin it ~10/s)
+    r.crankRate = Math.min(r.reelSpeed / LINE_PER_TURN, MAX_CRANK_TURNS) * Math.PI * 2;
     r.crankAngle = (r.crankAngle + r.crankRate * dt) % (Math.PI * 2000);
     // the off hand on the reel knob (reaches it in about 0.15 s), and holding the fish up
     r.reelHand = springTo(this._handS, f || st === S.LIFT || st === S.RETRIEVE ? 1 : 0, settleHalfLife(0.15), dt);
@@ -709,6 +715,7 @@ export class FishingController {
     const hooked = f || st === S.LIFT || st === S.PRESENT || st === S.LANDED;
     r.fishPos = hooked ? this.pos : null;
     r.fish = f || st === S.LIFT || st === S.BITE ? this.pending : st === S.PRESENT || st === S.LANDED ? this._landedFish : null;
+    r.sizeCm = f || st === S.LIFT || st === S.BITE ? this.size || null : st === S.PRESENT || st === S.LANDED ? this._landedSize || null : null;
     r.target = this.rodTarget;
     if (lineUp) {
       const dx = this.pos.x - this.origin.x, dz = this.pos.z - this.origin.z, len = Math.hypot(dx, dz);

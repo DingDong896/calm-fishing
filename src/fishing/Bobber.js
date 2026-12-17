@@ -3,12 +3,14 @@ import { createFishModel, animateFish, fishDisplayLength } from './fishModel.js'
 import { Rope } from '../physics/Rope.js';
 import { waveAt, waveSample } from '../world/waves.js';
 import { WATER_LEVEL, heightAt } from '../world/terrain.js';
-import { springUnder, smooth } from '../core/motion.js';
+import { springUnder, springTo, smooth } from '../core/motion.js';
 
 const LINE_POINTS = 26;
 const _ws = {};
 const GRAVITY = 9.8;
 const DANGLE = 0.45;           // line hanging from the tip before a cast (m)
+const FLOAT_UP = 0.45;         // with the fish out of the water (hookTo) the float sits this far up the line (m)
+const HOOK_HL = 0.06;          // half-life (s) of the line's end moving onto / off the fish's mouth
 const _v = new THREE.Vector3(), _w = new THREE.Vector3(), _c = new THREE.Vector3(), _sd = new THREE.Vector3();
 const STATE = { charging: 'charge', casting: 'cast', waiting: 'wait' };
 const has = (rig, e) => !!rig.events && rig.events.includes(e);
@@ -110,6 +112,20 @@ export class Bobber {
     this._lineT = 0; this._tension = 0; this._ride = 0; this._rigState = '';
     this.lineEntry = new THREE.Vector3();
     this.lineEntryActive = false;
+    this._hook = new THREE.Vector3();   // hookTo(): where the line ends this frame (the caught fish's mouth)
+    this._hookOn = false;
+    this._hookK = { x: 0, v: 0 };       // 0 the line ends at the float .. 1 at the hook point (eased)
+    this._end = new THREE.Vector3();
+    this._up = FLOAT_UP; this._upWant = FLOAT_UP;
+  }
+
+  /**
+   * hookTo(point | null), each frame before updateLine(): the caught fish's mouth while it is out of the water
+   * (on the line or in hand). The line then ends there and the float rides up the line above it; both ease
+   * over and back, so nothing pops. up: how far up the line the float sits (m; eased). Lasts one frame: not calling it again lets the line go back to the float.
+   */
+  hookTo(p, up = FLOAT_UP) {
+    if (p) { this._hook.copy(p); this._hookOn = true; this._upWant = up; } else this._hookOn = false;
   }
 
   /** linkRod(rod): the rod gets the line's direction at its tip each frame (Rod.setLineDir). */
@@ -216,8 +232,25 @@ export class Bobber {
    */
   updateLine(t, dt, tip) {
     this._lineExternal = true;
-    if (!this.line.visible) return;
-    this._updateLine(t, dt, tip, this.group.position, this._tension, this._ride);
+    const on = this._hookOn;
+    this._hookOn = false;
+    if (!this.line.visible) { this._hookK.x = this._hookK.v = 0; return; }
+    const gp = this.group.position;
+    let end = gp;
+    const k = Math.min(1, Math.max(0, springTo(this._hookK, on ? 1 : 0, HOOK_HL, dt)));
+    if (k > 1e-3) {
+      // the line ends at the fish's mouth; the float sits up the line from it, toward the tip
+      end = this._end.copy(gp).lerp(this._hook, k);
+      this._up += (this._upWant - this._up) * Math.min(1, dt * 6);
+      _v.subVectors(tip, this._hook);
+      const d = _v.length();
+      if (d > 1e-4) {
+        _c.copy(this._hook).addScaledVector(_v, Math.min(this._up, d * 0.5) / d);
+        gp.lerp(_c, k);
+        this.ring.position.y = surf(gp.x, gp.z, t) - gp.y + 0.01;
+      }
+    } else this._hookK.v = 0;
+    this._updateLine(t, dt, tip, end, this._tension, this._ride);
   }
 
   // ------------------------------------------------------------------------------ rig-driven float

@@ -44,12 +44,14 @@
  *   target       THREE.Vector3 | null  where the line runs to (the old rodTarget)
  *   reelHand     0..1 the off hand on the reel knob (reaches it in ~0.15 s; stays on through Space taps)
  *   hold         0..1 the off hand holding the fish up ('present'); eases back out in ~0.3 s
- *   crankRate    rad/s of the reel handle = reelSpeed / 0.7 m per turn * 2 PI;  crankAngle  rad, accumulated
+ *   crankRate    rad/s of the reel handle = reelSpeed / 0.7 m per turn * 2 PI, capped at 2.5 turns/s;
+ *                crankAngle  rad, accumulated (the body's reel clip follows it, so the arm and the knob agree)
  *   pump         0..1 pump-and-wind lift (1 = rod lifted; wind while it drops)
  *   yank         0..1 hook-set envelope (fast rise over 0.45 s, eases out over 0.5 s)
  *   stroke       0..1 the cast's forward whip progress (0 outside the stroke)
  *   shake        0..1 head-shake envelope;  jumping, slipping  booleans from the fight
  *   dip          the float's dunk (0 .. ~1.6);  distance  m to the fish in the fight;  tiredness 0..1
+ *   sizeCm       the hooked / landed fish's size (cm), or null
  *   zone         fishing zone id where the float is ('pine', 'cove'...) or null;  big  fish size factor (~0.4..2)
  *   dt           the frame's dt (set by the mode)
  * Timings: 'present' lasts 1.5 s (any key skips it); the catch is recorded on 'grab', its card shows on 'presentEnd'.
@@ -67,7 +69,7 @@ export function createFishRig() {
     events: [],
     pitch: -0.6, swing: 0, target: null, reelHand: 0, hold: 0, crankRate: 0, crankAngle: 0,
     pump: 0, yank: 0, stroke: 0, shake: 0, jumping: false, slipping: false, dip: 0,
-    distance: 0, tiredness: 0, zone: null, big: 1, dt: 0,
+    distance: 0, tiredness: 0, zone: null, big: 1, sizeCm: null, dt: 0,
   };
 }
 

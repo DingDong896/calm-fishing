@@ -873,7 +873,7 @@ class HandBlend {
 /** The most a hand's path lifts between grips (m). */
 const ARC_UP = 0.04;
 /** Top speed of a hand moving to or from a grip off the rod (m/s). */
-const FAR_SPEED = 1.4;
+const FAR_SPEED = 1.15;
 
 /** Hatchet in the fist: handle along the grip (head on the thumb side), edge toward the knuckles. */
 function orientInFist(axe, bones, side) {

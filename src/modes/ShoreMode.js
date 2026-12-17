@@ -37,6 +37,7 @@ export class ShoreMode {
     this._r = new THREE.Vector3();
     this._tip = new THREE.Vector3();
     this._freshTip = new THREE.Vector3();
+    this._mouth = new THREE.Vector3();   // the caught fish's mouth: where the line ends while it is out of the water
     this._turn = spring(0); // the body's turn toward the camera when a cast starts
     this._turnTo = null;
     this.fishing = new FishingController({
@@ -241,10 +242,15 @@ export class ShoreMode {
     rig.dt = dt;
     p.setRodPose(rig, dt);   // Player also still takes the older (pitch, load, dt, swing, target)
     p.rodTip.getWorldPosition(this._freshTip);
-    fsh.updateLine(this._freshTip, dt, this.game.elapsed);
-    // the caught fish on the line, in hand and into the bag; the catch card waits for the fish-in-hand moment
-    fsh.swimmer.present?.(dt, this.game.elapsed, rig, {
-      hand: p.fishHand, angler: p.object, view: this.game.camera?.position, tip: this._freshTip, splash: fsh.splash, bobber: fsh.bobber,
+    fsh.updateLine(this._freshTip, dt, this.game.elapsed, () => {
+      // the caught fish on the line, in hand and into the bag (the catch card waits for the fish-in-hand moment);
+      // the line then ends at its mouth, with the float up the line above it
+      fsh.swimmer.present?.(dt, this.game.elapsed, rig, {
+        hand: p.fishHand, angler: p.object, view: this.game.camera?.position, tip: this._freshTip, splash: fsh.splash, bobber: fsh.bobber,
+      });
+      // (in hand the fish is close to the eyes in first person: the float then rides further up, toward the tip)
+      const up = fsh.swimmer.catchPhase === 'grab' || fsh.swimmer.catchPhase === 'hand' ? 0.9 : 0.45;
+      fsh.bobber.hookTo?.(fsh.swimmer.catchMouth?.(this._mouth) ?? null, up);
     });
     this.game.hud.fishRig?.(rig);
     this.rig.fishing?.(fsh.state !== 'idle' ? rig : null);   // the camera's fight framing and kicks

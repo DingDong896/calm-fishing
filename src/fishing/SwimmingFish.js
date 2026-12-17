@@ -257,6 +257,19 @@ export class SwimmingFish {
     if (c.phase !== 'off' && ctx.bobber?.fish) ctx.bobber.fish.visible = false;
   }
 
+  /**
+   * Where the caught fish's mouth is (world, into out) while it hangs on the line or is held in hand, else null:
+   * the line ends there (Bobber.hookTo). Call after present().
+   */
+  /** The caught fish's phase: 'off' | 'line' | 'grab' | 'hand' | 'bag' | 'fade'. */
+  get catchPhase() { return this.catch ? this.catch.phase : 'off'; }
+
+  catchMouth(out) {
+    const c = this.catch;
+    if (!c || !(c.phase === 'line' || c.phase === 'grab' || c.phase === 'hand')) return null;
+    return c.mouth(out);
+  }
+
   _ring(out, bait, r) { return out.set(bait.x + Math.sin(this.orbit) * r, DEPTH, bait.z + Math.cos(this.orbit) * r); }
   /** target for the body centre so that the mouth touches the bait */
   _mouthTo(out, bait, off) {
@@ -271,7 +284,7 @@ export class SwimmingFish {
 
 const SWING_W = (2 * Math.PI) / 0.72; // how fast it swings on the line (rad/s)
 const SWING_DAMP = 2.1;               // 1/s: about two swings, then it hangs
-const GRAB_T = 0.2, BAG_T = 0.45, FADE_T = 0.3;
+const GRAB_T = 0.35, BAG_T = 0.45, FADE_T = 0.3;
 const HOLD_AT = 0.22;                 // in the hand: held this far (model lengths) behind the middle, head up
 const UP = new THREE.Vector3(0, 1, 0);
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
@@ -405,6 +418,12 @@ class CatchFish {
     this.model.position.set(0, 0, this.offset);
     setFishOpacity(this.model, alpha);
     animateFish(this.model, t, tail, freq);
+  }
+
+  /** The mouth (world) as drawn this frame: the model's nose, half a length ahead of its middle. */
+  mouth(out) {
+    this.root.updateMatrixWorld();
+    return out.set(0, 0, this.offset + 0.5).applyMatrix4(this.root.matrixWorld);
   }
 
   _end(phase) {
