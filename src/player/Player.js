@@ -11,6 +11,8 @@ const _q = new THREE.Quaternion();
 const _hr = new THREE.Vector3(), _hl = new THREE.Vector3(), _hd = new THREE.Vector3(), _ht = new THREE.Vector3();
 
 const WALK = 4, RUN = 8;
+/** Longest single collision step (m): longer moves in one frame are split into sub-steps. */
+const MAX_STEP = 0.12;
 
 /** The on-foot character: a simple body, walks on the terrain, wades in shallows. */
 export class Player {
@@ -60,6 +62,9 @@ export class Player {
     this.object.position.set(0, 0, 14); // start somewhere on the south side, resolved in ShoreMode
     this.heading = 0;
     this.eyeHeight = 1.58;
+    this._fp = false;          // first person (setFirstPerson)
+    this._fpK = 0;             // 0 third person .. 1 first person rod hold (animated)
+    this._eyeL = null;         // first-person eye, eased, in the angler's frame
   }
 
   /**
@@ -107,9 +112,14 @@ export class Player {
     this._updateAxe(dt);
     this._active += ((this.fishingActive ? 1 : 0) - this._active) * Math.min(1, dt * 5);
     const st = this._stow * this._stow * (3 - 2 * this._stow), ac = this._active;
+    // first person: the rod comes up and out in front of the chest, where the eyes see the hands and the reel
+    this._fpK += ((this._fp ? 1 : 0) - this._fpK) * Math.min(1, dt * 6);
+    const fk = this._fpK * this._fpK * (3 - 2 * this._fpK);
     // fishing: in front of the belly, low, so the other hand reaches the rear grip and the reel knob
     const rl = Math.min(1, (this.rod.reelSpin || 0) * 4) * ac;   // cranking: the reel comes over toward the other hand
-    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl, py = 1.0, pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl;
+    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl + fk * (FP_ROD.x - 0.02 * ac);
+    const py = 1.0 + fk * (FP_ROD.y + FP_ROD.yFish * ac);
+    const pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl + fk * (FP_ROD.z + FP_ROD.zFish * ac);
     this.rodPivot.position.set(px + (0.16 - px) * st, py + (0.98 - py) * st, pz + (-0.21 - pz) * st);
     pitch = pitch + (-1.92 - pitch) * st;   // past vertical: leaning back over the shoulder
     swing = swing + (0.62 - swing) * st;    // diagonal across the back
@@ -225,8 +235,58 @@ export class Player {
   /** Sitting (in the boat): legs fold forward; the model is lowered by the caller. */
   setSeated(v) { this.character.seated = v; }
 
-  /** In first person hide the body but keep the rod in view. */
-  setFirstPerson(fp) { this.character.setBodyVisible(!fp); }
+  /** In first person the head is left out of the view (RealAngler) and the rod is held up in view. */
+  setFirstPerson(fp) {
+    if (fp !== this._fp) this._eyeL = null;
+    this._fp = fp;
+    this.character.setBodyVisible(!fp);
+  }
+
+  /** First person on foot with no line out and no swing under way: the body turns with the view. */
+  _fpTurns() { return this._fp && !this.character.seated && !this.fishingActive && !this.chopping; }
+
+  /**
+   * First person (CameraRig calls it each frame): the eye position, in world space, into out. It sits at the
+   * eyes, just in front of the head, and follows the head's motion eased (no bob jitter); it is worked out in
+   * the angler's own frame, so walking, the boat's rocking and turning carry it exactly. On foot, with no line
+   * out and no swing under way, the body turns to face where the camera looks.
+   * yaw / pitch: the camera's (pitch > 0 looks down).
+   */
+  fpEye(out, yaw, pitch, dt) {
+    const o = this.object, c = this.character;
+    if (this._fpTurns()) {
+      let d = yaw - this.heading;
+      d = Math.atan2(Math.sin(d), Math.cos(d));
+      this.heading += d * (Math.abs(d) > 2.5 ? 1 : Math.min(1, dt * 20));
+      o.rotation.y = this.heading;
+    }
+    // the head follows the view (seen in the shadow); seated or with a line out, within the neck's reach
+    if (c.look) {
+      _e.setFromQuaternion(o.quaternion, 'YXZ');
+      const rel = Math.atan2(Math.sin(yaw - _e.y), Math.cos(yaw - _e.y));
+      c.look(rel, pitch);
+    }
+    _qi.copy(o.quaternion).invert();
+    // the head bone in the angler's frame (the simple angler: a fixed eye height)
+    if (c.headWorld) {
+      c.headWorld(_hw);   // brings the matrices up to date, the turn above included
+      _hl2.copy(_hw).sub(o.position).applyQuaternion(_qi);
+      c.fpClip(_hw.addScaledVector(_up, FP_EYE.clipUp), FP_EYE.clipR);   // the head as drawn: what the view leaves out
+    } else _hl2.set(0, this.eyeHeight - FP_EYE.up, 0);
+    if (!this._eyeL || !(dt > 0)) this._eyeL = _hl2.clone();
+    else { // eased: the sideways sway a little, the up-and-down bob more
+      const kx = 1 - Math.exp(-dt * 14), ky = 1 - Math.exp(-dt * 7);
+      this._eyeL.x += (_hl2.x - this._eyeL.x) * kx; this._eyeL.z += (_hl2.z - this._eyeL.z) * kx;
+      this._eyeL.y += (_hl2.y - this._eyeL.y) * ky;
+    }
+    out.copy(this._eyeL);
+    out.y += FP_EYE.up;
+    out.applyQuaternion(o.quaternion).add(o.position);
+    // in front of the head, toward where the camera looks; further when looking down (leaning over)
+    const fwd = FP_EYE.fwd + FP_EYE.lean * Math.max(0, Math.sin(pitch));
+    out.x += Math.sin(yaw) * fwd; out.z += Math.cos(yaw) * fwd;
+    return out;
+  }
 
   /** moveDir: world-space unit-ish vector (x,z). */
   update(dt, moveDir, running) {
@@ -234,18 +294,26 @@ export class Player {
     const p = this.object.position;
     const px = p.x, pz = p.z;
     if (moveDir.lengthSq() > 0) {
-      const nx = p.x + moveDir.x * speed * dt;
-      const nz = p.z + moveDir.z * speed * dt;
-      // slide along the shoreline instead of stopping dead
-      if (isWalkable(nx, nz)) { p.x = nx; p.z = nz; }
-      else if (isWalkable(nx, p.z)) p.x = nx;
-      else if (isWalkable(p.x, nz)) p.z = nz;
+      // a long frame's step is split so it can't pass through a thin wall (the cottage's is 0.25 m)
+      const len = Math.hypot(moveDir.x, moveDir.z) * speed * dt;
+      const n = Math.max(1, Math.ceil(len / MAX_STEP));
+      const sx = moveDir.x * speed * dt / n, sz = moveDir.z * speed * dt / n;
+      for (let i = 0; i < n; i++) {
+        const nx = p.x + sx, nz = p.z + sz;
+        // slide along the shoreline instead of stopping dead
+        if (isWalkable(nx, nz)) { p.x = nx; p.z = nz; }
+        else if (isWalkable(nx, p.z)) p.x = nx;
+        else if (isWalkable(p.x, nz)) p.z = nz;
+        else break;
+      }
 
-      const target = Math.atan2(moveDir.x, moveDir.z);
-      let diff = target - this.heading;
-      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
-      this.heading += diff * Math.min(1, dt * 12);
-      this.object.rotation.y = this.heading;
+      if (!this._fpTurns()) { // first person: the body faces the view instead (fpEye)
+        const target = Math.atan2(moveDir.x, moveDir.z);
+        let diff = target - this.heading;
+        diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+        this.heading += diff * Math.min(1, dt * 12);
+        this.object.rotation.y = this.heading;
+      }
     }
     // jumping: a simple hop under gravity, on top of whatever ground is below
     if (this._jumpY > 0 || this._vy > 0) {
@@ -272,6 +340,15 @@ export class Player {
 }
 
 const _m4 = new THREE.Matrix4(), _hd2 = new THREE.Vector3(), _hf = new THREE.Vector3(), _hs = new THREE.Vector3();
+const _e = new THREE.Euler(), _qi = new THREE.Quaternion(), _hw = new THREE.Vector3(), _hl2 = new THREE.Vector3(), _up = new THREE.Vector3(0, 1, 0);
+/**
+ * First-person eye (m): up from the head bone (it sits at the base of the skull) to the eyes, forward of it toward
+ * the view, extra forward per unit of looking down; the left-out sphere round the head: its centre above the
+ * head bone and its radius.
+ */
+const FP_EYE = { up: 0.11, fwd: 0.1, lean: 0.14, clipUp: 0.06, clipR: 0.14 };
+/** First person: how far the rod's hold moves (angler space, m): carrying, plus extra while fishing. */
+const FP_ROD = { x: 0.0, y: 0.14, yFish: 0.22, z: 0.12, zFish: 0.2 };
 /** Handle radii the fists close round (m): reel knob, tiller twist grip, hatchet handle. */
 const KNOB_R = 0.012, TILLER_R = 0.022, AXE_R = 0.016;
 const AXE_BOW = 0.009;

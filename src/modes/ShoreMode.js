@@ -23,6 +23,7 @@ export class ShoreMode {
     this.game = game;
     this.player = new Player(game.gear);
     this.rig = new CameraRig(game.camera);
+    this.rig.eyeSource = this.player; // first person looks out from the angler's eyes
     this._move = new THREE.Vector3();
     this._f = new THREE.Vector3();
     this._r = new THREE.Vector3();

@@ -16,7 +16,8 @@ import { loadGLTF } from '../core/loadModel.js';
  *                                  so BoatMode puts the hips at seat.y - SEAT_CONTACT)
  *   angler.animate(dt, speed)      idle / walk / run picked and speed-matched from the ground speed (m/s)
  *   angler.reach({ right, left })  put the hands on points given in root space (null = the clip's own arm pose)
- *   angler.setBodyVisible(v)       false for first person: the head and hood fold away, arms and body stay
+ *   angler.setBodyVisible(v)       false for first person: the head and hood are left out of the eye's view
+ *                                  (fpClip each frame), arms and body stay; shadows keep the whole person
  * Extras:
  *   angler.steering = true         while seated: the right hand rests on a tiller (clip sit_tiller)
  *   angler.play('chop' | 'cast')   a one-shot clip on top of the base pose; returns its duration (s)
@@ -61,6 +62,8 @@ const RUN_FROM = 2.6;
 export const CHOP_HIT = 0.42;
 
 const ONCE = new Set(['cast', 'chop']);
+/** How far look() turns the head (rad): either side, up, down. */
+const LOOK = { yaw: 1.2, up: 0.6, down: 0.7 };
 
 export function createRealAngler(opts) {
   return SRC ? new RealAngler(opts) : null;
@@ -77,12 +80,20 @@ export class RealAngler {
     this.model = cloneSkinned(SRC.scene);
     this.root.add(this.model);
     this.bones = {};
+    // first person: a sphere round the head that the view does not draw (see fpClip), shared by every material
+    // uFpBones: skeleton indices of the neck and head; what they carry (head, hood, collar) is left out too
+    this._clip = { uFpCenter: { value: new THREE.Vector3() }, uFpR: { value: 0 }, uFpBones: { value: new THREE.Vector2(-9, -9) } };
     this.model.traverse((o) => {
       if (o.isBone) this.bones[o.name] = o;
       if (o.isMesh) {
         o.castShadow = true;
         o.receiveShadow = true;
         o.frustumCulled = false; // skinned: the bind-pose bounds do not follow the poses
+        o.material = Array.isArray(o.material) ? o.material.map((m) => fpClipMaterial(m, this._clip)) : fpClipMaterial(o.material, this._clip);
+        if (o.isSkinnedMesh) {
+          const list = o.skeleton.bones.map((b) => b.name);
+          this._clip.uFpBones.value.set(list.indexOf('Neck'), list.indexOf('Head'));
+        }
       }
     });
     // the person's right hand is on the -x side; 'game' maps Character.js's +x "right" hand instead
@@ -174,9 +185,9 @@ export class RealAngler {
     if (this.actions.run) this.actions.run.timeScale = clamp(speed / CLIP_SPEED.run, 0.6, 2.1);
     // undo last frame's wrist turn first: the mixer only rewrites a bone when its clip value changes
     if (this._wrist) { this._wrist.bone.quaternion.multiply(this._wrist.q.invert()); this._wrist = null; }
+    if (this._headQ) { this.bones.Head.quaternion.copy(this._headQ); this._headQ = null; }   // ... and last frame's look()
     this.mixer.update(dt);
     this._poseHands(1 - Math.exp(-dt * 16));
-    if (this._fp) this._foldHead();
   }
 
   /** A one-shot clip ('chop', 'cast') over the current base pose. Returns its length in seconds. */
@@ -193,13 +204,50 @@ export class RealAngler {
   /** The grip bone of the person's 'right' or 'left' hand. */
   socket(hand = 'right') { return this.bones[`${this._side[hand]}HandGrip`]; }
 
+  /**
+   * false for first person: the head, hood and collar are not drawn in the eye's own view (a sphere round
+   * the head, see fpClip), nor the inside of the clothes. Shadows and the water's reflection keep the whole
+   * person. The clip follows the head once fpClip() is called each frame.
+   */
   setBodyVisible(v) {
     this._fp = !v;
-    if (v) { this.bones.Neck.scale.setScalar(1); this.bones.Head.scale.setScalar(1); }
-    else this._foldHead();
+    if (v) this._clip.uFpR.value = 0;
   }
 
-  _foldHead() { this.bones.Neck.scale.setScalar(0.001); }
+  /** Where the head bone is now, in world space (matrices brought up to date first). */
+  headWorld(out = new THREE.Vector3()) {
+    this.bones.Head.updateWorldMatrix(true, false);
+    return this.bones.Head.getWorldPosition(out);
+  }
+
+  /**
+   * Turn the head toward a look direction, on top of the clip, until the next animate(): yaw (rad, + = toward
+   * the person's left) and pitch (rad, + = down), both relative to the body and clamped to what a neck does.
+   * First person uses it, so the head in the shadow follows the view.
+   */
+  look(yaw, pitch) {
+    const head = this.bones.Head;
+    if (!this._headQ) this._headQ = head.quaternion.clone();
+    else head.quaternion.copy(this._headQ);
+    const c = THREE.MathUtils.clamp;
+    _qp.setFromAxisAngle(_y.set(0, 1, 0), c(yaw, -LOOK.yaw, LOOK.yaw));
+    _q.setFromAxisAngle(_c.set(1, 0, 0), c(pitch, -LOOK.up, LOOK.down));
+    _qp.multiply(_q);                                                   // the turn in the body's frame
+    this.root.getWorldQuaternion(_qw);
+    _qp.premultiply(_qw).multiply(_q.copy(_qw).invert());               // ... in world space
+    head.updateWorldMatrix(true, false);
+    head.getWorldQuaternion(_qw).premultiply(_qp);
+    head.parent.getWorldQuaternion(_q);
+    head.quaternion.copy(_q.invert().multiply(_qw));
+    head.updateMatrixWorld(true);
+  }
+
+  /** First person: hide what lies within radius r (m) of this world point (the head), for views from within. */
+  fpClip(center, r) {
+    if (!this._fp) return;
+    this._clip.uFpCenter.value.copy(center);
+    this._clip.uFpR.value = r;
+  }
 
   /**
    * targets: { right, left } points in root space where each hand should grip (Vector3, or null to keep
@@ -367,6 +415,42 @@ function solveGrip(rig, r, shift = 0) {
   });
   chains.flat().forEach((b, i) => b.quaternion.copy(rig.rest[i]));
   return { q, at: c };
+}
+
+/**
+ * A copy of the material that, while the camera is at the head (first person), leaves out what the neck and head
+ * bones carry (the head, the hood, the collar), every fragment within uFpR of uFpCenter and the inside faces of
+ * the clothes, so looking down shows the chest, arms, legs and feet. Other views (the water's mirror camera) and
+ * the shadow map, which draws with its own depth material, still see the whole person. uFpR = 0: as the original.
+ */
+function fpClipMaterial(src, clip) {
+  const m = src.clone();
+  const prev = src.onBeforeCompile, prevKey = src.customProgramCacheKey?.bind(src);
+  m.onBeforeCompile = function (shader, renderer) {
+    prev?.call(this, shader, renderer);
+    Object.assign(shader.uniforms, clip);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vFpWorld;\nvarying float vFpHead;\nuniform vec2 uFpBones;')
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        vFpWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        vFpHead = 0.0;
+        #ifdef USE_SKINNING
+          for (int i = 0; i < 4; i++) {
+            float j = skinIndex[i];
+            if (abs(j - uFpBones.x) < 0.5 || abs(j - uFpBones.y) < 0.5) vFpHead += skinWeight[i];
+          }
+        #endif`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vFpWorld;\nvarying float vFpHead;\nuniform vec3 uFpCenter;\nuniform float uFpR;')
+      .replace('void main() {', `void main() {
+        if (uFpR > 0.0 && distance(cameraPosition, uFpCenter) < uFpR + 0.4) {
+          if (!gl_FrontFacing || vFpHead > 0.5) discard;
+          vec3 fpD = vFpWorld - uFpCenter;
+          if (dot(fpD, fpD) < uFpR * uFpR) discard;
+        }`);
+  };
+  m.customProgramCacheKey = () => `${prevKey ? prevKey() : ''}|fpclip`;
+  return m;
 }
 
 /** Turn a bone (in world space) so that the world vector `from` points along `to`. */
