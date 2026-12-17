@@ -46,4 +46,24 @@ for (const boat of [false, true]) {
   }
 }
 setFishingFromBoat(false);
+
+// a fish reeled in is always caught, even with movement keys held as it lands (the modes report
+// them as `moving` once the fight ends; walking away must not reel the lifted fish back out)
+{
+  const { FishingController } = await import(root + '/src/fishing/FishingController.js');
+  const THREE = await import('three');
+  const noop = () => {}, stub = new Proxy({}, { get: (o, k) => k === 'group' ? { visible: true } : noop });
+  const fc = Object.create(FishingController.prototype);
+  Object.assign(fc, { hud: stub, sfx: stub, bobber: stub, swimmer: stub, splash: stub, catalog: { record: () => ({ isNew: false }) },
+    gear: () => null, economy: null, progression: null, origin: new THREE.Vector3(), tip: new THREE.Vector3(0, 2, 0),
+    pos: new THREE.Vector3(), start: new THREE.Vector3(), target: new THREE.Vector3(), _hang: new THREE.Vector3(),
+    timer: 0, dip: 0, tension: 0, state: 'fight', pending: FISH[0], size: FISH[0].size[0], fightYaw: 0, jumpT: 0, _lastThrash: 0, _msg: '' });
+  fc.fight = { update() { this.landed = true; }, landed: false, escaped: false, angle: 0, targetAngle: 0, distance: 1, tension: 0.3, runDir: 1 };
+  let caught = 0; const fin = fc.finishCatch; fc.finishCatch = function () { caught++; fin.call(this); };
+  const ctx = { tip: fc.tip, origin: new THREE.Vector3(), yaw: 0, pressed: false, held: true, moving: false, steer: 1 };
+  fc.update(1 / 60, 0, ctx);                                  // the fish reaches the rod: it is lifted out
+  ok(fc.state === 'lift' && fc.fighting, 'landed fish is lifted, and the angler stays planted (fighting) meanwhile');
+  for (let i = 0; i < 60; i++) fc.update(1 / 60, i / 60, { ...ctx, moving: true }); // A/D/W/S/boat throttle held
+  ok(caught === 1 && fc.state === 'landed', `holding movement keys as the fish lands still catches it (${caught} caught, ${fc.state})`);
+}
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');

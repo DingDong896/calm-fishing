@@ -71,7 +71,8 @@ export class FishingController {
 
   get busy() { return this.state !== S.IDLE && this.state !== S.LANDED && this.state !== S.RETRIEVE; }
   get charging() { return this.state === S.CHARGING; }
-  get fighting() { return this.state === S.FIGHT; }
+  /** Fighting or swinging the landed fish in: the angler keeps their feet planted until it is caught. */
+  get fighting() { return this.state === S.FIGHT || this.state === S.LIFT; }
   /** How fast the reel handle turns (0..1), for the rod model. */
   get reelSpin() {
     if (this.state === S.FIGHT) return this.fight.slipping ? 0.1 : this.fight.effort;
@@ -108,7 +109,8 @@ export class FishingController {
     this.tip.copy(ctx.tip);
     this.origin.copy(ctx.origin);
     this.splash.update(dt, t);
-    if (ctx.moving && this.busy) this.retrieve('Line reeled in. Hold Space to cast');
+    // walking away reels the line in, but never once the fish is reeled in and being lifted out
+    if (ctx.moving && this.busy && this.state !== S.LIFT) this.retrieve('Line reeled in. Hold Space to cast');
     this.timer += dt;
 
     switch (this.state) {
