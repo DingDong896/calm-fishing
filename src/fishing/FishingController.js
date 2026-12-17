@@ -4,13 +4,20 @@ import { Bobber } from './Bobber.js';
 import { Splash } from './Splash.js';
 import { FishFight } from './FishFight.js';
 import { SwimmingFish } from './SwimmingFish.js';
+import { createFishRig } from './FishRig.js';
 import { heightAt, WATER_LEVEL } from '../world/terrain.js';
 import { FISH, RARITY, rollFish, rollSize, rollWeight } from '../data/fish.js';
 import { zoneAt, depthAt, ZONE_NAMES } from '../world/zones.js';
+import { spring, springTo, smooth, whip, noise1, settleHalfLife } from '../core/motion.js';
 
 const S = {
   IDLE: 'idle', CHARGING: 'charging', CASTING: 'casting', WAITING: 'waiting',
-  BITE: 'bite', FIGHT: 'fight', LIFT: 'lift', LANDED: 'landed', RETRIEVE: 'retrieve',
+  BITE: 'bite', FIGHT: 'fight', LIFT: 'lift', PRESENT: 'present', LANDED: 'landed', RETRIEVE: 'retrieve',
+};
+/** Controller state -> FishRig state name. */
+const RIG_STATE = {
+  idle: 'idle', charging: 'charge', casting: 'cast', waiting: 'wait', bite: 'bite', fight: 'fight',
+  lift: 'lift', present: 'present', landed: 'landed', retrieve: 'retrieve',
 };
 
 const CHARGE_PERIOD = 1.1;   // seconds for the power meter to fill once (it then swings back)
@@ -21,7 +28,23 @@ const LIFT_TIME = 0.7;
 const JUMP_TIME = 0.8;
 const LANDED_TIME = 1.8;
 
+// ---- presentation only (none of these change what is caught or when)
+const PRESENT_TIME = 1.5;    // the fish held up in hand after the lift; any key skips it
+const LINE_PER_TURN = 0.7;   // metres of line wound in per turn of the reel handle (drives the crank)
+const CAST_BACK = 0.08, CAST_FWD = 0.16, CAST_FWD_PITCH = -0.1, CAST_BACK_EXTRA = 0.18; // the cast stroke
+const YANK_TIME = 0.45, YANK_PITCH = -1.05;   // the hook set: a sharp lift that eases into its end
+const HOOK_CARRY = 0.8;      // seconds the bite's load is carried into the fight while the fight's tension builds
+const PUMP_PERIOD = 1.2;     // pump and wind: lift the rod, then wind while lowering it
+
 const rand = (a, b) => a + Math.random() * (b - a);
+
+/** The pump-and-wind rod lift over one cycle (0..1 -> 0..1): a quick rise, a hold, a quick drop, a low wind. */
+function pumpShape(ph) {
+  if (ph < 0.12) return whip(ph / 0.12, 0.3, 2, 2);
+  if (ph < 0.5) return 1;
+  if (ph < 0.62) return 1 - smooth((ph - 0.5) / 0.12);
+  return 0;
+}
 
 /**
  * Hold Space to charge -> release to cast -> wait (nibbles are fake-outs) ->
@@ -30,6 +53,10 @@ const rand = (a, b) => a + Math.random() * (b - a);
  *
  * Mode-agnostic: each frame it gets the rod tip, the angler's position/facing
  * and the Space key state, so a boat mode can reuse it unchanged.
+ *
+ * Every frame it also fills `this.rig` (a FishRig, see FishRig.js): smooth pose targets, tension, load,
+ * reel speed and one-frame events for the rod, line, body, hands, fish and camera. The rig is
+ * presentation only: the rules above never read it.
  */
 /** Bait attraction x rod luck, per rarity. */
 function mixAttract(a, b) {
@@ -40,17 +67,19 @@ function mixAttract(a, b) {
 }
 
 export class FishingController {
-  constructor({ scene, hud, catalog, sfx, progression, economy, gear = null }) {
+  /** bobber, swimmer, splash: optional stand-ins (the rules test runs without any 3D). */
+  constructor({ scene, hud, catalog, sfx, progression, economy, gear = null, bobber = null, swimmer = null, splash = null }) {
     this.gear = gear || (() => null); // () => equipped gear specs (data/gear.js resolveLoadout)
     this.economy = economy || null;         // inventory, coins (economy/Economy.js)
     this.progression = progression || null; // rod levels, zones, unlocks (progression/Progression.js)
     this.hud = hud;
     this.catalog = catalog;
     this.sfx = sfx;
-    this.bobber = new Bobber(scene);
-    this.swimmer = new SwimmingFish(scene); // the fish you watch come to the bait
+    this.bobber = bobber || new Bobber(scene);
+    this.swimmer = swimmer || new SwimmingFish(scene); // the fish you watch come to the bait
     this.origin = new THREE.Vector3();
-    this.splash = new Splash(scene);
+    this.splash = splash || new Splash(scene);
+    if (this.bobber.splash === null) this.bobber.splash = this.splash; // the float's landings and dunks splash
     this.state = S.IDLE;
     this.timer = 0;
     this.power = 0;
@@ -61,29 +90,51 @@ export class FishingController {
     this.pos = new THREE.Vector3();
     this.tip = new THREE.Vector3();
     this._hang = new THREE.Vector3();
+    this._tipDelta = new THREE.Vector3();
     this.dip = 0;
-    this.tension = 0; // line tension 0..~1.2, straightens the line
-    this.rodPitch = -0.6; // read by the mode to pose the rod
-    this.rodLoad = 0;
-    this.rodSwing = 0;
+    this.tension = 0; // line tension for the line and float (presentation: the rig's carried tension)
+    // the pose the rules ask for this frame (targets; the rig smooths them)
+    this._cmd = { pitch: -0.6, load: 0, swing: 0 };
+    this._initRig();
     this.hud.say('Hold Space to cast');
   }
 
+  /** The presentation snapshot (FishRig) and the springs behind it. */
+  _initRig() {
+    this.rig = createFishRig();
+    this._cmd = this._cmd || { pitch: -0.6, load: 0, swing: 0 };
+    this._tipDelta = this._tipDelta || new THREE.Vector3();
+    this._ev = this.rig.events;
+    this._pitchS = spring(-0.6); this._swingS = spring(0); this._pitchPre = spring(-0.6); this._swingPre = spring(0);
+    this._loadS = spring(0); this._tensionS = spring(0);
+    this._steerS = spring(0); this._heldS = spring(0); this._reelS = spring(0); this._handS = spring(0);
+    this._holdS = spring(0); this._shakeS = spring(0); this._speedS = spring(0);
+    this._pumpPh = 0; this._p0 = -0.6; this._hookLoad = 0; this._hookTension = 0; this._liftLoad = 0; this._liftTension = 0;
+    this._retrieveTension = 0; this._lastDist = null; this._lastLine = null; this._wasShaking = false; this._wasRunning = false;
+    this._card = this._card || null; this._landedFish = null; this._landedSize = 0;
+  }
+
+  /** The angler is busy with the line (the rod stays held). The fish-in-hand step counts: the rod is still in hand. */
   get busy() { return this.state !== S.IDLE && this.state !== S.LANDED && this.state !== S.RETRIEVE; }
   get charging() { return this.state === S.CHARGING; }
   /** Fighting or swinging the landed fish in: the angler keeps their feet planted until it is caught. */
   get fighting() { return this.state === S.FIGHT || this.state === S.LIFT; }
-  /** How fast the reel handle turns (0..1), for the rod model. */
+  /** Old reel-handle speed (0..1) by state. Kept for older readers; the rig's reelSpeed/crankRate are the real thing. */
   get reelSpin() {
     if (this.state === S.FIGHT) return this.fight.slipping ? 0.1 : this.fight.effort;
     return this.state === S.LIFT || this.state === S.RETRIEVE ? 1 : 0;
   }
   /** Where the line runs to (for rod physics), or null when no line is out. */
   get rodTarget() { return this.state === S.IDLE || this.state === S.CHARGING ? null : this.pos; }
+  /** The smoothed rod pose (the rig's), for older readers. */
+  get rodPitch() { return this.rig.pitch; }
+  get rodLoad() { return this.rig.load; }
+  get rodSwing() { return this.rig.swing; }
 
   cancel(msg = 'Hold Space to cast') { if (this.busy) this.reset(msg); }
 
   reset(msg) {
+    this._showCard(); // a catch still being held up gets its card now
     this.state = S.IDLE;
     this.timer = 0;
     this.dip = 0;
@@ -103,14 +154,22 @@ export class FishingController {
   }
 
   /**
-   * ctx: { tip, origin, yaw, pressed, held, moving }
+   * ctx: { tip, origin, yaw, pressed, held, moving, steer, anyKey, lineLater }
+   *   tip       the rod tip before this frame's rod pose (what the rules have always used)
+   *   anyKey    any key went down this frame (skips the fish-in-hand step)
+   *   lineLater true: the caller poses the rod from `rig` first, then calls updateLine(freshTip), so the
+   *             line starts at this frame's tip. Otherwise the line is updated here from ctx.tip.
    */
   update(dt, t, ctx) {
+    if (!this.rig) this._initRig();
+    this._ev.length = 0;
     this.tip.copy(ctx.tip);
+    this._ruleTip = this._ruleTip || new THREE.Vector3();
+    this._ruleTip.copy(ctx.tip);
     this.origin.copy(ctx.origin);
     this.splash.update(dt, t);
     // walking away reels the line in, but never once the fish is reeled in and being lifted out
-    if (ctx.moving && this.busy && this.state !== S.LIFT) this.retrieve('Line reeled in. Hold Space to cast');
+    if (ctx.moving && this.busy && this.state !== S.LIFT && this.state !== S.PRESENT) this.retrieve('Line reeled in. Hold Space to cast');
     this.timer += dt;
 
     switch (this.state) {
@@ -118,6 +177,7 @@ export class FishingController {
         this.pose(-0.6, 0);
         if (ctx.pressed) {
           this.state = S.CHARGING; this.timer = 0;
+          this._ev.push('castStart');
           this.hud.say('Release to cast · farther reaches deeper water');
         }
         break;
@@ -135,14 +195,15 @@ export class FishingController {
         const k = Math.min(1, this.timer / this.castTime);
         this.pos.lerpVectors(this.start, this.target, k);
         this.pos.y += Math.sin(k * Math.PI) * (1.5 + this.power * 3);
-        // the hands snap forward; the rod's inertia makes the tip whip
-        this.pose(k < 0.3 ? -0.15 : -0.45, 0.06);
+        // the rig plays the stroke (wind-up, whip, settle); this is where it settles to
+        this.pose(-0.45, 0.06);
         if (k >= 1) {
           this.pos.copy(this.target);
           this.splash.burst(this.pos, 14, 0.8);
           this.bobber.pulseRipple();
           this.sfx.plop();
           this.enterWaiting();
+          this._ev.push('splashdown');
           this.hud.say(this.spotHint());
         }
         break;
@@ -150,7 +211,8 @@ export class FishingController {
 
       case S.WAITING:
         this.dip = Math.max(0, this.dip - dt * 2.5);
-        this.pose(-0.45, 0.05 + this.dip * 0.3);
+        // a faint drift of the rod while waiting (the hands are never quite still)
+        this.pose(-0.45 + noise1(t * 0.35, 11) * 0.012, 0.05 + this.dip * 0.3, noise1(t * 0.27, 12) * 0.01);
         // the visible fish starts its dart/lunge just before the float reacts, so they line up
         if (this.nibbles.length && this.nibbles[0] - this.timer < 0.3 && this._dartFor !== this.nibbles[0]) {
           this._dartFor = this.nibbles[0];
@@ -163,10 +225,12 @@ export class FishingController {
           this.lastNibble = this.timer;
           this.bobber.pulseRipple();
           this.sfx.nibble();
+          this._ev.push('nibble');
         }
         if (ctx.pressed) {
           if (this.timer - this.lastNibble < SPOOK_WINDOW) {
             this.enterWaiting(2);
+            this._ev.push('spooked');
             this.hud.say('Too early, it got spooked. Wait for the big pull…');
           } else this.retrieve('Reeled in. Hold Space to cast');
           break;
@@ -174,6 +238,7 @@ export class FishingController {
         if (this.timer >= this.biteAt) {
           this.window = RARITY[this.pending.rarity].window * (this.gear()?.rod?.hookWindow ?? 1);
           this.state = S.BITE; this.timer = 0;
+          this._ev.push('bite');
           // make the strike unmissable: big splash, "!", flash, shake, loud sound
           this.splash.burst(this.pos, 30, 1.4);
           this.bobber.pulseRipple();
@@ -185,10 +250,11 @@ export class FishingController {
         }
         break;
 
-      case S.BITE:
-        // float dragged right under, rod tip yanked down
-        this.dip = 1.4 + Math.sin(t * 25) * 0.2;
-        this.pose(-0.4, 0.85 + Math.sin(t * 30) * 0.15);
+      case S.BITE: {
+        // float dragged right under, rod tip tugged down in smooth, uneven pulls
+        const tug = noise1(this.timer * 3.2, 5);
+        this.dip = 1.4 + noise1(this.timer * 2.6, 3) * 0.2;
+        this.pose(-0.4 + tug * 0.04, 0.85 + tug * 0.15);
         if (Math.floor(t * 5) !== this._lastBiteSplash) { this._lastBiteSplash = Math.floor(t * 5); this.splash.burst(this.pos, 6, 0.7); }
         if (Math.floor(t * 4) !== this._lastPulse) { this._lastPulse = Math.floor(t * 4); this.bobber.pulseRipple(); }
         if (ctx.pressed || this.timer > this.window) { this.hud.clearBite(); this.bobber.showAlert(false); }
@@ -205,12 +271,18 @@ export class FishingController {
           this.splash.burst(this.pos, 16, 0.9);
           this.sfx.hookset();
           this.state = S.FIGHT; this.timer = 0;
+          // the rod is loaded by the bite: carry that load into the fight while its tension builds
+          this._hookLoad = this.rig.load; this._hookTension = this.rig.tension; this._p0 = this._pitchS.x;
+          this._lastDist = dist; this._pumpPh = 0;
+          this._ev.push('hook');
         } else if (this.timer > this.window) {
           this.pending = null;
           this.enterWaiting(1.5);
+          this._ev.push('missed');
           this.hud.say('It got away. Still waiting…');
         }
         break;
+      }
 
       case S.FIGHT:
         this.updateFight(dt, t, ctx);
@@ -224,10 +296,21 @@ export class FishingController {
         this.pos.lerpVectors(this.start, this._hang, e);
         this.pos.y += Math.sin(k * Math.PI) * 0.5;
         this.dip = 0;
-        this.tension = 0.4 * (1 - k);
         this.bobber.wiggle = 1;
-        this.pose(-0.7 - e * 0.15, 0.55 * (1 - k) + 0.25, e * 0.8);
+        // the rod lifts and takes the fish's whole weight: the most load of the catch (see _rigFrame)
+        this.pose(-0.95 - e * 0.1, 1, e * 0.5);
         if (k >= 1) this.finishCatch();
+        break;
+      }
+
+      case S.PRESENT: {
+        // the fish held up in hand (presentation only: the catch is already recorded)
+        this._hang.set(this.tip.x, this.tip.y - 1.1, this.tip.z);
+        this.pos.lerp(this._hang, 1 - Math.exp(-dt * 8));
+        this.dip = 0;
+        this.bobber.wiggle = Math.max(0.3, 1 - this.timer / PRESENT_TIME);
+        this.pose(-0.55, 0.12, 0.35);
+        if (ctx.anyKey || ctx.pressed || ctx.moving || this.timer >= PRESENT_TIME) this._endPresent();
         break;
       }
 
@@ -237,10 +320,10 @@ export class FishingController {
         const e = k * k * (3 - 2 * k);
         this.pos.lerpVectors(this.start, this.tip, e);
         this.pos.y = Math.max(this.pos.y, WATER_LEVEL) + Math.abs(Math.sin(k * Math.PI * 3)) * 0.12 * (1 - k);
-        this.dip = 0; this.tension = 0.25 * (1 - k);
+        this.dip = 0;
         this.pose(-0.75, 0.18 * (1 - k));
         if (Math.floor(this.timer / 0.06) !== this._lastClick) { this._lastClick = Math.floor(this.timer / 0.06); this.sfx.click(); }
-        if (k >= 1) this.reset(this._retrieveMsg);
+        if (k >= 1) { this._ev.push('retrieveEnd'); this.reset(this._retrieveMsg); }
         break;
       }
 
@@ -249,14 +332,33 @@ export class FishingController {
         this.pos.lerp(this._hang, 1 - Math.exp(-dt * 8));
         this.dip = 0;
         this.bobber.wiggle = Math.max(0.15, 1 - this.timer / LANDED_TIME);
-        this.pose(-0.85, 0.25 + Math.sin(t * 6) * 0.03, 0.8); // swing the catch out to show it off
-        if (ctx.pressed) { this.reset(''); this.state = S.CHARGING; this.timer = 0; break; }
+        this.pose(-0.6, 0, 0); // the catch is put away; the rod goes back to a relaxed hold
+        if (ctx.pressed) { this.reset(''); this.state = S.CHARGING; this.timer = 0; this._ev.push('castStart'); break; }
         if (this.timer > LANDED_TIME) this.reset('Hold Space to cast again');
         break;
     }
 
-    if (this.state !== S.IDLE && this.state !== S.CHARGING)
-      this.bobber.update(t, dt, this.pos, this.dip, this.tip, this.tension);
+    this._rigFrame(dt, t, ctx);
+    if (!ctx.lineLater) this.updateLine(ctx.tip, dt, t);
+    else { this._lineDt = dt; this._lineT = t; }
+  }
+
+  /**
+   * The line, float and swimming fish, from this frame's rod tip. Call after the rod is posed from `rig`
+   * (when update() got lineLater: true). Points that hang from the tip follow the fresh tip too.
+   */
+  updateLine(tip, dt = this._lineDt ?? 0, t = this._lineT ?? 0) {
+    const d = this._tipDelta.subVectors(tip, this._ruleTip || tip);
+    let w = 0;
+    if (this.state === S.LIFT || this.state === S.RETRIEVE) {
+      const k = Math.min(1, this.timer / (this.state === S.LIFT ? LIFT_TIME : this.retrieveTime));
+      w = k * k * (3 - 2 * k);
+    } else if (this.state === S.PRESENT || this.state === S.LANDED) w = 1;
+    if (w > 0 && d.lengthSq() > 0) this.pos.addScaledVector(d, w);
+    this.tip.copy(tip);
+    // with the rig the float moves itself (a real cast flight, drag, dunks); `pos` is where the rules put it
+    this.bobber.update(t, dt, this.pos, this.dip, this.tip, this.tension, this.rig);
+    this.bobber.updateLine?.(t, dt, this.tip);
     this.swimmer.update(dt, t, this.pos, this.origin);
   }
 
@@ -268,6 +370,7 @@ export class FishingController {
     if (fight.escaped) {
       this.splash.burst(this.pos, 20, 1);
       this.sfx.splash(0.8);
+      this._ev.push('escaped', 'missed');
       this.retrieve('It shook the hook loose. Hold Space to cast');
       return;
     }
@@ -289,6 +392,7 @@ export class FishingController {
       this.bobber.showFish(true);
       this.splash.burst(this.pos, 24, 1.2);
       this.sfx.fishLeap(this._splashLoud());
+      this._ev.push('jump');
     }
     if (this.jumpT) {
       this.jumpT += dt;
@@ -320,9 +424,11 @@ export class FishingController {
       if (fight.slipping) this.sfx.drag(); else this.sfx.click();
     }
 
-    this.tension = fight.tension;
-    // rod high while winding; A/D lean it sideways for side pressure
+    // rod high while winding; A/D lean it sideways for side pressure (the rig smooths and adds the pump)
     this.pose(ctx.held ? -0.8 : -0.6, fight.tension, (ctx.steer || 0) * 0.65 + fight.angle * 0.25);
+    if (fight.shaking && !this._wasShaking) this._ev.push('headShake');
+    if (fight.running && !this._wasRunning) this._ev.push('run');
+    this._wasShaking = fight.shaking; this._wasRunning = fight.running;
     this.hud.setFight(fight.tension, fight.distance, fight.slipping, fight.running ? fight.runDir : 0, fight.opposing);
     const side = fight.runDir > 0 ? 'left' : 'right', counter = fight.runDir > 0 ? 'right (D)' : 'left (A)';
     this.sayOnce(fight.slipping ? 'Line straining! Ease off Space'
@@ -341,6 +447,8 @@ export class FishingController {
       this.sfx.fishLift(this._splashLoud());
       this.hud.setFight(null);
       this.hud.say('');
+      this._liftLoad = this.rig.load; this._liftTension = this.rig.tension;
+      this._ev.push('surface', 'liftStart');
     }
   }
 
@@ -364,11 +472,13 @@ export class FishingController {
     this.retrieveTime = Math.min(1.6, 0.4 + this.start.distanceTo(this.tip) * 0.06);
     this._retrieveMsg = msg;
     this.state = S.RETRIEVE; this.timer = 0;
+    this._retrieveTension = this.rig.tension;
+    this._ev.push('retrieveStart');
     this.hud.say('Reeling in…');
   }
 
-  /** load: how hard the line pulls on the rod tip (drives the rod physics). */
-  pose(pitch, load, swing = 0) { this.rodPitch = pitch; this.rodLoad = load; this.rodSwing = swing; }
+  /** The pose the rules ask for (targets): pitch and swing in radians, load = line pull on the tip. */
+  pose(pitch, load, swing = 0) { const c = this._cmd; c.pitch = pitch; c.load = load; c.swing = swing; }
 
   /** Cast distance comes from power; if that spot isn't water, look a bit farther out. */
   tryCast(origin, yaw) {
@@ -389,7 +499,11 @@ export class FishingController {
     this.pos.copy(this.tip);
     this.castTime = 0.45 + this.power * 0.5;
     this.state = S.CASTING; this.timer = 0;
+    this._p0 = this._pitchS.x;
+    this._ev.push('release');
     this.bobber.show(true);
+    // the float rides the tip through the forward stroke, then flies and lands exactly when the rules say
+    this.bobber.launch?.(this.target, this.castTime, this.power, CAST_BACK + CAST_FWD * 0.35);
     this.bobber.showFish(false);
     this.sfx.whoosh();
     this.hud.say('');
@@ -401,6 +515,7 @@ export class FishingController {
     const info = prog?.zoneInfo?.(zone);
     const name = info?.name || ZONE_NAMES[zone];
     if (info && !info.unlocked) return `${name} is still quiet · ${info.hint}`;
+    if (zone === 'pine') return `${name}…`; // Pine Isle Lake: its own water, named like the cove and the reef
     if (prog && (zone === 'cove' || zone === 'reef')) {
       const level = prog.rod.level;
       const here = FISH.filter((f) => f.zones?.includes(zone));
@@ -444,18 +559,163 @@ export class FishingController {
     this.nibbles = Array.from({ length: n }, () => rand(arriveAt + 0.6, this.biteAt - 0.9)).sort((a, b) => a - b);
   }
 
+  /**
+   * The catch: recorded here, the moment the fish is out of the water (as it always was). The fish is then
+   * held up in hand for a moment (PRESENT) and its card comes after that.
+   */
   finishCatch() {
     const fish = this.pending;
     const kg = rollWeight(fish, this.size);
     const result = this.catalog.record(fish.id, this.size, kg);
     this.economy?.inventory?.addFish?.({ id: fish.id, cm: this.size, kg }); // into the bag, to sell or cook
-    this.hud.showCatch(fish, this.size, kg, result);
     this.sfx.chime(fish.rarity !== 'common', result.isNew);
     if (fish.rarity === 'legendary') { this.onShake?.(0.25); setTimeout(() => this.sfx.chime(true, true), 450); } // a second fanfare for a legend
-    if (this.progression) this.hud.showProgress?.(this.progression.onCatch(fish, this.size, kg));
+    const progress = this.progression ? this.progression.onCatch(fish, this.size, kg) : undefined;
+    this._card = { fish, size: this.size, kg, result, progress };
+    this._landedFish = fish; this._landedSize = this.size;
     this.pending = null;
-    this.state = S.LANDED; this.timer = 0;
+    this.state = S.PRESENT; this.timer = 0;
+    this._ev.push('grab');
     this.hud.say('');
+  }
+
+  /** The fish-in-hand moment is over (or skipped): the card, then the usual landed pause. */
+  _endPresent() {
+    this._showCard();
+    this.state = S.LANDED; this.timer = 0;
+    this._ev.push('presentEnd', 'landed');
+  }
+
+  _showCard() {
+    const c = this._card;
+    if (!c) return;
+    this._card = null;
+    this.hud.showCatch(c.fish, c.size, c.kg, c.result);
+    if (this.progression) this.hud.showProgress?.(c.progress);
+  }
+
+  // ------------------------------------------------------------------ the rig (presentation only)
+
+  /** Fill this.rig from the rules' state: smooth pose targets, tension and load, reel speed, events. */
+  _rigFrame(dt, t, ctx) {
+    const r = this.rig, st = this.state, f = this.state === S.FIGHT ? this.fight : null, c = this._cmd;
+    r.state = RIG_STATE[st]; r.t = this.timer; r.held = !!ctx.held;
+    r.charge = st === S.CHARGING || st === S.CASTING ? this.power : 0;
+    r.phase = st === S.CHARGING ? this.power
+      : st === S.CASTING ? Math.min(1, this.timer / this.castTime)
+      : st === S.BITE ? Math.min(1, this.timer / (this.window || 1))
+      : st === S.LIFT ? Math.min(1, this.timer / LIFT_TIME)
+      : st === S.PRESENT ? Math.min(1, this.timer / PRESENT_TIME)
+      : st === S.RETRIEVE ? Math.min(1, this.timer / (this.retrieveTime || 1))
+      : st === S.LANDED ? Math.min(1, this.timer / LANDED_TIME) : 0;
+    if (dt <= 0) return;
+
+    // A/D side pressure, smoothed (the rules still get the raw keys)
+    r.steer = springTo(this._steerS, this.fighting ? (ctx.steer || 0) : 0, 0.08, dt);
+    const heldK = springTo(this._heldS, ctx.held && st === S.FIGHT ? 1 : 0, 0.08, dt);
+    const reeling = !!(f && ctx.held && !f.slipping);
+    const reelK = springTo(this._reelS, reeling ? 1 : 0, 0.12, dt);
+
+    // ---- rod pitch: scripted strokes for the cast and the hook set, springs everywhere else
+    const P = this._pitchS;
+    r.stroke = 0; r.yank = 0; r.pump = 0;
+    if (st === S.CASTING && this.timer < CAST_BACK + CAST_FWD) {
+      // wind-up (a last flick back), the whip forward, then a soft settle below
+      const back = this._p0 - CAST_BACK_EXTRA;
+      let x;
+      if (this.timer < CAST_BACK) x = this._p0 + (back - this._p0) * smooth(this.timer / CAST_BACK);
+      else { const u = (this.timer - CAST_BACK) / CAST_FWD; r.stroke = whip(u, 0.3, 2, 3); x = back + (CAST_FWD_PITCH - back) * r.stroke; }
+      P.v = (x - P.x) / dt; P.x = x;
+    } else if (f && this.timer < YANK_TIME) {
+      // the hook set: fast at once, easing into the top
+      r.yank = whip(this.timer / YANK_TIME, 0.08, 2, 4);
+      const x = this._p0 + (YANK_PITCH - this._p0) * r.yank;
+      P.v = (x - P.x) / dt; P.x = x;
+    } else {
+      let target = c.pitch, hl = 0.07;
+      if (st === S.CHARGING) hl = 0.07;
+      else if (st === S.CASTING) hl = 0.1;      // settling after the whip
+      else if (f) {
+        // pump and wind: lift the rod, hold, then lower it while winding; a running fish pulls the tip down
+        if (reeling) this._pumpPh = (this._pumpPh + dt / PUMP_PERIOD) % 1;
+        r.pump = pumpShape(this._pumpPh) * reelK;
+        target = -0.6 - 0.2 * heldK - 0.2 * r.pump + Math.min(1, f.tension) * (f.running ? 0.1 : 0.04);
+        hl = 0.06;
+        r.yank = this.timer < YANK_TIME + 0.5 ? 1 - smooth((this.timer - YANK_TIME) / 0.5) : 0;
+      } else if (st === S.LIFT) hl = 0.08;
+      else if (st === S.PRESENT || st === S.LANDED) hl = 0.12;
+      // two springs in a row: the rod eases into a move as well as out of it (no sudden pushes)
+      springTo(P, springTo(this._pitchPre, target, hl * 0.6, dt), hl * 0.7, dt);
+    }
+    if (st === S.CASTING || (f && this.timer < YANK_TIME)) { this._pitchPre.x = P.x; this._pitchPre.v = P.v; } // scripted: keep the chain in step
+    r.pitch = P.x;
+
+    // ---- swing (sideways): the smoothed steer instead of the raw keys
+    const swingT = f ? r.steer * 0.65 + f.angle * 0.25 : c.swing;
+    const swingHL = st === S.LIFT || st === S.PRESENT || st === S.LANDED ? 0.12 : 0.09;
+    r.swing = springTo(this._swingS, springTo(this._swingPre, swingT, swingHL * 0.6, dt), swingHL * 0.7, dt);
+
+    // ---- tension (line) and load (rod): carried through the hook set, peaking on the lift
+    let tension, load, loadHL = 0.04, tensionHL = 0.03;
+    const big = this.size ? Math.min(2, Math.max(0.4, fishDisplayLength(this.size) / 0.5)) : 1;
+    if (f) {
+      const carry = 1 - smooth(this.timer / HOOK_CARRY);
+      tension = Math.max(f.tension, this._hookTension * carry);
+      load = Math.max(f.tension, this._hookLoad * carry) + 0.25 * r.yank;
+      loadHL = 0.025; tensionHL = 0.02;
+    } else if (st === S.BITE) {
+      tension = 0.6 + 0.15 * noise1(this.timer * 3.2, 5);
+      load = c.load;
+    } else if (st === S.LIFT) {
+      const k = Math.min(1, this.timer / LIFT_TIME);
+      tension = this._liftTension + (0.95 - this._liftTension) * smooth(k / 0.3);
+      const peak = Math.max(this._liftLoad, 0.85 + 0.12 * Math.min(1, big));
+      load = this._liftLoad + (peak - this._liftLoad) * smooth(k / 0.3);
+    } else if (st === S.PRESENT) { tension = 0.1; load = c.load; loadHL = 0.08; tensionHL = 0.08; }
+    else if (st === S.RETRIEVE) {
+      const k = Math.min(1, this.timer / (this.retrieveTime || 1));
+      tension = Math.max(0.25 * (1 - k), this._retrieveTension * (1 - smooth(this.timer / 0.3)));
+      load = c.load;
+    } else if (st === S.WAITING) { tension = this.dip * 0.3; load = c.load; }
+    else { tension = 0; load = c.load; }
+    r.tension = Math.max(0, springTo(this._tensionS, tension, tensionHL, dt));
+    r.load = Math.max(0, springTo(this._loadS, Math.min(1.3, load), loadHL, dt));
+    this.tension = r.tension;
+
+    // ---- reel: the line actually wound in per second, and the crank it turns
+    const lineUp = st !== S.IDLE && st !== S.CHARGING;
+    const lineOut = lineUp ? this.tip.distanceTo(this.pos) : 0;
+    let raw = 0;
+    if (f) { raw = this._lastDist != null ? Math.max(0, (this._lastDist - f.distance) / dt) : 0; this._lastDist = f.distance; }
+    else if ((st === S.LIFT || st === S.RETRIEVE) && this._lastLine != null) raw = Math.max(0, (this._lastLine - lineOut) / dt);
+    this._lastLine = lineUp ? lineOut : null;
+    if (!f) this._lastDist = null;
+    r.reelSpeed = Math.max(0, springTo(this._speedS, Math.min(raw, 8), 0.03, dt));
+    r.lineOut = lineOut;
+    r.crankRate = r.reelSpeed / LINE_PER_TURN * Math.PI * 2;
+    r.crankAngle = (r.crankAngle + r.crankRate * dt) % (Math.PI * 2000);
+    // the off hand on the reel knob (reaches it in about 0.15 s), and holding the fish up
+    r.reelHand = springTo(this._handS, f || st === S.LIFT || st === S.RETRIEVE ? 1 : 0, settleHalfLife(0.15), dt);
+    r.hold = springTo(this._holdS, st === S.PRESENT ? 1 : 0, st === S.PRESENT ? settleHalfLife(0.15) : settleHalfLife(0.3), dt);
+
+    // ---- the fish and the float
+    r.shake = springTo(this._shakeS, f?.shaking ? 1 : 0, 0.05, dt);
+    r.running = !!f?.running; r.runDir = f?.running ? f.runDir : 0;
+    r.slipping = !!f?.slipping; r.jumping = !!(f && this.jumpT);
+    r.distance = f ? f.distance : 0; r.tiredness = f ? f.tiredness : 0;
+    r.dip = this.dip; r.big = big;
+    r.zone = lineUp ? this.zone || null : null;
+    r.bobberPos = lineUp ? this.pos : null;
+    const hooked = f || st === S.LIFT || st === S.PRESENT || st === S.LANDED;
+    r.fishPos = hooked ? this.pos : null;
+    r.fish = f || st === S.LIFT || st === S.BITE ? this.pending : st === S.PRESENT || st === S.LANDED ? this._landedFish : null;
+    r.target = this.rodTarget;
+    if (lineUp) {
+      const dx = this.pos.x - this.origin.x, dz = this.pos.z - this.origin.z, len = Math.hypot(dx, dz);
+      if (len > 1e-3) r.fishDir.set(dx / len, dz / len);
+      const yaw = ctx.yaw ?? 0;
+      r.fishSide = Math.sin(Math.atan2(r.fishDir.x, r.fishDir.y) - yaw); // + = to the angler's left
+    } else r.fishSide = 0;
   }
 
   _lastPulse = -1;

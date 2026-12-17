@@ -169,7 +169,7 @@ export class BoatMode {
     // angler sits on the rear thwart; faces forward while under way, and leans with the hull
     p.idle(dt);
     if (!fishing.busy && Math.abs(this.speed) > 0.3) p.heading = this.heading;
-    s._faceCast();
+    s._faceCast(dt);
     // a free hand on the tiller while not fishing and facing forward (the skiff with a tiller only)
     const steering = !!u.tillerGrip && !fishing.busy && !fishing.charging &&
       Math.abs(Math.atan2(Math.sin(p.heading - this.heading), Math.cos(p.heading - this.heading))) < 0.35;
@@ -282,7 +282,7 @@ export class BoatMode {
     p.object.position.copy(wp);
     p.speed = walked;
     p.character.animate(dt, walked);
-    s._faceCast();
+    s._faceCast(dt);
     p.object.rotation.set(0, p.heading, 0);
     p.setFirstPerson(s.rig.firstPerson);
 

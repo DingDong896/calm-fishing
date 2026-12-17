@@ -68,13 +68,32 @@ export class Player {
     this._fpK = 0;             // 0 third person .. 1 first person rod hold (animated)
     this._eyeL = null;         // first-person eye, eased, in the angler's frame
     this._outerRod = new THREE.Vector3();   // first person: the rod's hold minus the one the shadow shows (angler space)
+
+    // hands (see setRodPose): each moves between its grips on short arcs (HandBlend), all in angler space
+    this.rig = null;                        // the FishRig given to setRodPose, or null (the older call)
+    this._handR = new HandBlend();          // rod hand: 'rod' | 'free'
+    this._handL = new HandBlend();          // other hand: 'knob' | 'rear' | 'fore' | 'tiller' | 'fish' | 'free'
+    this._lowHand = 'rear';
+    this._rl = 0;                           // 0..1 cranking: the reel comes over toward the other hand
+    this._clock = 0;
+    const v = () => new THREE.Vector3();
+    this._seat = v(); this._seatV = v(); this._seatO = v(); this._seatOV = v(); this._seatSeen = this._seatOSeen = false;
+    this._handOff = v();                    // the fist's hold minus the wanted one (eases out as the rod is slung)
+    this._clipR = v(); this._clipRd = v(); this._clipL = v(); this._clipLd = v();
+    this._shR = v(); this._shL = v(); this._gripR = v(); this._gripL = v();
+    this._tillerL = v(); this._tillerLd = new THREE.Vector3(0, 0, 1);
+    this._armClip = []; this._armEye = []; this._outerOn = false;
+    /**
+     * The fish-in-hand anchor, on the off hand's palm (see _placeFishHand): the landed fish goes here while it is
+     * held up ('present'). +z the fish's head way, +y its back, the hold point at the origin.
+     */
+    this.fishHand = new THREE.Object3D();
+    this.fishHand.name = 'fishHand';
+    if (this.real) this.character.socket('left').add(this.fishHand);
+    else { this.fishHand.position.fromArray(FISH_TP.at); this.object.add(this.fishHand); }
   }
 
-  /**
-   * pitch: <0 raises the rod. swing: turns it sideways (+ = angler's left).
-   * load: how hard the line pulls (0 slack .. ~1.3 straining).
-   * target: world point the line runs to (bobber/fish), or null when no line is out.
-   */
+  /** Rod in hand (true) or slung across the back (false). */
   setRodOut(v) { this.rodOut = v; }
 
   /**
@@ -175,88 +194,171 @@ export class Player {
     };
   }
 
-  setRodPose(pitch, load, dt, swing = 0, target = null) {
-    if (dt <= 0) return;
+  /**
+   * Pose the rod and the hands for this frame. Either setRodPose(rig, dt) with the FishRig snapshot
+   * (src/fishing/FishRig.js; the rod's pitch / swing come from rig.pitch / rig.swing, or rodPitch / rodSwing,
+   * when the rig carries them), or the older setRodPose(pitch, load, dt, swing, target).
+   * pitch: <0 raises the rod. swing: turns it sideways (+ = angler's left). load: how hard the line pulls
+   * (0 slack .. ~1.3 straining). target: world point the line runs to (bobber/fish), or null.
+   * Order: the body's own fishing layers (RealAngler.fishing) first, then the rod hand reaches for its hold and
+   * the rod is put in that fist (the rod follows the hand), then the rod bends, then the other hand takes its grip.
+   */
+  setRodPose(a, b, c, d, e) {
+    let rig = null, pitch, load, dt, swing, target;
+    if (a !== null && typeof a === 'object') {
+      rig = a;
+      dt = typeof b === 'number' ? b : rig.dt;
+      pitch = rig.pitch ?? rig.rodPitch ?? -0.6;
+      swing = rig.swing ?? rig.rodSwing ?? 0;
+      load = rig.load ?? 0;
+      target = rig.target !== undefined ? rig.target : rig.rodTarget !== undefined ? rig.rodTarget
+        : NO_LINE.has(rig.state) ? null : rig.fishPos || rig.bobberPos || null;
+    } else { pitch = a; load = b; dt = c; swing = d ?? 0; target = e ?? null; }
+    if (!(dt > 0)) return;
+    this.rig = rig;
+    this._clock += dt;
+    // the body's layers (cast and reel clips, lean, breathing) go first: the arms are solved on top of them
+    // (every frame: with no rig they ease out)
+    this.character.fishing?.(rig && rig.state !== 'idle' ? rig : null, dt);
     // blend between: relaxed carry (one hand), held out in front (fishing), and slung on the back
     this._stow += ((this.rodOut && this._axeT < 0 ? 0 : 1) - this._stow) * Math.min(1, dt * 6);
     this._updateAxe(dt);
-    this._active += ((this.fishingActive ? 1 : 0) - this._active) * Math.min(1, dt * 5);
+    const busy = this.fishingActive || (!!rig && ROD_UP.has(rig.state));
+    this._active += ((busy ? 1 : 0) - this._active) * Math.min(1, dt * 5);
     const st = this._stow * this._stow * (3 - 2 * this._stow), ac = this._active;
     // first person: the rod comes up and out in front of the chest, where the eyes see the hands and the reel
     this._fpK += ((this._fp ? 1 : 0) - this._fpK) * Math.min(1, dt * 6);
     const fk = this._fpK * this._fpK * (3 - 2 * this._fpK);
+    // the crank turns with the line actually coming in (Rod turns the handle at reelSpin * 16 rad/s)
+    const reelSpeed = rig ? Math.max(0, rig.reelSpeed || 0) : (this.rod.reelSpin || 0) * REEL_SPEED;
+    if (rig) this.rod.reelSpin = (rig.crankRate ?? reelSpeed * (2 * Math.PI / LINE_PER_TURN)) / 16;
+    // cranking: the reel comes over toward the other hand (eased, so the hold never jumps)
+    this._rl += (Math.min(1, reelSpeed / 1.2) * ac - this._rl) * Math.min(1, dt * 8);
+    const rl = this._rl;
     // fishing: in front of the belly, low, so the other hand reaches the rear grip and the reel knob
-    const rl = Math.min(1, (this.rod.reelSpin || 0) * 4) * ac;   // cranking: the reel comes over toward the other hand
-    const ox = fk * (FP_ROD.x - 0.02 * ac), oy = fk * (FP_ROD.y + FP_ROD.yFish * ac), oz = fk * (FP_ROD.z + FP_ROD.zFish * ac);
-    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl + ox;
-    const py = 1.0 + oy;
-    const pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl + oz;
-    this.rodPivot.position.set(px + (0.16 - px) * st, py + (0.98 - py) * st, pz + (-0.21 - pz) * st);
-    this._outerRod.set(ox, oy, oz).multiplyScalar(1 - st);   // the first-person lift, as much as the sling leaves of it
+    // (first person: the reel stays on the rod arm's side while cranking, so the other arm never crosses the view)
+    const ox = fk * (FP_ROD.x + FP_ROD.xFish * ac + 0.05 * rl), oy = fk * (FP_ROD.y + FP_ROD.yFish * ac), oz = fk * (FP_ROD.z + FP_ROD.zFish * ac);
+    const px = 0.28 + (0.05 - 0.28) * ac - 0.05 * rl, py = 1.0, pz = 0.2 + (0.25 - 0.2) * ac - 0.03 * rl;
+    _holdT.set(px, py, pz).lerp(SLUNG, st);                 // the third-person hold (the shadow's, in first person)
+    _holdE.set(px + ox, py + oy, pz + oz).lerp(SLUNG, st);  // the hold the eye sees
+    this._outerRod.set(ox, oy, oz).multiplyScalar(1 - st);  // the first-person lift (the photoreal fists measure it below)
     pitch = pitch + (-1.92 - pitch) * st;   // past vertical: leaning back over the shoulder
     swing = swing + (0.62 - swing) * st;    // diagonal across the back
     if (st > 0.02) { load *= 1 - st; target = st > 0.5 ? null : target; }
-    // hands move the butt smoothly; track their angular acceleration for inertia
-    const k = 1 - Math.exp(-dt * 14);
+    // the hands turn the butt on critically damped springs (a smooth start and stop); their angular
+    // acceleration feeds the tip's inertia
     const prevPV = this._pitchVel, prevSV = this._swingVel;
-    const dp = (pitch - this._pitch) * k, dsw = (swing - this._swing) * (1 - Math.exp(-dt * 6));
-    this._pitch += dp; this._swing += dsw;
-    this._pitchVel = dp / dt; this._swingVel = dsw / dt;
+    // (the rig's pose is already smoothed: only a light spring over it, so the cast's whip keeps its snap)
+    this._pitch = spring(this._pitch, this._pitchVel, pitch, rig ? RIG_W : PITCH_W, dt); this._pitchVel = _sp.v;
+    this._swing = spring(this._swing, this._swingVel, swing, rig ? RIG_W : SWING_W, dt); this._swingVel = _sp.v;
     const pitchAcc = (this._pitchVel - prevPV) / dt, swingAcc = (this._swingVel - prevSV) / dt;
-    this.rodPivot.rotation.set(this._pitch, this._swing, 0);
-    this.rodPivot.updateMatrixWorld(true);
+    const rp = this.rodPivot;
+    rp.rotation.set(this._pitch, this._swing, 0);
+    if (this.real) this._rodHandReal(dt, st, fk);   // the fist reaches for the hold; the rod goes where the fist is
+    else rp.position.copy(_holdE);
+    rp.updateMatrixWorld(true);
 
-    // world force on the tip: line pull toward the target + the blank's own weight
-    _force.set(0, -0.05, 0);
-    if (target && load > 0) {
+    // world force on the tip: line pull toward the target + the blank's own weight (with a rig the rod adds
+    // both itself: only the hands' inertia goes in)
+    _force.set(0, rig ? 0 : -0.05, 0);
+    if (!rig && target && load > 0) {
       this.rodTip.getWorldPosition(_tipW);
       _dir.copy(target).sub(_tipW);
       if (_dir.lengthSq() > 1e-6) _force.addScaledVector(_dir.normalize(), load);
     }
     // into rod-local space
-    this.rodPivot.getWorldQuaternion(_q).invert();
+    rp.getWorldQuaternion(_q).invert();
     _force.applyQuaternion(_q);
     // inertia: the tip lags behind fast hand movement, which makes the cast whip
     const clamp = (v) => Math.max(-1.2, Math.min(1.2, v));
     _force.y += clamp(pitchAcc * 0.0045);
     _force.x -= clamp(swingAcc * 0.0045);
-    this.rod.update(dt, _force);
-    this._outerHold();
-    this._holdRod();
+    if (rig) {
+      this.rod.update(dt, _force, rig);
+      // the knob's angle is the line wound in (the rig's crankAngle); the rotor keeps turning with reelSpin
+      if (rig.crankAngle !== undefined && this.rod.handle) this.rod.handle.rotation.x = -rig.crankAngle;
+    } else this.rod.update(dt, _force);
+    if (this.real) this._otherHandReal(dt, rig);
+    else this._holdRod();
   }
 
+  /** The fish-in-hand anchor is holding (the off hand has the fish up, 'present'). */
+  get fishInHand() { return this._handL.mode === 'fish' && this._handL.done; }
+
   /**
-   * First person: the hold the shadow and the water's reflection show. The eye's own view holds the rod higher
-   * and further out (FP_ROD) so the hands and reel are in view; seen from outside that looks odd, so the world
-   * sees the ordinary third-person hold: the arms are posed on the rod moved back by _outerRod, the angler keeps
-   * that pose for its shadow and mirror image (captureOuterPose), and everything is put back for the eye's pose
-   * that follows. The rod's own meshes take the same offset while drawn into the shadow and the mirror
-   * (_rodOuter). This is the one seam for a later rework of the hold: leave it out and one pose shows everywhere.
+   * The photoreal angler's rod hand. The fist reaches for the hold (kept within the arm's reach, and close enough
+   * that the other hand reaches its grip too), and the rod is then placed in the fist itself, so the fist always
+   * closes on the reel seat. Taking the rod up from the sling or putting it away, the hand moves on a short arc.
    */
-  _outerHold() {
-    if (!OUTER_HOLD || !this.real || this._fpK < 0.001 || this._axeT >= 0 || this._stow > 0.98) return;
-    const c = this.character, rp = this.rodPivot;
-    if (!this._armSave) {
-      this._armSave = ['Left', 'Right'].flatMap((s) => ['Arm', 'ForeArm', 'Hand'].map((n) => ({ b: c.bones[s + n], q: new THREE.Quaternion() })));
-      this._rodOuter = rodOuterHooks(this);
+  _rodHandReal(dt, st, fk) {
+    const c = this.character, o = this.object, rp = this.rodPivot, R = this._handR;
+    o.updateMatrixWorld(true);
+    _inv.copy(o.matrixWorld).invert();
+    if (!this._arms) this._arms = ['Left', 'Right'].flatMap((s) => ['Arm', 'ForeArm', 'Hand'].map((n) => c.bones[s + n]));
+    this._outerOn = OUTER_HOLD && fk > 0.001 && this._axeT < 0 && this._stow <= 0.98;
+    if (this._outerOn) saveArms(this._arms, this._armClip);
+    // the clip's own hands and shoulders (no reach yet this frame): where a free hand goes back to
+    gripLocal(c.socket('right'), _inv, this._clipR, this._clipRd);
+    gripLocal(c.socket('left'), _inv, this._clipL, this._clipLd);
+    this._shR.setFromMatrixPosition(c.bones[c._side.right + 'Arm'].matrixWorld).applyMatrix4(_inv);
+    this._shL.setFromMatrixPosition(c.bones[c._side.left + 'Arm'].matrixWorld).applyMatrix4(_inv);
+    const onRod = this._axeT < 0 && this._stow <= 0.5;
+    const changed = R.request(onRod ? 'rod' : 'free', dt, 0);
+    const rodDir = _rd.set(0, 0, 1).applyQuaternion(rp.quaternion);
+    if (R.mode === 'rod') {
+      const lo = this._leftOnRod();
+      const fresh = changed || !this._seatSeen;
+      springV(this._seat, this._seatV, this._solveHold(_sw, _holdE, rp.quaternion, lo), SEAT_W, dt, fresh);
+      if (this._outerOn) springV(this._seatO, this._seatOV, this._solveHold(_sw, _holdT, rp.quaternion, lo), SEAT_W, dt, fresh || !this._seatOSeen);
+      this._seatSeen = true; this._seatOSeen = this._outerOn;
     }
-    for (const a of this._armSave) a.q.copy(a.b.quaternion);
-    const low = this._lowHand;
-    rp.traverse((o) => { if ((o.isMesh || o.isLine) && o.onBeforeShadow !== this._rodOuter.onBeforeShadow) Object.assign(o, this._rodOuter); });
-    rp.position.sub(this._outerRod); rp.updateMatrixWorld(true);
-    this._holdRodReal();
-    c.captureOuterPose();
-    rp.position.add(this._outerRod); rp.updateMatrixWorld(true);
-    this._lowHand = low;
-    for (const a of this._armSave) a.b.quaternion.copy(a.q);   // the eye's pose starts from the clip's arms again
+    R.step(dt, R.mode === 'rod' ? this._seat : this._clipR, R.mode === 'rod' ? rodDir : this._clipRd, true);
+    c.grip('right', R.mode === 'rod' && R.s > 0.5 ? this.rod.seatRadius ?? 0.018 : 0);
+    if (!(R.mode === 'free' && R.done)) c.reach({ right: R.outAt, rightDir: R.outDir });
+    gripLocal(c.socket('right'), _inv, this._gripR, _gd);
+    R.record(this._gripR, _gd, dt);
+    // the rod: in the fist, or on its way to or from the sling
+    _sp3.copy(_holdE).addScaledVector(this._handOff, 1 - smooth01((st - 0.5) * 2));
+    if (R.mode === 'rod') {
+      const k = R.done ? 1 : ease(R.s);
+      rp.position.lerpVectors(_sp3, this._gripR, k);
+      if (k >= 1) this._handOff.copy(this._gripR).sub(_holdE);
+    } else rp.position.copy(_sp3);
   }
 
   /**
-   * Hands: with the rod slung, both arms are free. Carrying it, the right hand holds the reel seat
-   * and the left arm hangs. Fishing, the left hand holds the rear grip, or turns the handle when reeling.
+   * Where the rod hand should hold the rod (angler space) into out: `want`, brought within the rod arm's reach,
+   * and moved (rod and all) so the other hand's grip `lo` (rod space, or null) is within its arm's reach too.
+   */
+  _solveHold(out, want, rodQ, lo) {
+    out.copy(want);
+    for (let i = 0; i < 3; i++) {
+      if (lo) {
+        _lw.copy(lo).applyQuaternion(rodQ).add(out);
+        const d = _lw.distanceTo(this._shL);
+        if (d > REACH_L) out.addScaledVector(_lw.sub(this._shL), -(d - REACH_L) / d);
+      }
+      clampReach(out, this._shR, REACH_R);
+    }
+    return out;
+  }
+
+  /** The other hand's grip on the rod (rod space) for the hold above, or null when it is off the rod. */
+  _leftOnRod() {
+    const m = this._handL.mode;
+    if (m === 'rear') return _lo.set(0, 0, GRIP_Z.rear);
+    if (m === 'fore') return _lo.set(0, 0, GRIP_Z.fore);
+    if (m === 'knob' && this.rod.handle) return this.rodPivot.worldToLocal(this._knob().getWorldPosition(_lo));
+    return null;
+  }
+
+  _knob() { const h = this.rod.handle.children; return h[h.length - 1]; }
+
+  /**
+   * Hands of the simple angler (Character.js): with the rod slung, both arms are free. Carrying it, the right hand
+   * holds the reel seat and the left arm hangs. Fishing, the left hand holds the rear grip, or turns the handle.
    */
   _holdRod() {
-    if (this.real) { this._holdRodReal(); return; }
     const rp = this.rodPivot;
     if (this._axeT >= 0) { // right hand on the hatchet's grip
       this.axePivot.updateMatrixWorld(true);
@@ -281,45 +383,25 @@ export class Player {
   }
 
   /**
-   * The photoreal angler: the fist closes round the rod (the grip runs along the blank), the other
-   * hand takes the rear grip or the reel handle when fishing, or the tiller while steering.
+   * The photoreal angler's other hand: the rear grip, the fore grip, the reel knob, the tiller, the fish in
+   * 'present', or free (the clip's own arm). Each change of grip is a short arc from where the hand is, at the
+   * speed it has (HandBlend); a new grip must be wanted for a moment first, so a quick Space tap doesn't flick it.
    * While chopping the clip moves both arms and the hatchet sits in the fist.
    */
-  _holdRodReal() {
-    const rp = this.rodPivot, c = this.character;
-    let right = null, left = null, rightDir = null, leftDir = null;
-    // what each fist closes round (handle radius, m); 0 = an empty, relaxed hand
-    let gr = 0, gl = 0, pinch = false;
-    if (this._axeT < 0 && this._stow <= 0.5) {
-      right = _hr.set(0, 0, 0); rp.localToWorld(right); this.object.worldToLocal(right);   // fist round the reel seat
-      rightDir = _hd.set(0, 0, 1).transformDirection(rp.matrixWorld).transformDirection(_m4.copy(this.object.matrixWorld).invert());
-      gr = this.rod.seatRadius ?? 0.018;
-      if (this.rod.reelSpin > 0.05 && this.rod.handle) {
-        const knob = this.rod.handle.children[this.rod.handle.children.length - 1];
-        left = knob.getWorldPosition(_hl); this.object.worldToLocal(left);
-        leftDir = _hd2.set(1, 0, 0).transformDirection(knob.matrixWorld).transformDirection(_m4.copy(this.object.matrixWorld).invert());
-        gl = KNOB_R; pinch = true;
-      } else if (this._active > 0.5) {
-        // the rear grip, or the fore grip above the reel when the rear is out of reach (rod swung back to cast)
-        const rear = _hl.set(0, 0, -0.26); rp.localToWorld(rear);
-        const fore = _hf.set(0, 0, 0.17); rp.localToWorld(fore);
-        c.bones[c._side.left + 'Arm'].getWorldPosition(_hs);
-        const dr = rear.distanceTo(_hs), df = fore.distanceTo(_hs);
-        if (this._lowHand === 'fore' ? dr < df - 0.05 : df < dr - 0.05) this._lowHand = this._lowHand === 'fore' ? 'rear' : 'fore';
-        const onFore = this._lowHand === 'fore';
-        left = (onFore ? _hl.copy(fore) : rear); this.object.worldToLocal(left);
-        leftDir = rightDir;
-        gl = onFore ? (this.rod.seatRadius ?? 0.018) + 0.001 : this.rod.rearRadius ?? 0.024;
-      }
-    }
-    if (!left && this.tiller && this._axeT < 0) {
-      left = this.object.worldToLocal(_ht.copy(this.tiller));
-      if (this.tillerDir) leftDir = _hd2.copy(this.tillerDir).transformDirection(_m4.copy(this.object.matrixWorld).invert());
-      gl = TILLER_R;
-    }
-    if (this._axeT >= 0) { gr = 0; gl = 0; }
-    c.grip('right', gr);
-    c.grip('left', gl, pinch);   // the reel knob: thumb, index and middle round it, the other two loose
+  _otherHandReal(dt, rig) {
+    const c = this.character, L = this._handL;
+    let want = this._leftWant(rig);
+    if (want === 'grip') want = this._pickGrip();
+    L.request(want, dt, want === 'knob' ? 0 : L.mode === 'knob' ? KNOB_LEAVE : SWITCH_HOLD);
+    const m = L.mode;
+    this._leftLive(m, _lt, _ltd);
+    L.step(dt, _lt, _ltd, FAR.has(m) || FAR.has(L.from));
+    const late = L.s >= 0.45;                // the fingers change grip halfway along the move
+    const gm = late ? m : L.from;
+    c.grip('left', this._gripR0(gm), gm === 'knob');   // the reel knob: thumb, index and middle round it
+    if (!(m === 'free' && L.done)) c.reach({ left: L.outAt, leftDir: L.outDir });
+    gripLocal(c.socket('left'), _inv, this._gripL, _gd);
+    L.record(this._gripL, _gd, dt);
     if (this.axeHeld?.visible) {
       c.grip('Right', AXE_R);                            // the hatchet is in the person's own right fist
       // the wrist cocks and snaps (the hand turns, the hatchet stays square in the fist)
@@ -328,10 +410,144 @@ export class Player {
       if (fp) {   // first person: the hatchet hand on its own path, in view (the clip's hand is its 'right' or 'left')
         const k = c._side.right === 'Right' ? 'right' : 'left';
         c.reach({ [k]: fp.at, [`${k}Dir`]: fp.dir, [`${k}Face`]: fp.face });
-        return;
       }
     }
-    c.reach({ right, left, rightDir, leftDir });
+    if (this._outerOn) this._outerHold();
+    this._placeFishHand();
+  }
+
+  /** What the other hand wants to hold now: 'knob' | 'grip' (rear or fore) | 'fish' | 'tiller' | 'free'. */
+  _leftWant(rig) {
+    const free = this.tiller ? 'tiller' : 'free';
+    if (this._axeT >= 0 || this._stow > 0.5 || this._handR.mode !== 'rod') return free;
+    if (rig) {
+      const s = rig.state;
+      // the rig's own hand cues (rig.hold: the fish in hand, rig.reelHand: on the reel), else by state
+      if (rig.hold !== undefined ? rig.hold > 0.5 : s === 'present') return 'fish';
+      if (rig.reelHand !== undefined ? rig.reelHand > 0.5 || (rig.reelSpeed || 0) > 0.05
+        : s === 'fight' || s === 'lift' || s === 'retrieve' || (rig.reelSpeed || 0) > 0.05) return 'knob';
+      // the arm swings out to balance on the cast: the body layer poses it (offArm), else after CAST_FREE s
+      const off = this.character.offArm ?? (s === 'cast' && rig.t > CAST_FREE ? 1 : 0);
+      if (off > 0.5 && (s === 'charge' || s === 'cast')) return 'free';
+      if (s !== 'idle' || this.fishingActive) return 'grip';
+      return free;
+    }
+    if ((this.rod.reelSpin || 0) > 0.05 && this.rod.handle) return 'knob';
+    if (this._active > 0.5) return 'grip';
+    return free;
+  }
+
+  /** The rear grip, or the fore grip above the reel when the rear is out of reach (rod swung back to cast). */
+  _pickGrip() {
+    const m = this.rodPivot.matrix;
+    const dr = _a3.set(0, 0, GRIP_Z.rear).applyMatrix4(m).distanceTo(this._shL);
+    const df = _a3.set(0, 0, GRIP_Z.fore).applyMatrix4(m).distanceTo(this._shL);
+    if (this._lowHand === 'fore' ? dr < df - 0.05 : df < dr - 0.05) this._lowHand = this._lowHand === 'fore' ? 'rear' : 'fore';
+    return this._lowHand === 'fore' ? 'fore' : 'rear';
+  }
+
+  /** Handle radius the other hand closes round for a grip (m); 0 = an empty, relaxed hand. */
+  _gripR0(m) {
+    const seat = this.rod.seatRadius ?? 0.018;
+    return m === 'knob' ? KNOB_R : m === 'rear' ? this.rod.rearRadius ?? 0.024 : m === 'fore' ? seat + 0.001
+      : m === 'tiller' ? TILLER_R : m === 'fish' ? FISH_R : 0;
+  }
+
+  /** The live point (angler space) and the way the held thing runs for the other hand's grip m. */
+  _leftLive(m, out, dir) {
+    const rp = this.rodPivot;
+    if (m === 'knob' && this.rod.handle) {
+      const knob = this._knob();
+      knob.getWorldPosition(out).applyMatrix4(_inv);
+      dir.set(1, 0, 0).transformDirection(knob.matrixWorld).transformDirection(_inv);
+    } else if (m === 'rear' || m === 'fore' || m === 'knob') {
+      out.set(0, 0, m === 'fore' ? GRIP_Z.fore : GRIP_Z.rear).applyMatrix4(rp.matrix);
+      dir.set(0, 0, 1).applyQuaternion(rp.quaternion);
+    } else if (m === 'tiller') {
+      if (this.tiller) {
+        this._tillerL.copy(this.tiller).applyMatrix4(_inv);
+        if (this.tillerDir) this._tillerLd.copy(this.tillerDir).transformDirection(_inv);
+        else this._tillerLd.copy(this._clipLd);
+      }
+      out.copy(this._tillerL); dir.copy(this._tillerLd);
+    } else if (m === 'fish') this._fishHold(this._fp, out, dir);
+    else { out.copy(this._clipL); dir.copy(this._clipLd); }
+  }
+
+  /**
+   * Fish in hand (angler space): held up head first, at chest height out to the off-hand side in third person; in
+   * first person at arm's length below the eye line, so the whole fish shows. dir: the way the fish's head points.
+   */
+  _fishHold(fp, out, dir) {
+    if (fp && this._eyeL) {
+      const p = THREE.MathUtils.clamp(this._fpPitch || 0, -0.4, 0.8), y = this._fpRel || 0;
+      _fw.set(Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));   // the view
+      _rt.set(-Math.cos(y), 0, Math.sin(y));                                          // the person's right, across it
+      out.copy(this._eyeL); out.y += FP_EYE.up;
+      out.addScaledVector(_fw, FISH_FP.ahead).addScaledVector(_rt, FISH_FP.side); out.y -= FISH_FP.down;
+      dir.set(0, 1, 0).addScaledVector(_rt, -0.25).addScaledVector(_fw, 0.12);   // head up, leaning a touch inward
+    } else {
+      out.fromArray(FISH_TP.at); dir.fromArray(FISH_TP.dir);
+    }
+    dir.normalize();
+    // held up, it lives a little: a slow sway and lift
+    out.y += 0.012 * Math.sin(this._clock * 5.1); out.x += 0.008 * Math.sin(this._clock * 3.3);
+    return clampReach(out, this._shL, REACH_L);
+  }
+
+  /**
+   * First person: the hold the shadow and the water's reflection show. The eye's own view holds the rod higher
+   * and further out (FP_ROD) so the hands and reel are in view; seen from outside that looks odd, so the world
+   * sees the ordinary third-person hold: from the clip's arms the rod fist is posed on the third-person hold and
+   * the other hand on its grip moved with it, the angler keeps that pose for its shadow and mirror image
+   * (captureOuterPose), and the eye's pose is put back. The rod's own meshes take the fists' difference while drawn
+   * into the shadow and the mirror (_rodOuter). This is the one seam for a later rework of the hold: leave it out
+   * and one pose shows everywhere.
+   */
+  _outerHold() {
+    const c = this.character, R = this._handR, L = this._handL, rp = this.rodPivot;
+    if (R.mode !== 'rod') return;
+    if (!this._rodOuter) this._rodOuter = rodOuterHooks(this);
+    rp.traverse((o) => { if ((o.isMesh || o.isLine) && o.onBeforeShadow !== this._rodOuter.onBeforeShadow) Object.assign(o, this._rodOuter); });
+    saveArms(this._arms, this._armEye);
+    loadArms(this._arms, this._armClip);
+    c.reach({ right: this._seatO, rightDir: _rd.set(0, 0, 1).applyQuaternion(rp.quaternion) });
+    gripLocal(c.socket('right'), _inv, _go, _gd);
+    const shift = _gs.copy(this._gripR).sub(_go);   // eye's fist - the shadow's fist: the rod moves with it
+    if (!(L.mode === 'free' && L.done)) {
+      const k = L.done ? 1 : ease(L.s);
+      this._outerOff(L.from, shift, _oa); this._outerOff(L.mode, shift, _ob);
+      c.reach({ left: _lt.copy(L.outAt).add(_oa.lerp(_ob, k)), leftDir: L.outDir });
+    }
+    c.captureOuterPose();
+    loadArms(this._arms, this._armEye);
+    this._outerRod.copy(shift);
+  }
+
+  /** The other hand's shadow-pose offset from its eye pose for grip m. */
+  _outerOff(m, shift, out) {
+    if (m === 'knob' || m === 'rear' || m === 'fore') return out.copy(shift).negate();
+    if (m === 'fish') { this._fishHold(false, out, _ltd2); return out.sub(this._fishHold(true, _lt2, _ltd2)); }
+    return out.set(0, 0, 0);
+  }
+
+  /**
+   * The fish-in-hand anchor (player.fishHand, on the off hand's palm): its +z runs along the closed fist (the
+   * fish's head way while 'present'), its +y as near up as that allows, unit scale. A fish mesh put on it with
+   * its head along +z and its back along +y, the point where it is held at the origin, sits in the fist.
+   */
+  _placeFishHand() {
+    const grip = this.character.socket('left'), fh = this.fishHand;
+    grip.updateWorldMatrix(true, false);
+    _fz.set(0, 1, 0).transformDirection(grip.matrixWorld);
+    _fy.set(0, 1, 0).addScaledVector(_fz, -_fz.y);
+    if (_fy.lengthSq() < 1e-6) _fy.set(0, 0, 1).addScaledVector(_fz, -_fz.z);
+    _fy.normalize();
+    _fx.crossVectors(_fy, _fz);
+    _q.setFromRotationMatrix(_m4.makeBasis(_fx, _fy, _fz));
+    grip.getWorldQuaternion(_q2);
+    fh.quaternion.copy(_q2.invert().multiply(_q));
+    fh.scale.setScalar(1 / grip.getWorldScale(_a3).x);
   }
 
   /** Seated at the stern with a free hand on the tiller (the photoreal angler; ignored by the simple one). */
@@ -360,22 +576,27 @@ export class Player {
   fpEye(out, yaw, pitch, dt) {
     const o = this.object, c = this.character;
     this._fpPitch = pitch;
-    if (this._fpTurns()) {
+    // how far the body follows the view: eased back in over FP_TURN_IN s when it starts to (a catch ends, the
+    // line comes in), so the body, and the eye with it, swing round smoothly instead of in one frame
+    const turns = this._fpTurns();
+    this._turnK = turns && dt > 0 ? Math.min(1, (this._turnK ?? 1) + dt / FP_TURN_IN) : turns ? (this._turnK ?? 1) : 0;
+    if (turns) {
+      const tk = ease(this._turnK);
       let d = yaw - this.heading;
       d = Math.atan2(Math.sin(d), Math.cos(d));
       // eased, but never more than FP_LAG behind, so a fast mouse turn doesn't leave the body (and its
       // shadow, arms and feet) facing the old way
-      d -= d * (Math.abs(d) > 2.5 ? 1 : Math.min(1, dt * 24));
-      d = THREE.MathUtils.clamp(d, -FP_LAG, FP_LAG);
+      d -= d * (Math.abs(d) > 2.5 && tk >= 1 ? 1 : Math.min(1, dt * (2 + 22 * tk)));
+      const lag = FP_LAG + (1 - tk) * Math.PI;
+      d = THREE.MathUtils.clamp(d, -lag, lag);
       this.heading = yaw - d;
       o.rotation.y = this.heading;
     }
     // the head follows the view (seen in the shadow); seated or with a line out, within the neck's reach
-    if (c.look) {
-      _e.setFromQuaternion(o.quaternion, 'YXZ');
-      const rel = Math.atan2(Math.sin(yaw - _e.y), Math.cos(yaw - _e.y));
-      c.look(rel, pitch);
-    }
+    _e.setFromQuaternion(o.quaternion, 'YXZ');
+    const rel = Math.atan2(Math.sin(yaw - _e.y), Math.cos(yaw - _e.y));
+    this._fpRel = rel;   // the view's yaw relative to the body (the fish held up in front of it)
+    if (c.look) c.look(rel, pitch);
     _qi.copy(o.quaternion).invert();
     // the head bone in the angler's frame (the simple angler: a fixed eye height)
     if (c.headWorld) {
@@ -383,11 +604,12 @@ export class Player {
       _hl2.copy(_hw).sub(o.position).applyQuaternion(_qi);
       c.fpClip(_hw.addScaledVector(_up, FP_EYE.clipUp), FP_EYE.clipR);   // the head as drawn: what the view leaves out
     } else _hl2.set(0, this.eyeHeight - FP_EYE.up, 0);
-    if (!this._eyeL || !(dt > 0)) this._eyeL = _hl2.clone();
-    else { // eased: the sideways sway a little, the up-and-down bob more
-      const kx = 1 - Math.exp(-dt * 14), ky = 1 - Math.exp(-dt * 7);
-      this._eyeL.x += (_hl2.x - this._eyeL.x) * kx; this._eyeL.z += (_hl2.z - this._eyeL.z) * kx;
-      this._eyeL.y += (_hl2.y - this._eyeL.y) * ky;
+    if (!this._eyeL) { this._eyeL = _hl2.clone(); this._eyeV = new THREE.Vector3(); }
+    else if (dt > 0) { // eased on springs (no sudden start): the sideways sway a little, the up-and-down bob more
+      const e = this._eyeL, v = this._eyeV;
+      e.x = spring(e.x, v.x, _hl2.x, EYE_W.side, dt); v.x = _sp.v;
+      e.z = spring(e.z, v.z, _hl2.z, EYE_W.side, dt); v.z = _sp.v;
+      e.y = spring(e.y, v.y, _hl2.y, EYE_W.up, dt); v.y = _sp.v;
     }
     out.copy(this._eyeL);
     out.y += FP_EYE.up;
@@ -460,12 +682,47 @@ const _e = new THREE.Euler(), _qi = new THREE.Quaternion(), _hw = new THREE.Vect
  * head bone and its radius.
  */
 const FP_EYE = { up: 0.11, fwd: 0.1, lean: 0.14, clipUp: 0.06, clipR: 0.14 };
+/** First-person eye springs (rad/s): following the head sideways, and up and down (the bob, eased more). */
+const EYE_W = { side: 20, up: 11 };
 /** First person: how far the rod's hold moves (angler space, m): carrying, plus extra while fishing. */
-const FP_ROD = { x: 0.0, y: 0.14, yFish: 0.22, z: 0.12, zFish: 0.2 };
+const FP_ROD = { x: 0.0, xFish: 0.07, y: 0.16, yFish: 0.2, z: 0.12, zFish: 0.16 };
 /** First person: the shadow and the water's reflection show the third-person hold, not the raised one (Player._outerHold). */
 const OUTER_HOLD = true;
+/** The rod slung across the back (angler space). */
+const SLUNG = new THREE.Vector3(0.16, 0.98, -0.21);
+/** Shoulder (upper-arm bone) to grip, the most each arm is asked to reach (m): a little short of straight. */
+const REACH_R = 0.41, REACH_L = 0.42;
+/** The other hand's grips along the rod from the reel seat (m, rod space). */
+const GRIP_Z = { rear: -0.26, fore: 0.17 };
+/** Springs (rad/s): the rod's pitch, its swing, and the hold the rod fist reaches for. */
+const PITCH_W = 24, SWING_W = 10, SEAT_W = 16;
+/** The same over the rig's own smoothed pitch and swing. */
+const RIG_W = 45;
+/** Line wound in per turn of the crank (m), and the fight's reel-in speed for the older call (FishFight REEL_SPEED). */
+const LINE_PER_TURN = 0.75, REEL_SPEED = 2.6;
+/**
+ * The other hand: how long a new grip must be wanted before it moves (s), longer for leaving the reel knob (a
+ * Space tap in the fight); seconds into the cast when it lets go of the rod to swing out for balance.
+ */
+const SWITCH_HOLD = 0.08, KNOB_LEAVE = 0.3, CAST_FREE = 0.12;
+/** Grips that are far from the rod (a longer, slower move to or from them). */
+const FAR = new Set(['free', 'fish', 'tiller']);
+/** Rig states with no line to pull on the rod, and states that keep the rod up in front (both hands). */
+const NO_LINE = new Set(['idle', 'charge', 'present']);
+const ROD_UP = new Set(['charge', 'cast', 'wait', 'bite', 'fight', 'lift', 'present', 'landed', 'retrieve']);
+/**
+ * Fish in hand (angler space; the off hand is on the -x side), held up head first. Third person: the hand's point
+ * and the fish's head way (up, leaning a little out and forward). First person: ahead of the eyes, to the off-hand
+ * side, below the eye line (m); the arm's reach keeps it from going further.
+ */
+const FISH_TP = { at: [-0.3, 1.3, 0.3], dir: [-0.22, 0.94, 0.18] };
+const FISH_FP = { ahead: 0.5, side: 0.2, down: 0.12 };
+/** The fish's body the fist closes round (m). */
+const FISH_R = 0.03;
 /** First person: the most the body's facing trails a mouse turn (rad). */
 const FP_LAG = 0.3;
+/** First person: seconds for the body to start following the view again (after fishing). */
+const FP_TURN_IN = 0.5;
 /**
  * First-person chop (angler space: +z ahead, -x the right hand's side; m and rad). up: the hand at the top of the
  * wind-up, the way the handle runs from it and the way the edge faces. hitDir / hitEdge: the same as the blade
@@ -510,6 +767,113 @@ function rodOuterHooks(player) {
   };
 }
 const _rs = new THREE.Vector3(), _m3 = new THREE.Matrix3();
+
+const _holdT = new THREE.Vector3(), _holdE = new THREE.Vector3(), _sw = new THREE.Vector3(), _sp3 = new THREE.Vector3();
+const _rd = new THREE.Vector3(), _gd = new THREE.Vector3(), _lw = new THREE.Vector3(), _lo = new THREE.Vector3(), _a3 = new THREE.Vector3();
+const _lt = new THREE.Vector3(), _ltd = new THREE.Vector3(), _lt2 = new THREE.Vector3(), _ltd2 = new THREE.Vector3();
+const _fw = new THREE.Vector3(), _rt = new THREE.Vector3(), _go = new THREE.Vector3(), _gs = new THREE.Vector3();
+const _oa = new THREE.Vector3(), _ob = new THREE.Vector3(), _fx = new THREE.Vector3(), _fy = new THREE.Vector3(), _fz = new THREE.Vector3();
+const _q2 = new THREE.Quaternion();
+
+const ease = (s) => s * s * (3 - 2 * s);
+const smooth01 = (x) => ease(Math.min(1, Math.max(0, x)));
+
+/** One step of a critically damped spring toward `to` (implicit, stable at any dt). Returns the value; _sp.v the velocity. */
+function spring(x, v, to, w, dt) {
+  const f = 1 + 2 * dt * w, hww = dt * w * w, hhww = dt * hww, det = 1 / (f + hhww);
+  _sp.v = (v + hww * (to - x)) * det;
+  return (f * x + dt * v + hhww * to) * det;
+}
+const _sp = { v: 0 };
+
+/** The spring above on a vector, in place; snap: jump straight to `to`. */
+function springV(x, v, to, w, dt, snap = false) {
+  if (snap) { x.copy(to); v.set(0, 0, 0); return x; }
+  for (const k of ['x', 'y', 'z']) { x[k] = spring(x[k], v[k], to[k], w, dt); v[k] = _sp.v; }
+  return x;
+}
+
+/** p brought within r of `from` (in place). */
+function clampReach(p, from, r) {
+  const d = p.distanceTo(from);
+  if (d > r) p.sub(from).multiplyScalar(r / d).add(from);
+  return p;
+}
+
+/** A grip bone's point and the way its handle runs (+y), in the space `inv` maps world into. */
+function gripLocal(grip, inv, at, dir) {
+  grip.updateWorldMatrix(true, false);
+  at.setFromMatrixPosition(grip.matrixWorld).applyMatrix4(inv);
+  dir.set(0, 1, 0).transformDirection(grip.matrixWorld).transformDirection(inv);
+}
+
+function saveArms(bones, into) { bones.forEach((b, i) => (into[i] ||= new THREE.Quaternion()).copy(b.quaternion)); }
+function loadArms(bones, from) {
+  bones.forEach((b, i) => b.quaternion.copy(from[i]));
+  bones[0].updateMatrixWorld(true); bones[3].updateMatrixWorld(true);   // each side's upper arm carries the rest
+}
+
+/**
+ * One hand moving between grips. request() names the grip wanted; it is taken once it has been wanted for `hold`
+ * seconds. step() gives the point to reach (outAt) and the way the handle runs (outDir): a short arc from where the
+ * hand was, leaving at the speed it had (a cubic Hermite, so even a move cut short by another never jerks), lifted
+ * a little on the way, and landing on the grip's live point (a turning knob, a rocking tiller). record() takes
+ * where the hand really ended up after the IK. All in angler space.
+ */
+class HandBlend {
+  constructor() {
+    this.mode = null; this.from = null; this.want = null; this.wait = 0;
+    this.t = 0; this.dur = 0; this.seen = false;
+    this.p0 = new THREE.Vector3(); this.v0 = new THREE.Vector3(); this.d0 = new THREE.Vector3(0, 1, 0);
+    this.at = new THREE.Vector3(); this.vel = new THREE.Vector3(); this.dir = new THREE.Vector3(0, 1, 0);
+    this.outAt = new THREE.Vector3(); this.outDir = new THREE.Vector3(0, 1, 0);
+  }
+
+  /** 0..1 along the current move (1 = on the grip). */
+  get s() { return this.dur > 0 ? Math.min(1, this.t / this.dur) : 1; }
+  get done() { return this.s >= 1; }
+
+  /** Returns true when the grip changed this frame. */
+  request(mode, dt, hold) {
+    if (mode === this.mode) { this.want = mode; this.wait = 0; return false; }
+    if (mode !== this.want) { this.want = mode; this.wait = 0; }
+    this.wait += dt;
+    if (this.seen && this.mode !== null && this.wait < hold) return false;
+    this.from = this.mode ?? mode; this.mode = mode; this.wait = 0;
+    this.t = 0; this.dur = this.seen ? -1 : 0;   // -1: timed from the distance at the first step
+    return true;
+  }
+
+  /** far: a move to or from a grip away from the rod (slower). */
+  step(dt, live, liveDir, far) {
+    if (this.dur < 0) {
+      this.p0.copy(this.at); this.v0.copy(this.vel).clampLength(0, 1.5); this.d0.copy(this.dir);
+      const d = this.at.distanceTo(live);
+      // between grips on the rod: quick (the reel in about 0.15 s); to or from a grip off the rod: paced so the
+      // hand's top speed stays near FAR_SPEED
+      this.dur = far ? THREE.MathUtils.clamp(1.5 * d / FAR_SPEED, 0.2, 0.6) : THREE.MathUtils.clamp(0.1 + d * 0.35, 0.12, 0.2);
+      this.t = 0;
+    } else this.t += dt;
+    const s = this.s;
+    if (s >= 1) { this.outAt.copy(live); this.outDir.copy(liveDir); return; }
+    const s2 = s * s, s3 = s2 * s;
+    const h00 = 2 * s3 - 3 * s2 + 1, h10 = s3 - 2 * s2 + s, h01 = 3 * s2 - 2 * s3;
+    this.outAt.copy(this.p0).multiplyScalar(h00).addScaledVector(this.v0, h10 * this.dur).addScaledVector(live, h01);
+    this.outAt.y += Math.sin(Math.PI * s) * Math.min(ARC_UP, this.p0.distanceTo(live) * 0.2);
+    this.outDir.copy(this.d0).lerp(liveDir, ease(s));
+    if (this.outDir.lengthSq() < 0.01) this.outDir.copy(liveDir);
+    this.outDir.normalize();
+  }
+
+  record(at, dir, dt) {
+    if (this.seen && dt > 0) this.vel.copy(at).sub(this.at).divideScalar(dt); else this.vel.set(0, 0, 0);
+    this.at.copy(at); this.dir.copy(dir); this.seen = true;
+  }
+}
+/** The most a hand's path lifts between grips (m). */
+const ARC_UP = 0.04;
+/** Top speed of a hand moving to or from a grip off the rod (m/s). */
+const FAR_SPEED = 1.4;
 
 /** Hatchet in the fist: handle along the grip (head on the thumb side), edge toward the knuckles. */
 function orientInFist(axe, bones, side) {

@@ -1,10 +1,14 @@
 import * as THREE from 'three';
 import { createFishModel, animateFish, setFishOpacity, fishDisplayLength } from './fishModel.js';
-import { heightAt } from '../world/terrain.js';
+import { heightAt, WATER_LEVEL } from '../world/terrain.js';
 import { waveAt } from '../world/waves.js';
 import { waterState } from '../world/Water.js';
+import { fired } from './FishRig.js';
+import { fishSurface, fishSlap, fishFlap, fishDrip } from '../fx/FishFx.js';
 
 const DEPTH = -0.3;   // cruising depth under the surface
+const NEAR_FAR = 9, NEAR_CLOSE = 2.5; // on the line: metres out where it starts to show / shows clearly
+const WASH = new THREE.Color('#1f7a86'), DARK_WASH = new THREE.Color('#0b2a30');
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 
 /**
@@ -33,6 +37,8 @@ export class SwimmingFish {
     this.next = null;
     this.delay = 0;
     this.submerged = true;
+    this.near = 0;       // on the line: 0 far out .. 1 close in
+    this.catch = null;   // the fish out of the water (CatchFish), made on first use
     // Two ways to show a fish under water, depending on how the sea is drawn (waterState.seeThrough):
     //  - the sea looks through the solid scene below it: the fish is simply a solid object down there
     //    and the water bends, dims and tints it
@@ -107,7 +113,7 @@ export class SwimmingFish {
 
   dart() { if (this.state === 'circle' || this.state === 'approach' || this.state === 'back') this._set('dart'); }
   lunge() { if (this.state !== 'hidden' && this.state !== 'flee') this._set('lunge'); }
-  fight() { this._set('fight'); this.alpha = 1; this.root.visible = true; }
+  fight() { this._set('fight'); this.near = 0; this.root.visible = true; } // dives off and fades, then shows again as it nears
   flee() { if (this.state !== 'hidden') this._set('flee'); }
   hide() { this.state = 'hidden'; this.root.visible = false; this.next = null; }
   /** During a leap the jumping fish is drawn by the bobber instead. */
@@ -162,12 +168,22 @@ export class SwimmingFish {
         this.heading += Math.sin(t * 22) * dt * 3;
         speed = 0; swim = 2.2; freq = 22; y = DEPTH + 0.2;
         break;
-      case 'fight': { // on the line: pulling away from the angler under the float
+      case 'fight': { // on the line: towed in by the mouth, deep and dim far out, a clearer shape as it nears
+        const dist = Math.hypot(bait.x - origin.x, bait.z - origin.z);
+        const n = THREE.MathUtils.smoothstep(NEAR_FAR - dist, 0, NEAR_FAR - NEAR_CLOSE);
+        this.near += (n - this.near) * Math.min(1, dt * 3);
         const away = Math.atan2(bait.x - origin.x, bait.z - origin.z);
-        this.heading += wrap(away + Math.sin(t * 2.3) * 0.5 - this.heading) * Math.min(1, dt * 6);
-        tg.set(bait.x + Math.sin(this.heading) * mouthOff * 0.2, DEPTH, bait.z + Math.cos(this.heading) * mouthOff * 0.2);
+        // far out it pulls away from the angler; close in it is turned round and towed in head first
+        const turnK = THREE.MathUtils.smoothstep(this.near, 0.35, 0.9);
+        const want = away + this.orbitDir * Math.PI * turnK + Math.sin(t * 2.3) * (0.5 - 0.3 * turnK);
+        this.heading += wrap(want - this.heading) * Math.min(1, dt * 6);
+        // the mouth stays on the line's end
+        tg.set(bait.x - Math.sin(this.heading) * mouthOff, DEPTH, bait.z - Math.cos(this.heading) * mouthOff);
         this.pos.lerp(tg, Math.min(1, dt * 8));
-        speed = 0; swim = 2; freq = 18; y = DEPTH - 0.05;
+        speed = 0; swim = 2 - 0.6 * turnK; freq = 18;
+        y = Math.max(DEPTH - 0.05 - (1 - this.near) * 0.85, heightAt(this.pos.x, this.pos.z) + this.len * 0.35);
+        y = Math.min(y, DEPTH + 0.15 * this.near);
+        this.alpha += (Math.pow(this.near, 1.3) - this.alpha) * Math.min(1, dt * 3);
         break;
       }
       case 'flee': {
@@ -203,8 +219,42 @@ export class SwimmingFish {
     animateFish(this.model, t, swim, freq);
     if (this.solid) { setFishOpacity(this.model, a); return; }
     animateFish(this.model.userData.shadow, t, swim, freq);
-    setFishOpacity(this.model, a * 0.95);
-    this.shadowMat.opacity = a * 0.3; // the underwater wash; the fish's own colours and markings still show
+    // on the line it reads first as a dark shape, its colours coming through as it nears
+    const dark = this.state === 'fight' ? 1 - this.near * this.near : 0;
+    this.shadowMat.color.copy(WASH).lerp(DARK_WASH, dark);
+    setFishOpacity(this.model, a * 0.95 * (1 - 0.75 * dark));
+    this.shadowMat.opacity = a * (0.3 + 0.4 * dark); // the underwater wash; the fish's own colours and markings still show
+  }
+
+  /**
+   * The caught fish out of the water, read from the FishRig each frame (call after the line/rod update):
+   *   swimmer.present(dt, t, rig, { hand, angler, view, tip, splash, bobber })
+   * hand   player.fishHand (THREE.Object3D or THREE.Vector3; optional): where the off hand holds the fish
+   * angler the angler's Object3D (player.object): the fish goes into the bag at its hip
+   * view   the camera position (optional): the held fish shows its side to it
+   * tip    the rod tip (optional): fallback hang point when rig.fishPos is null
+   * splash the fishing Splash (optional): drips, flaps and the surface break (fx/FishFx.js)
+ * bobber the fishing Bobber (optional): its hanging fish is hidden while this one is shown
+   * It takes over from the swimming fish on 'surface' (or 'liftStart' / the lift), hangs on the line end
+   * (rig.fishPos) swinging and flapping, moves to the hand on 'grab', and shrinks into the bag on
+   * 'presentEnd' / 'landed'. Draws nothing while no catch is on.
+   */
+  present(dt, t, rig, ctx = {}) {
+    if (!this.catch) this.catch = new CatchFish(this.root.parent);
+    const c = this.catch;
+    if (c.phase === 'off' && rig && rig.fish && (fired(rig, 'surface') || fired(rig, 'liftStart')
+        || rig.state === 'lift' || rig.state === 'present')) {
+      const fish = rig.fish || this.fish;
+      const size = rig.sizeCm ?? rig.size ?? (this.fish === fish ? this.sizeCm : null) ?? (fish.size ? (fish.size[0] + fish.size[1]) / 2 : 40);
+      // carry on from the swimming fish's own pose, so it doesn't jump
+      const from = this.state === 'fight' && this.root.visible ? this.heading : null;
+      c.begin(fish, size, rig, ctx, from);
+      if (this.state !== 'hidden') { this.state = 'hidden'; this.root.visible = false; }
+    }
+    c.update(dt, t, rig, ctx);
+    // one fish only: while this one is out of the water the float's own hanging fish stays hidden
+    // (its leaps during the fight are left alone)
+    if (c.phase !== 'off' && ctx.bobber?.fish) ctx.bobber.fish.visible = false;
   }
 
   _ring(out, bait, r) { return out.set(bait.x + Math.sin(this.orbit) * r, DEPTH, bait.z + Math.cos(this.orbit) * r); }
@@ -216,3 +266,258 @@ export class SwimmingFish {
   _d2(p) { return Math.hypot(p.x - this.pos.x, p.z - this.pos.z); }
 }
 
+
+// ---------------------------------------------------------------- the fish out of the water
+
+const SWING_W = (2 * Math.PI) / 0.72; // how fast it swings on the line (rad/s)
+const SWING_DAMP = 2.1;               // 1/s: about two swings, then it hangs
+const GRAB_T = 0.2, BAG_T = 0.45, FADE_T = 0.3;
+const HOLD_AT = 0.22;                 // in the hand: held this far (model lengths) behind the middle, head up
+const UP = new THREE.Vector3(0, 1, 0);
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
+const _x = new THREE.Vector3(), _y = new THREE.Vector3(), _u = new THREE.Vector3(), _w = new THREE.Vector3();
+const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
+const _z = new THREE.Vector3(0, 0, 1), _xAxis = new THREE.Vector3(1, 0, 0);
+const _hPos = new THREE.Vector3(), _hQuat = new THREE.Quaternion();
+const AWAY_STATES = new Set(['idle', 'charge', 'cast', 'wait', 'bite', 'retrieve']);
+
+/**
+ * The caught fish out of the water (SwimmingFish.present drives it). Phases:
+ *   line  hangs from the line's end by the mouth: a damped pendulum driven by how the end moves,
+ *         lying flat and thrashing while still at the surface, flapping and dripping in the air
+ *   grab  eases from the line into the off hand (GRAB_T)
+ *   hand  held up head first, side to the view, swaying with the odd flap
+ *   bag   shrinks and fades into the angler's hip (BAG_T); 'fade' does the same in place when the
+ *         catch is called off
+ * Its own timing uses a private random sequence, not Math.random (the droplets it throws come from Spray).
+ */
+class CatchFish {
+  constructor(scene) {
+    this.root = new THREE.Group();
+    this.root.visible = false;
+    scene.add(this.root);
+    this.models = new Map();
+    this.model = null;
+    this.phase = 'off';
+    this.k = 0;
+    this.len = 0.5;
+    this.P = new THREE.Vector3();   // the mouth, on the line's end
+    this.T = new THREE.Vector3();   // the tail
+    this.Tp = new THREE.Vector3();  // the tail last frame (verlet)
+    this.pos = new THREE.Vector3(); // drawn pose: the hold point, the orientation, the model's offset along it
+    this.quat = new THREE.Quaternion();
+    this.offset = -0.5;
+    this.from = { pos: new THREE.Vector3(), quat: new THREE.Quaternion(), offset: -0.5, scale: 1 };
+    this.handScale = 1;
+    this.bag = new THREE.Vector3();
+    this.flapT = 0; this.flap = 0; this.dripT = 0; this.age = 0; this.seed = 1;
+  }
+
+  _rand() { this.seed = (this.seed * 16807) % 2147483647; return this.seed / 2147483647; }
+
+  begin(fish, sizeCm, rig, ctx, heading) {
+    let m = this.models.get(fish.id);
+    if (!m) { m = createFishModel(fish, { hashed: true }); this.models.set(fish.id, m); this.root.add(m); }
+    for (const o of this.models.values()) o.visible = o === m;
+    this.model = m;
+    setFishOpacity(m, 1);
+    this.len = fishDisplayLength(sizeCm);
+    // in the hand it shows its true size (in the water and on the line small fish are drawn a bit bigger)
+    this.handScale = Math.min(1, Math.max(0.2, sizeCm / 100) / this.len);
+    this.seed = 1 + ((sizeCm * 7919 + fish.id.length * 104729) % 2147483646);
+    this._pivot(rig, ctx, this.P);
+    const L = this.len * 0.95;
+    if (heading != null) this.T.set(this.P.x - Math.sin(heading) * L, this.P.y, this.P.z - Math.cos(heading) * L);
+    else this.T.set(this.P.x, this.P.y - L, this.P.z);
+    this.Tp.copy(this.T);
+    this.phase = 'line'; this.k = 0; this.age = 0;
+    this.flapT = 0.25; this.flap = 1; this.dripT = 0;
+    this.root.visible = true;
+    // breaking the surface (unless the Splash does it itself on the 'surface' event)
+    const sp = ctx.splash;
+    if (sp && !sp.handlesSurface && this.P.y < WATER_LEVEL + 0.5) fishSurface(sp, this.P, this.len);
+  }
+
+  update(dt, t, rig, ctx) {
+    if (this.phase === 'off') return;
+    const st = rig?.state;
+    const ended = !rig || fired(rig, 'presentEnd') || fired(rig, 'landed') || st === 'landed';
+    const away = rig && (fired(rig, 'missed') || AWAY_STATES.has(st));
+    this.age += dt;
+    if (this.phase === 'line') {
+      if (ended && this.age > 0.05) this._end('bag');
+      else if (rig && (fired(rig, 'grab') || st === 'present')) { this.phase = 'grab'; this.k = 0; }
+      else if (away) this._end('fade');
+    } else if ((this.phase === 'grab' || this.phase === 'hand') && (ended || away)) this._end('bag');
+
+    let scale = 1, alpha = 1, tail = 0.4, freq = 15;
+    switch (this.phase) {
+      case 'line': {
+        const low = this._swing(dt, t, rig, ctx);
+        this.pos.copy(this.P); this.quat.copy(_q); this.offset = -0.5;
+        tail = (low ? 0.9 : 0.45) + 1.5 * this.flap; freq = 16;
+        break;
+      }
+      case 'grab': {
+        this.k = Math.min(1, this.k + dt / GRAB_T);
+        const e = this.k * this.k * (3 - 2 * this.k);
+        this._swing(dt, t, rig, ctx);
+        this._handPose(dt, t, rig, ctx);
+        this.pos.copy(this.P).lerp(_hPos, e);
+        this.quat.copy(_q).slerp(_hQuat, e);
+        this.offset = -0.5 + (0.5 + HOLD_AT) * e;
+        scale = 1 + (this.handScale - 1) * e;
+        tail = 0.4 + 1.2 * this.flap;
+        if (this.k >= 1) this.phase = 'hand';
+        break;
+      }
+      case 'hand':
+        this._handPose(dt, t, rig, ctx);
+        this.pos.copy(_hPos); this.quat.copy(_hQuat); this.offset = HOLD_AT; scale = this.handScale;
+        tail = 0.12 + 1.1 * this.flap; freq = 13;
+        break;
+      case 'bag':
+      case 'fade': {
+        const bag = this.phase === 'bag';
+        this.k = Math.min(1, this.k + dt / (bag ? BAG_T : FADE_T));
+        const e = this.k * this.k * (3 - 2 * this.k);
+        if (bag) {
+          this._bagPoint(ctx, this.bag);
+          this.pos.copy(this.from.pos).lerp(this.bag, e);
+          this.pos.y += Math.sin(this.k * Math.PI) * 0.05;
+          scale = this.from.scale * (1 - 0.8 * e);
+          alpha = 1 - THREE.MathUtils.smoothstep(this.k, 0.35, 1);
+        } else {
+          this._swing(dt, t, rig, ctx);
+          this.pos.copy(this.P); this.from.quat.copy(_q);
+          alpha = 1 - e;
+        }
+        this.quat.copy(this.from.quat); this.offset = this.from.offset;
+        tail = 0.2;
+        if (this.k >= 1) { this.phase = 'off'; this.root.visible = false; return; }
+        break;
+      }
+    }
+    this.flap = Math.max(0, this.flap - dt * 3);
+    this.root.position.copy(this.pos);
+    this.root.quaternion.copy(this.quat);
+    this.root.scale.setScalar(this.len * scale);
+    this.model.position.set(0, 0, this.offset);
+    setFishOpacity(this.model, alpha);
+    animateFish(this.model, t, tail, freq);
+  }
+
+  _end(phase) {
+    this.from.pos.copy(this.pos); this.from.quat.copy(this.quat); this.from.offset = this.offset;
+    this.from.scale = this.root.scale.x / this.len;
+    this.phase = phase; this.k = 0;
+  }
+
+  /** Where the line's end is: rig.fishPos, else under the rod tip. */
+  _pivot(rig, ctx, out) {
+    if (rig?.fishPos) out.copy(rig.fishPos);
+    else if (ctx.tip) out.set(ctx.tip.x, ctx.tip.y - 1.1, ctx.tip.z);
+    return out;
+  }
+
+  /** The point the held fish shows its side to: the camera, else the angler's eyes. */
+  _view(ctx, out) {
+    const v = ctx.view;
+    if (v?.isVector3) return out.copy(v);
+    if (v?.isObject3D) return v.getWorldPosition(out);
+    if (ctx.angler?.isObject3D) return ctx.angler.localToWorld(out.set(0, 1.6, 0));
+    return out.copy(this.P).add(_c.set(0, 0, -2));
+  }
+
+  _bagPoint(ctx, out) {
+    if (ctx.bag?.isVector3) return out.copy(ctx.bag);
+    if (ctx.angler?.isObject3D) return ctx.angler.localToWorld(out.set(-0.2, 0.95, -0.08)); // the off-hand hip
+    return out.copy(this.from.pos).add(_c.set(0, -0.4, 0));
+  }
+
+  /** Steps the pendulum (tail around the mouth) and leaves the line pose's orientation in _q. Returns true while at the surface. */
+  _swing(dt, t, rig, ctx) {
+    const P = this._pivot(rig, ctx, this.P), T = this.T, Tp = this.Tp;
+    const L = this.len * 0.95;
+    const h = Math.min(dt, 1 / 20);
+    const damp = Math.exp(-SWING_DAMP * h);
+    _a.subVectors(T, Tp).multiplyScalar(damp);
+    Tp.copy(T);
+    T.add(_a);
+    T.y -= L * SWING_W * SWING_W * h * h;
+    // constrain to the line's end; the water holds it up while it is still at the surface
+    let low = false;
+    for (let i = 0; i < 2; i++) {
+      _a.subVectors(T, P);
+      const d = _a.length() || 1e-6;
+      T.copy(P).addScaledVector(_a, L / d);
+      const wy = WATER_LEVEL + waveAt(T.x, T.z, t) - 0.12 * L;
+      if (T.y < wy) { T.y = wy; low = true; }
+    }
+    _u.subVectors(P, T).normalize(); // tail -> mouth
+    // flaps: a kick of the tail sideways, more often when fresh, fewer as it tires
+    this.flapT -= dt;
+    if (this.flapT <= 0) {
+      this.flapT = (0.4 + this._rand() * 0.5) * (1 + Math.min(1.5, this.age * 0.25));
+      this.flap = 1;
+      _x.crossVectors(_u, UP);
+      if (_x.lengthSq() < 1e-4) _x.set(1, 0, 0);
+      _x.normalize().multiplyScalar(this._rand() < 0.5 ? -1 : 1);
+      Tp.addScaledVector(_x, -2.8 * L * h);
+      if (ctx.splash) { if (low) fishSlap(ctx.splash, P, this.len); else fishFlap(ctx.splash, T, _x, this.len); }
+    }
+    if (!low && ctx.splash && T.y > WATER_LEVEL + 0.15) {
+      this.dripT -= dt;
+      if (this.dripT <= 0) { this.dripT = 0.09 + this._rand() * 0.12; fishDrip(ctx.splash, T); }
+    }
+    // side towards the view while it hangs, on its side (flank up) while it lies on the water
+    this._view(ctx, _w).sub(P); _w.y = 0;
+    _w.normalize().addScaledVector(UP, 0.6);
+    _x.copy(_w).addScaledVector(_u, -_w.dot(_u));
+    if (_x.lengthSq() < 1e-4) _x.crossVectors(UP, _u);
+    _x.normalize();
+    const roll = Math.sin(t * 1.1 + this.seed) * 0.3 + Math.sin(t * 19) * 0.35 * this.flap;
+    _x.applyAxisAngle(_u, roll);
+    _y.crossVectors(_u, _x);
+    _m.makeBasis(_x, _y, _u);
+    _q.setFromRotationMatrix(_m);
+    return low;
+  }
+
+  /**
+   * The held pose (into _hPos/_hQuat). With the player's fishHand anchor (an Object3D: +z the fish's head
+   * way, +y its back, the hold point at its origin) the fish follows it exactly, plus a little rock and the
+   * odd flap; without one it is held head up, side to the view, at rig.fishPos.
+   */
+  _handPose(dt, t, rig, ctx) {
+    if (this.phase === 'hand') {
+      this.flapT -= dt;
+      if (this.flapT <= 0) { this.flapT = 0.7 + this._rand() * 0.7; this.flap = 0.8; }
+    }
+    const h = ctx.hand;
+    const roll = Math.sin(t * 1.7) * 0.12 + Math.sin(t * 16) * 0.25 * this.flap;
+    if (h?.isObject3D) {
+      h.getWorldPosition(_hPos);
+      h.getWorldQuaternion(_hQuat);
+      _q2.setFromAxisAngle(_z, roll);
+      _hQuat.multiply(_q2);
+      _q2.setFromAxisAngle(_xAxis, Math.sin(t * 1.3) * 0.06);
+      _hQuat.multiply(_q2);
+      return;
+    }
+    if (h?.isVector3) _hPos.copy(h);
+    else if (rig?.fishPos) _hPos.copy(rig.fishPos);
+    else _hPos.copy(this.P);
+    this._view(ctx, _w).sub(_hPos); _w.y = 0;
+    if (_w.lengthSq() < 1e-6) _w.set(0, 0, -1);
+    _w.normalize();
+    // head up, leaning a touch towards the view, rocking gently
+    _b.crossVectors(UP, _w).normalize();
+    _u.copy(UP).addScaledVector(_w, 0.15).addScaledVector(_b, Math.sin(t * 1.3) * 0.08).normalize();
+    _x.copy(_w).addScaledVector(_u, -_w.dot(_u)).normalize();
+    _x.applyAxisAngle(_u, roll);
+    _y.crossVectors(_u, _x);
+    _m.makeBasis(_x, _y, _u);
+    _hQuat.setFromRotationMatrix(_m);
+  }
+}

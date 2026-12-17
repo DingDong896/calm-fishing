@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { loadGLTF } from '../core/loadModel.js';
+import { FishingPose } from './fishingPose.js';
 
 /**
  * The photoreal angler: a rigged, animated person in a navy hooded rain jacket, canvas trousers and
@@ -21,6 +22,10 @@ import { loadGLTF } from '../core/loadModel.js';
  * Extras:
  *   angler.steering = true         while seated: the right hand rests on a tiller (clip sit_tiller)
  *   angler.play('chop' | 'cast')   a one-shot clip on top of the base pose; returns its duration (s)
+ *   angler.fishing(rig, dt)        the body while fishing, from the FishRig snapshot: the cast and reel clips on
+ *                                  the upper body, breathing, the hook-set yank, the lean in the fight, the lift
+ *                                  and showing the fish (fishingPose.js). Call it every frame after animate()
+ *                                  and before reach() (rig null when not fishing: it eases out); see fishing()
  *   angler.captureOuterPose()      the arms as posed now are what the shadow and the water's reflection show
  *                                  this frame; reach() again for the eye's own view (first person)
  *   angler.turnWrist(hand, axis, a) cock the wrist: turn the hand by a (rad) about an axis in its own space
@@ -108,6 +113,14 @@ export class RealAngler {
     this._side = { right: swap ? 'Left' : 'Right', left: swap ? 'Right' : 'Left' };
     this.mixer = new THREE.AnimationMixer(this.model);
     this.actions = {};
+    // fishing (fishing()): the upper body's layers, worked out by FishingPose; the clips are made for a rod in
+    // the person's right hand, so they are mirrored when the rod is in the left ('game')
+    this.pose = new FishingPose();
+    this.pose.rodSide = this._side.right === 'Left' ? 1 : -1;
+    this._layer = upperLayer(this.bones, SRC.clips, swap);
+    this._layered = false;     // the bones carry this frame's fishing layers (animate() puts the clip's back first)
+    this._fishCalled = false;  // fishing() was called since the last animate()
+    this.balanceHand = new THREE.Vector3();   // root space: where the free hand swings out to while casting
     for (const clip of SRC.clips) {
       const a = this.mixer.clipAction(clip);
       if (ONCE.has(clip.name)) { a.setLoop(THREE.LoopOnce, 1); a.clampWhenFinished = true; }
@@ -193,9 +206,80 @@ export class RealAngler {
     // undo last frame's wrist turn first: the mixer only rewrites a bone when its clip value changes
     if (this._wrist) { this._wrist.bone.quaternion.multiply(this._wrist.q.invert()); this._wrist = null; }
     if (this._headQ) { this.bones.Head.quaternion.copy(this._headQ); this._headQ = null; }   // ... and last frame's look()
+    const L = this._layer;
+    if (this._layered) {                                                                   // ... and its fishing layers
+      for (let i = 0; i < L.bones.length; i++) L.bones[i].quaternion.copy(L.clip[i]);
+      this._layered = false;
+    }
     this._outer.on = false;                                                                // ... and its outer pose
     this.mixer.update(dt);
+    for (let i = 0; i < L.bones.length; i++) L.clip[i].copy(L.bones[i].quaternion);       // the clip's pose, kept
     this._poseHands(1 - Math.exp(-dt * 16));
+    // fishing() was not called last frame: the layers still ease out by themselves
+    if (!this._fishCalled && this.pose.active) this._fishing(null, dt);
+    this._fishCalled = false;
+  }
+
+  /**
+   * The body while fishing (fishingPose.js), from rig, the FishRig snapshot (src/fishing/FishRig.js), or null
+   * when not fishing (the layers ease out). Call it once a frame after animate() (and after look(), which it
+   * keeps) and before reach(): the hands' IK then holds the rod from the body as it leans. It plays:
+   *   - the 'cast' clip on the spine, arms and head: the charge scrubs the wind-up, the release whips back,
+   *     forward and settles; the free arm swings out to balance (offArm, balanceHand: see below);
+   *   - the 'reel' clip, looped at the rate line comes in (rig.reelSpeed);
+   *   - breathing, small weight shifts and the odd adjustment while waiting, the hook-set yank, the lean back
+   *     with tension and toward the fish in the fight, A/D leaning the torso, the lift and showing the fish.
+   * Seated, it is the same on the upper body only (the legs keep the sit clip). Over the chop it does nothing.
+   * Exposed for the hands: offArm (0..1) and balanceHand (root space): while casting the free hand may leave
+   * the rod for balanceHand by offArm; with no left target given to reach() the arm is already posed there.
+   */
+  fishing(rig, dt) {
+    this._fishCalled = true;
+    this._fishing(rig, dt);
+  }
+
+  /** How far the free arm is out to balance (0..1), see fishing(). */
+  get offArm() { return this.pose.offArm; }
+
+  _fishing(rig, dt) {
+    const P = this.pose, L = this._layer, b = this.bones;
+    P.fp = this._fp;
+    P.update(rig ?? null, dt);
+    if (!P.active || this._shot) return;
+    // from this frame's clip pose: what look() and turnWrist() did is put back on top below
+    for (let i = 0; i < L.bones.length; i++) L.bones[i].quaternion.copy(L.clip[i]);
+    this._wrist = null;
+    this._layered = true;
+    const torso = this._fp ? 0.6 : 1;   // first person: the eye rides on the head, so the body's turn is gentler
+    if (P.castW > 1e-3) sampleLayer(L.cast, P.castT, P.castW, torso);
+    if (P.reelW > 1e-3) sampleLayer(L.reel, P.reelT, P.reelW, torso);
+    // the torso: lean, twist and side lean in the body's own frame, shared down the spine; the head keeps most of
+    // its gaze and adds its own
+    b.Hips.parent.updateWorldMatrix(true, false);
+    this.root.getWorldQuaternion(_qw).invert();
+    const par = b.Hips.parent.getWorldQuaternion(_q2).premultiply(_qw).multiply(b.Hips.quaternion);
+    for (const [name, f] of SPINE) {
+      turnInRoot(b[name], par, P.yaw * f, -P.pitch * f, -P.roll * f);
+      par.multiply(b[name].quaternion);
+    }
+    par.multiply(b.Neck.quaternion);
+    turnInRoot(b.Head, par, P.headYaw - 0.3 * P.yaw, P.headPitch + 0.6 * P.pitch, 0.4 * P.roll);
+    // the free arm out to balance
+    const off = this._side.left, sx = off === 'Left' ? 1 : -1;
+    const arm = b[`${off}Arm`];
+    arm.updateWorldMatrix(true, true);
+    _Bt.setFromMatrixPosition(arm.matrixWorld).applyMatrix4(_M.copy(this.root.matrixWorld).invert());
+    this.balanceHand.copy(_Bt).add(_V.set(0.17 * sx, -0.1, 0.43));
+    if (P.offArm > 1e-3) {
+      const chain = [arm, b[`${off}ForeArm`], b[`${off}Hand`]];
+      chain.forEach((c, i) => _keep[i].copy(c.quaternion));
+      _Bt.copy(this.balanceHand).applyMatrix4(this.root.matrixWorld);
+      _Bp.set(0.8 * sx, -0.6, -1.2).transformDirection(this.root.matrixWorld);
+      this._solveArm(off, _Bt, _Bp, null);
+      chain.forEach((c, i) => { _q2.copy(c.quaternion); c.quaternion.copy(_keep[i]).slerp(_q2, P.offArm); });
+    }
+    this.root.updateMatrixWorld(true);
+    if (this._headQ) { this._headQ.copy(b.Head.quaternion); if (this._look) this.look(this._look[0], this._look[1]); }
   }
 
   /** A one-shot clip ('chop', 'cast') over the current base pose. Returns its length in seconds. */
@@ -235,6 +319,7 @@ export class RealAngler {
    */
   look(yaw, pitch) {
     const head = this.bones.Head;
+    if (this._look) { this._look[0] = yaw; this._look[1] = pitch; } else this._look = [yaw, pitch];
     if (!this._headQ) this._headQ = head.quaternion.clone();
     else head.quaternion.copy(this._headQ);
     const c = THREE.MathUtils.clamp;
@@ -390,6 +475,72 @@ export class RealAngler {
       }
     }
   }
+}
+
+// ----------------------------------------------------------------------------------------- fishing layers
+/** The upper body the 'cast' and 'reel' clips play on (fingers are posed by grip()). */
+const UPPER = ['Spine', 'Spine1', 'Spine2', 'Neck', 'Head', 'LeftShoulder', 'LeftArm', 'LeftForeArm', 'LeftHand',
+  'RightShoulder', 'RightArm', 'RightForeArm', 'RightHand'];
+/** These add the clip's turn to the base pose (a seated lean stays); the arms take the clip's pose outright. */
+const ADDITIVE = new Set(['Spine', 'Spine1', 'Spine2', 'Neck', 'Head', 'LeftShoulder', 'RightShoulder']);
+/** The torso's lean, shared down the spine (fractions of FishingPose pitch / yaw / roll). */
+const SPINE = [['Spine', 0.3], ['Spine1', 0.35], ['Spine2', 0.35]];
+const _ql = new THREE.Quaternion(), _qa = new THREE.Quaternion(), _qi = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
+const _eu = new THREE.Euler(0, 0, 0, 'YXZ'), _Bt = new THREE.Vector3(), _Bp = new THREE.Vector3();
+const _keep = [new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion()];
+
+/**
+ * The bones the fishing layers move, their rest pose and this frame's clip pose, and a sampler per bone for the
+ * 'cast' and 'reel' clips. mirror: the clips are made for a rod in the right hand; for the left each bone reads
+ * its opposite's track, mirrored across the body (as a turn away from the rest pose, so the two sides' small
+ * differences in rest pose do not matter).
+ */
+function upperLayer(bones, clips, mirror) {
+  const list = UPPER.filter((n) => bones[n]);
+  const L = { bones: list.map((n) => bones[n]), clip: list.map((n) => bones[n].quaternion.clone()), cast: [], reel: [] };
+  const rest = Object.fromEntries(list.map((n, i) => [n, L.clip[i].clone()]));
+  const other = (n) => (n.startsWith('Left') ? 'Right' + n.slice(4) : n.startsWith('Right') ? 'Left' + n.slice(5) : n);
+  for (const key of ['cast', 'reel']) {
+    const clip = clips.find((c) => c.name === key);
+    if (!clip) continue;
+    for (const n of list) {
+      const src = mirror ? other(n) : n;
+      const track = clip.tracks.find((t) => t.name === `${src}.quaternion`);
+      if (!track || !rest[src]) continue;
+      L[key].push({ bone: bones[n], interp: track.createInterpolant(), mirror, add: ADDITIVE.has(n),
+        restDst: rest[n], restSrcInv: rest[src].clone().invert() });
+    }
+  }
+  return L;
+}
+
+/** Put a clip layer on the bones at time t (s) with weight w (the additive bones: w * addK). */
+function sampleLayer(set, t, w, addK = 1) {
+  for (const e of set) {
+    const v = e.interp.evaluate(t);
+    _ql.set(v[0], v[1], v[2], v[3]);
+    if (e.mirror) { // the turn from the source side's rest, mirrored across the body, on the other side's rest
+      _ql.premultiply(e.restSrcInv);
+      _ql.y = -_ql.y; _ql.z = -_ql.z;
+      _ql.premultiply(e.restDst);
+    }
+    if (e.add) {
+      _qa.copy(e.restDst).invert().multiply(_ql);                  // the clip's turn away from the rest pose
+      e.bone.quaternion.multiply(_qi.identity().slerp(_qa, w * addK));
+    } else e.bone.quaternion.slerp(_ql, w);
+  }
+}
+
+/**
+ * Turn a bone by yaw (about up), pitch (about the body's sideways axis, + tips forward) and roll (about its
+ * forward axis), all in the angler's root frame, about the bone's own joint. par: the bone's parent in root space.
+ */
+function turnInRoot(bone, par, yaw, pitch, roll) {
+  if (Math.abs(yaw) + Math.abs(pitch) + Math.abs(roll) < 1e-6) return;
+  _qa.setFromEuler(_eu.set(pitch, yaw, roll));
+  // local' = par^-1 * turn * par * local
+  _qi.copy(par).invert().multiply(_qa).multiply(par);
+  bone.quaternion.premultiply(_qi);
 }
 
 // ------------------------------------------------------------------------------------------- hands

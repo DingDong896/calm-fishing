@@ -7,13 +7,25 @@ const RADIAL = 10;
 const SEAT_R = 0.018;
 const GRIP_END = 0.27;  // the fore grip ends here (m along the blank)
 
-// Spring that smooths the load: gives the rod weight, overshoot and wobble.
-const SPRING_K = 170;
-const SPRING_DAMP = 2 * Math.sqrt(SPRING_K) * 0.28; // under-damped, so it wobbles a few times
+// Spring that smooths the load: gives the rod weight and a little overshoot. Damping ratio 0.7: one soft
+// overshoot of about 5 % and it is settled, instead of ringing three times. Solved exactly for any dt.
+const SPRING_W = Math.sqrt(230);        // natural frequency (rad/s): about 2.4 Hz
+const SPRING_ZETA = 0.7;
 const MAX_LOAD = 1.7;
+
+// Driven by a FishRig (update(dt, force, rig)): how the rig's 0..1 load becomes a pull on the tip.
+const LOAD_GAIN = 1.25;   // rig.load 1 -> this much pull along the line
+const LIFT_LOAD = 0.85;   // the least load while a fish hangs on the line being lifted out
+const WEIGHT = 0.05;      // the blank's own weight (world down)
+const LINE_DIR_FRESH = 0.25; // seconds a line direction from setLineDir() stays in use
 
 const _v = new THREE.Vector3(), _r = new THREE.Vector3(), _m = new THREE.Vector3();
 const _n = new THREE.Vector3(), _b = new THREE.Vector3(), _t = new THREE.Vector3();
+const _f = new THREE.Vector3(), _d = new THREE.Vector3(), _tw = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+const fired = (rig, name) => !!rig.events && rig.events.includes(name);
+/** Bump 0 -> 1 -> 0 over [a, b] (smooth both ends). */
+const bump = (x, a, b) => (x <= a || x >= b ? 0 : Math.sin(((x - a) / (b - a)) * Math.PI) ** 2);
 const along = (g) => g.rotateX(Math.PI / 2); // cylinders along the rod (+z)
 
 /**
@@ -40,6 +52,15 @@ export class Rod {
     this.load = new THREE.Vector3();
     this.loadVel = new THREE.Vector3();
     this.reelSpin = 0; // set by the owner: 0 idle .. 1 cranking hard
+    this.bendDeg = 0;  // how far the tip is bent off the butt's axis (degrees), for probes and other parts
+    // rig-driven extras (see update): the line's real direction at the tip, the hook-set hold, the cast whip
+    this.lineDir = new THREE.Vector3(0, -1, 0);
+    this._lineDirAge = 1e9;
+    this._hookHold = 0;
+    this._whipT = -1;
+    this._charge = 0;
+    this._shakeSign = 1;
+    this._state = '';
     this.setGear(gear);
   }
 
@@ -198,23 +219,114 @@ export class Rod {
     this.parts.add(this.guideLine);
   }
 
-  /** targetLoad: force in rod-local space (direction * magnitude). */
-  update(dt, targetLoad) {
-    // two substeps keep the spring stable at low frame rates
-    const h = Math.min(dt, 1 / 30) / 2;
-    for (let s = 0; s < 2; s++) {
-      _v.copy(targetLoad).sub(this.load).multiplyScalar(SPRING_K)
-        .addScaledVector(this.loadVel, -SPRING_DAMP);
-      this.loadVel.addScaledVector(_v, h);
-      this.load.addScaledVector(this.loadVel, h);
-    }
+  /**
+   * The line's real direction where it leaves the tip (world space, any length), e.g. from the rope's first
+   * segments. Used for the bend while fresh; otherwise the rod pulls toward rig.fishPos / rig.bobberPos.
+   */
+  setLineDir(dirWorld) {
+    if (dirWorld.lengthSq() < 1e-8) return;
+    this.lineDir.copy(dirWorld).normalize();
+    this._lineDirAge = 0;
+  }
+
+  /** This frame's tip in world space (call after the owner has posed `group`). */
+  tipWorld(out = new THREE.Vector3()) { return this.tip.getWorldPosition(out); }
+
+  /**
+   * update(dt, force)       the old way: force is the whole load on the tip in rod-local space
+   *                         (line pull + weight + hand inertia), smoothed by the spring.
+   * update(dt, force, rig)  driven by a FishRig: force is only the hands' part (inertia etc., rod-local; may be
+   *                         null) and the rod adds its own weight and the line's pull: rig.load along the line's
+   *                         real direction (setLineDir, else toward the fish / float), so a side pull bends it
+   *                         sideways. It never unloads on the hook set, bends most while lifting a fish, jerks on
+   *                         head shakes and loads/flexes through the cast. Pose `group` first.
+   */
+  update(dt, targetLoad, rig = null) {
+    if (rig) targetLoad = this._rigLoad(dt, targetLoad, rig);
+    this._spring(Math.min(dt, 1 / 20), targetLoad);
     if (this.load.length() > MAX_LOAD) this.load.setLength(MAX_LOAD);
     this._solve(this.load);
     this._rebuild();
+    this.bendDeg = THREE.MathUtils.radToDeg(Math.acos(Math.min(1, this.dirs[N - 1].z)));
     // crank handle and rotor turn while reeling
     const spin = this.reelSpin * 16 * dt;
     this.handle.rotation.x -= spin;
     this.rotor.rotation.z += spin * 1.5;
+  }
+
+  /** Damped spring of the load toward `target` (exact solution, so any frame rate gives the same curve). */
+  _spring(dt, target) {
+    if (dt <= 0) return;
+    const w = SPRING_W, a = SPRING_ZETA * w, wd = w * Math.sqrt(1 - SPRING_ZETA * SPRING_ZETA);
+    const e = Math.exp(-a * dt), c = Math.cos(wd * dt), sn = Math.sin(wd * dt);
+    for (const k of ['x', 'y', 'z']) {
+      const j0 = this.load[k] - target[k], j1 = (this.loadVel[k] + a * j0) / wd;
+      const p = j0 * c + j1 * sn;
+      this.load[k] = e * p + target[k];
+      this.loadVel[k] = e * (-a * p + wd * (j1 * c - j0 * sn));
+    }
+  }
+
+  /** The target load (rod-local) from a FishRig snapshot, plus impulses for its events. */
+  _rigLoad(dt, hands, rig) {
+    const st = rig.state === 'charging' ? 'charge' : rig.state === 'casting' ? 'cast' : rig.state;
+    const entered = st !== this._state;
+    this._state = st;
+    this._lineDirAge += dt;
+    this.group.updateWorldMatrix(true, false);
+    this.group.getWorldQuaternion(_q).invert();   // world -> rod-local
+    _f.set(0, -WEIGHT, 0);
+
+    // line pull: rig.load (or the tension, whichever is more) along the line
+    let pull = Math.max(rig.load || 0, (rig.tension || 0) * 0.9) * LOAD_GAIN;
+    if (st === 'lift') pull = Math.max(pull, LIFT_LOAD * LOAD_GAIN);
+    // hook set: never unload. Hold what the bite had and decay it slowly while the fight's tension builds
+    if (fired(rig, 'hook')) this._hookHold = Math.max(this._hookHold, this.load.length(), 0.9);
+    this._hookHold = Math.max(0, this._hookHold - dt * 0.9);
+    if (st === 'fight' || st === 'bite') pull = Math.max(pull, this._hookHold);
+    else this._hookHold = 0;
+    const tgt = rig.fishPos || rig.bobberPos;
+    let haveDir = false;
+    if (this._lineDirAge < LINE_DIR_FRESH) { _d.copy(this.lineDir); haveDir = true; }
+    if (tgt && (!haveDir || st === 'lift')) {
+      this.tip.getWorldPosition(_tw);
+      _v.copy(tgt).sub(_tw);
+      if (_v.lengthSq() > 1e-6) {
+        _v.normalize();
+        if (haveDir) _d.lerp(_v, 0.5).normalize(); else _d.copy(_v);
+        haveDir = true;
+      }
+    }
+    if (haveDir && pull > 0 && st !== 'idle' && st !== 'charge') _f.addScaledVector(_d, pull);
+
+    // charging: the float hanging behind loads the rod; release: the forward stroke bends the tip back, then it
+    // flexes forward past straight as the line shoots out, and settles (rod-local +y = the tip's back/up side)
+    this._charge += ((st === 'charge' ? (rig.charge ?? rig.phase ?? 0) : 0) - this._charge) * Math.min(1, dt * 8);
+    if (fired(rig, 'release') || (entered && st === 'cast' && this._whipT < 0)) this._whipT = 0;
+    _f.applyQuaternion(_q);
+    _f.y -= this._charge * 0.45;
+    if (this._whipT >= 0) {
+      const w = this._whipT;
+      // the last flick back (tip lags forward), the forward stroke (tip lags back), then the flex past straight
+      _f.y += -0.3 * bump(w, 0, 0.1) + 1.0 * bump(w, 0.06, 0.24) - 0.45 * bump(w, 0.2, 0.5);
+      this._whipT += dt;
+      if (this._whipT > 0.55) this._whipT = -1;
+    }
+    if (hands) _f.add(hands);
+
+    // impulses: the hook set yanks the tip toward the fish, head shakes jerk it side to side
+    if (fired(rig, 'hook') && haveDir) {
+      _v.copy(_d).applyQuaternion(_q);
+      this.loadVel.addScaledVector(_v, 9);
+    }
+    if (fired(rig, 'headShake')) {
+      this._shakeSign = -this._shakeSign;
+      this.loadVel.x += this._shakeSign * 5.5 * (0.5 + Math.min(1, rig.tension || 0.5));
+      this.loadVel.y -= 3;
+    }
+    if (fired(rig, 'bite')) this.loadVel.y -= 6;
+    if (fired(rig, 'nibble')) this.loadVel.y -= 2.5;
+    return _f;
   }
 
   _solve(F) {

@@ -4,6 +4,12 @@
  * and where it touches the sea it floats on the real swell and drags. Shorten the rest length and
  * it pulls straight; lengthen it and it goes slack and lies on the water.
  * Pure JS (no three.js); `surface(x, z)` gives the water height under a point.
+ *
+ * The first point is always the rod tip passed to step(). If the rod moves after the step (a caller that
+ * cannot reorder its frame), pinStart(tip) moves the start onto this frame's tip and drags the first few
+ * points along with it, so the line meets the tip exactly without a kink.
+ * `sink` (0..1): how freely points may go under the water instead of floating on it, for a line pulled taut
+ * down to a fish; points under the surface get the water's drag either way.
  */
 export class Rope {
   constructor(n = 24) {
@@ -12,6 +18,29 @@ export class Rope {
     this.q = new Float32Array(n * 3);   // previous positions (verlet)
     this.length = 1;                    // rest length of the whole line (m)
     this.ready = false;
+    this.sink = 0;                      // 0: floats on the sea .. 1: may be pulled under freely
+    this.waterDrag = 0.35;              // share of a wet point's sideways speed the water takes each step
+  }
+
+  /** Move the first point onto `a` (this frame's tip), dragging the next few points with a fading share. */
+  pinStart(a) {
+    if (!this.ready) return;
+    const { p, q, n } = this;
+    const dx = a.x - p[0], dy = a.y - p[1], dz = a.z - p[2];
+    if (dx * dx + dy * dy + dz * dz < 1e-12) return;
+    const m = Math.min(n - 1, 6);
+    for (let i = 0; i < m; i++) {
+      const w = 1 - i / m, o = i * 3;
+      p[o] += dx * w; p[o + 1] += dy * w; p[o + 2] += dz * w;
+      q[o] += dx * w; q[o + 1] += dy * w; q[o + 2] += dz * w; // moved, not thrown
+    }
+  }
+
+  /** Direction the line leaves the start in (from point 0 toward point k), into out {x,y,z}; returns out. */
+  startDir(out, k = 3) {
+    const { p } = this, o = Math.min(k, this.n - 1) * 3;
+    out.x = p[o] - p[0]; out.y = p[o + 1] - p[1]; out.z = p[o + 2] - p[2];
+    return out;
   }
 
   /** Lay the line straight from a to b (both {x,y,z}). */
@@ -63,14 +92,18 @@ export class Rope {
       }
       this._pin(a, b);
     }
-    // floats on the sea: never below the surface, and the water holds it back
+    // floats on the sea (unless sunk by `sink`), and the water holds it back where it is wet
+    const wd = this.waterDrag, keep = 1 - this.sink;
     for (let i = 1; i < n - 1; i++) {
       const o = i * 3;
       const s = surface(p[o], p[o + 2]);
-      if (p[o + 1] < s) {
-        p[o + 1] = s;
-        q[o + 1] = s;
-        q[o] += (p[o] - q[o]) * 0.35; q[o + 2] += (p[o + 2] - q[o + 2]) * 0.35;
+      if (p[o + 1] < s + 0.02) {
+        if (p[o + 1] < s) {
+          const y = p[o + 1] + (s - p[o + 1]) * keep;
+          const vy = (p[o + 1] - q[o + 1]) * (1 - wd) * (1 - keep); // floating: stops; sunk: slowed
+          p[o + 1] = y; q[o + 1] = y - vy;
+        }
+        q[o] += (p[o] - q[o]) * wd; q[o + 2] += (p[o + 2] - q[o + 2]) * wd;
       }
     }
   }

@@ -10,10 +10,53 @@ export class Hud {
     root.style.cssText = 'position:fixed;inset:0;pointer-events:none;font-family:system-ui,sans-serif;color:#fff;';
     const style = document.createElement('style');
     style.textContent = `
-      @keyframes bitePop { 0% { transform: translate(-50%,-50%) scale(.3); opacity: 0 }
-        60% { transform: translate(-50%,-50%) scale(1.25); opacity: 1 } 100% { transform: translate(-50%,-50%) scale(1) } }
-      @keyframes biteWobble { 0%,100% { rotate: -4deg } 50% { rotate: 4deg } }
-      @keyframes edgePulse { 0%,100% { opacity: .55 } 50% { opacity: 1 } }
+      @keyframes biteGlow { 0% { opacity: 0 } 25% { opacity: 1 } 100% { opacity: 0 } }
+      @keyframes bitePop { 0% { transform: translateX(-50%) scale(.6); opacity: 0 }
+        60% { transform: translateX(-50%) scale(1.08); opacity: 1 } 100% { transform: translateX(-50%) scale(1); opacity: 1 } }
+      .hud-bite { position:absolute; top:calc(70% - 62px); left:50%; transform:translateX(-50%); display:none;
+        padding:4px 14px 6px; border-radius:999px; background:rgba(0,0,0,.35); text-align:center;
+        text-shadow:0 1px 2px rgba(0,0,0,.6); transition:opacity .15s; }
+      .hud-bite b { font-size:19px; font-weight:800; letter-spacing:.03em; color:#ffd86b; }
+      .hud-bite span { font-size:12px; opacity:.85; margin-left:6px; }
+      .hud-bite .b-bar { width:84px; height:3px; margin:3px auto 0; border-radius:2px; background:rgba(255,255,255,.22); overflow:hidden; }
+      .hud-bite .b-bar div { height:100%; width:100%; background:#ffd86b; border-radius:2px; }
+      .hud-edge { position:absolute; inset:0; opacity:0; display:none;
+        box-shadow:inset 0 0 110px 18px rgba(255,214,120,.42); }
+      .hud-card { position:absolute; right:20px; top:54%; width:290px; max-width:calc(100vw - 32px);
+        max-height:calc(100vh - 24px); overflow:hidden; box-sizing:border-box; padding:14px 16px 16px; border-radius:20px;
+        background:rgba(20,40,55,.82); backdrop-filter:blur(6px); text-align:center; pointer-events:none;
+        opacity:0; transform:translate(calc(100% + 40px),-50%);
+        transition:transform .55s cubic-bezier(.22,1,.36,1), opacity .35s ease; }
+      .hud-card.show { opacity:1; transform:translate(0,-50%); }
+      .hud-card .c-new { font-size:11px; letter-spacing:.22em; color:#ffd86b; margin-bottom:6px; }
+      .hud-card .c-pic { border-radius:14px; overflow:hidden; }
+      .hud-card .c-pic img { display:block; width:100%; aspect-ratio:360/210; object-fit:contain; }
+      .hud-card .c-name { font-size:22px; font-weight:700; margin-top:10px; }
+      .hud-card .c-rar { justify-self:start; display:inline-block; font-size:12px; font-weight:600; color:#14262f;
+        border-radius:999px; padding:2px 10px; margin:4px 0 8px; }
+      .hud-card .c-wt { font-size:17px; font-weight:600; }
+      .hud-card .c-wt span { font-weight:400; opacity:.75; }
+      .hud-card .c-rec { font-size:13px; color:#ffd86b; margin-top:2px; }
+      .hud-card .c-blurb { font-size:13px; opacity:.7; margin-top:6px; font-style:italic; }
+      @media (max-height: 520px) and (min-width: 561px) {
+        .hud-card { top:12px; width:240px; padding:10px 12px 12px; transform:translateX(calc(100% + 40px)); }
+        .hud-card.show { transform:none; }
+        .hud-card .c-name { font-size:18px; margin-top:6px; }
+        .hud-card .c-blurb { display:none; }
+      }
+      @media (max-width: 560px) {
+        .hud-card { top:auto; bottom:52px; left:10px; right:10px; width:auto; max-width:none; padding:10px 12px;
+          display:grid; grid-template-columns:38% 1fr; column-gap:12px; align-items:center; text-align:left;
+          transform:translateY(calc(100% + 24px)); }
+        .hud-card.show { transform:none; }
+        .hud-card .c-pic { grid-column:1; grid-row:1 / span 5; }
+        .hud-card > :not(.c-pic) { grid-column:2; }
+        .hud-card .c-new { font-size:10px; letter-spacing:.12em; margin-bottom:2px; }
+        .hud-card .c-name { font-size:17px; margin-top:0; }
+        .hud-card .c-rar { margin:2px 0 4px; }
+        .hud-card .c-wt { font-size:15px; }
+        .hud-card .c-blurb { display:none; }
+      }
       .hud-toasts { position:absolute; top:16px; right:16px; display:flex; flex-direction:column;
         align-items:flex-end; gap:8px; max-width:min(320px,70vw); }
       .hud-toast { padding:10px 16px; border-radius:14px; background:rgba(20,40,55,.72);
@@ -55,16 +98,8 @@ export class Hud {
       .hud-toast.music .t-head { color:#e0d4ff; }`;
     document.head.appendChild(style);
     root.innerHTML = `
-      <div id="edge" style="position:absolute;inset:0;opacity:0;display:none;
-        box-shadow:inset 0 0 90px 30px rgba(255,205,80,.75);animation:edgePulse .35s ease-in-out infinite"></div>
-      <div id="bite" style="position:absolute;top:20%;left:50%;display:none;text-align:center">
-        <div style="font-size:64px;font-weight:900;letter-spacing:.04em;color:#ffd84a;
-          -webkit-text-stroke:3px #5a3200;text-shadow:0 4px 0 #5a3200,0 6px 18px rgba(0,0,0,.5);
-          animation:biteWobble .18s ease-in-out infinite">BITE!</div>
-        <div style="font-size:18px;font-weight:700;margin-top:2px;text-shadow:0 2px 3px rgba(0,0,0,.7)">Press SPACE</div>
-        <div style="width:200px;height:8px;margin:8px auto 0;border-radius:4px;background:rgba(0,0,0,.4);overflow:hidden">
-          <div id="biteBar" style="height:100%;width:100%;background:#ffd84a;border-radius:4px"></div></div>
-      </div>
+      <div id="edge" class="hud-edge"></div>
+      <div id="bite" class="hud-bite"><b>Bite!</b><span>Space</span><div class="b-bar"><div id="biteBar"></div></div></div>
       <div id="status" style="position:absolute;top:70%;left:50%;transform:translateX(-50%);
         padding:8px 18px;border-radius:999px;background:rgba(0,0,0,.35);font-size:16px;
         text-shadow:0 1px 2px rgba(0,0,0,.5);opacity:0;transition:opacity .4s;white-space:nowrap"></div>
@@ -82,10 +117,7 @@ export class Hud {
           <div id="fightFill" style="height:100%;width:0;border-radius:6px;transition:background .2s"></div>
           <div style="position:absolute;top:0;bottom:0;left:91%;width:2px;background:rgba(255,255,255,.7)"></div>
         </div></div>
-      <div id="card" style="position:absolute;top:6%;left:50%;transform:translate(-50%,10px);
-        width:300px;max-width:88vw;box-sizing:border-box;padding:14px 16px 16px;border-radius:20px;background:rgba(20,40,55,.82);
-        box-shadow:0 12px 36px rgba(0,0,0,.35);pointer-events:none;
-        backdrop-filter:blur(6px);text-align:center;opacity:0;transition:opacity .5s,transform .5s"></div>
+      <div id="card" class="hud-card"></div>
       <div class="hud-rod" style="display:none"><div><span class="r-name"></span> <span class="r-lvl"></span></div>
         <div class="r-bar"><div></div></div></div>
       <div class="hud-coins" style="display:none"><i></i><span></span></div>
@@ -104,6 +136,17 @@ export class Hud {
     this.runL = root.querySelector('#runL');
     this.runR = root.querySelector('#runR');
     this._cardTimer = 0;
+    this._cardShownAt = 0;    // when the catch card came up (ms), or 0 while hidden
+    this._cardPending = 0;    // a catch card waiting for the fish-in-hand moment to end (ms since), or 0
+    this._holdCard = false;   // the fish is being lifted / held up: the card waits (see fishRig)
+    this._biteHide = 0;
+    // a click or any key puts the catch card away (not the very key or click that brought it up)
+    const dismiss = (e) => {
+      if (e.repeat || !this._cardShownAt || performance.now() - this._cardShownAt < 300) return;
+      this.hideCatch();
+    };
+    window.addEventListener('keydown', dismiss);
+    window.addEventListener('pointerdown', dismiss);
     this.rodEl = root.querySelector('.hud-rod');
     this.toasts = root.querySelector('.hud-toasts');
     this.coinsEl = root.querySelector('.hud-coins');
@@ -230,12 +273,19 @@ export class Hud {
     this.runR.style.opacity = runDir < 0 ? 1 : 0; this.runR.style.color = col;
   }
 
-  /** Big unmissable bite alert. The bar drains over the reaction window (seconds). */
+  /**
+   * The bite cue: one soft glow round the screen's edge (about 0.4 s) and a small "Bite!" above the
+   * status line, whose bar drains over the reaction window (seconds). The float and rod sell the rest.
+   */
   biteAlert(window) {
+    clearTimeout(this._biteHide);
     this.bite.style.display = 'block';
+    this.bite.style.opacity = 1;
     this.bite.style.animation = 'none'; void this.bite.offsetWidth; // restart the pop
-    this.bite.style.animation = 'bitePop .28s ease-out forwards';
+    this.bite.style.animation = 'bitePop .22s ease-out forwards';
     this.edge.style.display = 'block';
+    this.edge.style.animation = 'none'; void this.edge.offsetWidth;
+    this.edge.style.animation = 'biteGlow .42s ease-out forwards';
     this.biteBar.style.transition = 'none';
     this.biteBar.style.width = '100%';
     void this.biteBar.offsetWidth;
@@ -244,8 +294,10 @@ export class Hud {
   }
 
   clearBite() {
-    this.bite.style.display = 'none';
-    this.edge.style.display = 'none';
+    if (this.bite.style.display === 'none' || this.bite.style.display === '') { this.edge.style.display = 'none'; return; }
+    this.bite.style.opacity = 0; // a quick fade, not a cut
+    clearTimeout(this._biteHide);
+    this._biteHide = setTimeout(() => { this.bite.style.display = 'none'; this.edge.style.display = 'none'; }, 160);
   }
 
   /** v: 0..1, or null to hide the cast meter. */
@@ -263,31 +315,56 @@ export class Hud {
   /** Keep the status line out of sight (its text stays, and comes back with muteStatus(false)). */
   muteStatus(on) { this.status.style.visibility = on ? 'hidden' : ''; }
 
+  /**
+   * Fishing presentation, once a frame with the FishRig (fishing/FishRig.js): while the fish is lifted
+   * and held up ('lift' / 'present') a catch card waits, and slides in on 'presentEnd' / 'landed'.
+   * Without these calls the card shows at once, as before.
+   */
+  fishRig(rig) {
+    if (!rig) return;
+    const ev = rig.events || [];
+    const release = ev.includes('presentEnd') || ev.includes('landed');
+    this._holdCard = !release && (rig.state === 'lift' || rig.state === 'present');
+    if (this._cardPending && (!this._holdCard || performance.now() - this._cardPending > 8000)) this._showCard();
+  }
+
   showCatch(fish, size, kg, { isNew, isRecord }) {
     const r = RARITY[fish.rarity];
     // a studio portrait of the actual fish (same 3D model as in the water and the catalog)
     let img = '';
     try { img = getFishPreview().snapshot(fish, { w: 360, h: 210 }); } catch (e) { console.warn('fish portrait failed', e); }
     const portrait = img
-      ? `<img alt="" src="${img}" style="display:block;width:100%;aspect-ratio:360/210;object-fit:contain">`
+      ? `<img alt="" src="${img}">`
       : `<div style="width:84px;height:34px;margin:30px auto;border-radius:50% 60% 60% 50%/60%;background:${fish.color}"></div>`;
     this.card.style.boxShadow = `0 12px 36px rgba(0,0,0,.35), 0 0 0 2px ${r.color}55, 0 0 28px ${r.color}44`;
     this.card.innerHTML = `
-      ${isNew ? '<div style="font-size:11px;letter-spacing:.22em;color:#ffd86b;margin-bottom:6px">★ NEW CATALOG ENTRY ★</div>' : ''}
-      <div style="border-radius:14px;overflow:hidden;background:radial-gradient(ellipse at 50% 45%, #f4fbfa 0%, #d6ece9 55%, ${r.color}66 130%)">${portrait}</div>
-      <div style="font-size:22px;font-weight:700;margin-top:10px">${fish.name}</div>
-      <div style="display:inline-block;font-size:12px;font-weight:600;color:#14262f;background:${r.color};border-radius:999px;padding:2px 10px;margin:4px 0 8px">${r.label}</div>
-      <div style="font-size:17px;font-weight:600">${formatWeight(kg)} <span style="font-weight:400;opacity:.75">· ${size} cm</span></div>
-      ${isRecord ? '<div style="font-size:13px;color:#ffd86b;margin-top:2px">★ New personal best!</div>' : ''}
-      <div style="font-size:13px;opacity:.7;margin-top:6px;font-style:italic">${fish.blurb}</div>`;
-    this.card.style.opacity = 1;
-    this.card.style.transform = 'translate(-50%,0)';
+      ${isNew ? '<div class="c-new">★ NEW CATALOG ENTRY ★</div>' : ''}
+      <div class="c-pic" style="background:radial-gradient(ellipse at 50% 45%, #f4fbfa 0%, #d6ece9 55%, ${r.color}66 130%)">${portrait}</div>
+      <div class="c-name">${fish.name}</div>
+      <div><span class="c-rar" style="background:${r.color}">${r.label}</span></div>
+      <div class="c-wt">${formatWeight(kg)} <span>· ${size} cm</span></div>
+      ${isRecord ? '<div class="c-rec">★ New personal best!</div>' : ''}
+      <div class="c-blurb">${fish.blurb}</div>`;
+    clearTimeout(this._cardTimer);
+    this.card.classList.remove('show');
+    this._cardShownAt = 0;
+    if (this._holdCard) { this._cardPending = performance.now(); return; } // after the fish-in-hand moment
+    this._showCard();
+  }
+
+  _showCard() {
+    this._cardPending = 0;
+    void this.card.offsetWidth; // start the slide from off screen
+    this.card.classList.add('show');
+    this._cardShownAt = performance.now();
     clearTimeout(this._cardTimer);
     this._cardTimer = setTimeout(() => this.hideCatch(), 4500);
   }
 
   hideCatch() {
-    this.card.style.opacity = 0;
-    this.card.style.transform = 'translate(-50%,10px)';
+    this._cardPending = 0;
+    this._cardShownAt = 0;
+    clearTimeout(this._cardTimer);
+    this.card.classList.remove('show');
   }
 }

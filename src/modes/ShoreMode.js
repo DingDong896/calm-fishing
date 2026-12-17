@@ -7,6 +7,10 @@ import { DOCK } from '../world/Dock.js';
 import { FishingController } from '../fishing/FishingController.js';
 import { Prompt } from '../ui/Prompt.js';
 import { CRATE_SPOT } from '../world/Ferry.js';
+import { spring, springAngleTo, angleDiff, settleHalfLife } from '../core/motion.js';
+
+/** Starting a cast, the angler turns to where the camera looks: settled in about 0.2 s, never a snap. */
+const CAST_TURN_HL = settleHalfLife(0.2);
 
 /**
  * On-foot mode: walk the island and the dock, fish from the shore.
@@ -32,6 +36,9 @@ export class ShoreMode {
     this._f = new THREE.Vector3();
     this._r = new THREE.Vector3();
     this._tip = new THREE.Vector3();
+    this._freshTip = new THREE.Vector3();
+    this._turn = spring(0); // the body's turn toward the camera when a cast starts
+    this._turnTo = null;
     this.fishing = new FishingController({
       scene: game.scene, hud: game.hud, catalog: game.catalog, sfx: game.sfx, progression: game.progression, economy: game.economy,
       gear: () => game.gear,
@@ -40,6 +47,7 @@ export class ShoreMode {
     this.boatMode = null; // set in main.js
     this.fishing.onShake = (a) => this.rig.shake(a);
     this.fishing.bobber.setLine(game.gear.line);
+    this.fishing.bobber.linkRod?.(this.player.rod); // the bend follows the line's real direction at the tip
     this._placeAtBeach();
   }
 
@@ -93,7 +101,7 @@ export class ShoreMode {
 
     const p = this.player;
     const moving = m.lengthSq() > 0;
-    this._faceCast();
+    this._faceCast(dt);
     p.update(dt, m, input.isDown('ShiftLeft') || input.isDown('ShiftRight'));
     p.setFirstPerson(this.rig.firstPerson || this.rig.tooClose);
     // indoors the house stays whole; the camera is kept inside the room (it pulls in near walls and the ceiling)
@@ -174,13 +182,28 @@ export class ShoreMode {
     return input.wasPressed('KeyE') ? !!target.act() : false;
   }
 
-  /** When starting a cast, and while charging, the angler faces where the camera looks (drag to aim). */
-  _faceCast() {
+  /**
+   * When starting a cast, and while charging, the angler faces where the camera looks (drag to aim).
+   * The body turns there on a spring (about 0.2 s) instead of snapping; the cast itself always goes where the
+   * camera looks (see castYaw), so aiming is exactly as before.
+   */
+  _faceCast(dt = 1 / 60) {
     const { input } = this.game, p = this.player;
-    if ((input.wasPressed('Space') && !this.fishing.busy && p.rodOut) || this.fishing.charging) {
-      p.heading = this.rig.yaw; p.object.rotation.y = p.heading;
+    const start = input.wasPressed('Space') && !this.fishing.busy && p.rodOut;
+    if (start || this.fishing.charging) {
+      if (this._turnTo === null || Math.abs(angleDiff(this._turn.x, p.heading)) > 0.02) { this._turn.x = p.heading; this._turn.v = 0; }
+      this._turnTo = this.rig.yaw;
     }
+    if (this._turnTo === null) return;
+    springAngleTo(this._turn, this._turnTo, CAST_TURN_HL, dt);
+    if (!this.fishing.charging && !start && Math.abs(angleDiff(this._turn.x, this._turnTo)) < 0.002 && Math.abs(this._turn.v) < 0.05) {
+      this._turn.x = this._turnTo; this._turnTo = null;   // arrived
+    }
+    p.heading = this._turn.x; p.object.rotation.y = p.heading;
   }
+
+  /** Where a cast goes: where the camera looks while charging (the body may still be turning there). */
+  get castYaw() { return this.fishing.charging ? this.rig.yaw : this.player.heading; }
 
   /** Fishing for one frame: shared by shore and boat. moving: the angler/boat is moving (reels in). */
   updateFishing(dt, moving, steer) {
@@ -198,18 +221,32 @@ export class ShoreMode {
       pressed = false; held = false;
     }
     p.fishingActive = fsh.busy || fsh.charging;
+    // Frame order (see fishing/FishRig.js): the rules, then the rod posed from the rig, then the line from
+    // this frame's tip. The rules still get the tip before the pose, as they always have.
     p.object.updateMatrixWorld(true);
     p.rodTip.getWorldPosition(this._tip);
-    this.fishing.update(dt, this.game.elapsed, {
+    const anyKey = !input.blocked && input.pressed.size > 0;
+    fsh.update(dt, this.game.elapsed, {
       tip: this._tip,
       origin: p.object.position,
-      yaw: p.heading,
+      yaw: this.castYaw,
       pressed,
       held,
       moving, // walking away gently reels the line in
       steer,
+      anyKey, // any key skips the fish-in-hand moment
+      lineLater: true,
     });
-    p.rod.reelSpin = fsh.reelSpin;
-    p.setRodPose(fsh.rodPitch, fsh.rodLoad, dt, fsh.rodSwing, fsh.rodTarget);
+    const rig = fsh.rig;
+    rig.dt = dt;
+    p.setRodPose(rig, dt);   // Player also still takes the older (pitch, load, dt, swing, target)
+    p.rodTip.getWorldPosition(this._freshTip);
+    fsh.updateLine(this._freshTip, dt, this.game.elapsed);
+    // the caught fish on the line, in hand and into the bag; the catch card waits for the fish-in-hand moment
+    fsh.swimmer.present?.(dt, this.game.elapsed, rig, {
+      hand: p.fishHand, angler: p.object, view: this.game.camera?.position, tip: this._freshTip, splash: fsh.splash, bobber: fsh.bobber,
+    });
+    this.game.hud.fishRig?.(rig);
+    this.rig.fishing?.(fsh.state !== 'idle' ? rig : null);   // the camera's fight framing and kicks
   }
 }
