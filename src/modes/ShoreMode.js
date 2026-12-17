@@ -257,6 +257,8 @@ export class ShoreMode {
       const inHand = fsh.swimmer.catchPhase === 'grab' || fsh.swimmer.catchPhase === 'hand';
       const up = springTo(this._floatUp, inHand ? FLOAT_UP_HAND : FLOAT_UP_LINE, FLOAT_UP_HL, dt);
       fsh.bobber.hookTo?.(fsh.swimmer.catchMouth?.(this._mouth) ?? null, up);
+      // in the fight the line runs on past the float down to the hooked fish's mouth (and follows it in a leap)
+      fsh.bobber.leadTo?.(fsh.swimmer.fightMouth?.(this._lead ||= new THREE.Vector3()) ?? null, fsh.swimmer.fwdW);
     });
     this.game.hud.fishRig?.(rig);
     this.rig.fishing?.(fsh.state !== 'idle' ? rig : null);   // the camera's fight framing and kicks

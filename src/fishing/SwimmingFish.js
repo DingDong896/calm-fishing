@@ -5,11 +5,16 @@ import { waveAt } from '../world/waves.js';
 import { waterState } from '../world/Water.js';
 import { fired } from './FishRig.js';
 import { fishSurface, fishSlap, fishFlap, fishDrip } from '../fx/FishFx.js';
-import { springTo } from '../core/motion.js';
+import { springTo, springAngleTo, springVec, springVecTo, spring } from '../core/motion.js';
+import { handover, handoverStep } from './Bobber.js';
 
 const DEPTH = -0.3;   // cruising depth under the surface
 const NEAR_FAR = 9, NEAR_CLOSE = 2.5; // on the line: metres out where it starts to show / shows clearly
 const WASH = new THREE.Color('#1f7a86'), DARK_WASH = new THREE.Color('#0b2a30');
+// on the line: the mouth follows the line's end on a spring (settled in about 0.25 s), the body turns about the mouth
+// (half-life 0.12 s) and is tilted nose up toward the float above it
+const MOUTH_HL = 0.05, TURN_HL = 0.12, NOSE_UP = 0.3;
+const LEAD_OUT = 0.3;  // on the line: the hook hangs this far out beyond the float (m), the fish below it
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 
 /**
@@ -25,6 +30,7 @@ export class SwimmingFish {
   constructor(scene) {
     this.root = new THREE.Group();
     this.root.visible = false;
+    this.root.rotation.order = 'YXZ';   // turn, then the nose up or down
     scene.add(this.root);
     this.state = 'hidden';
     this.pos = new THREE.Vector3();
@@ -39,6 +45,15 @@ export class SwimmingFish {
     this.delay = 0;
     this.submerged = true;
     this.near = 0;       // on the line: 0 far out .. 1 close in
+    // on the line the fish is placed from its mouth (where the hook and the line's end are) and the body hangs back
+    // from it, away from the pull
+    this._mouth = springVec(new THREE.Vector3());
+    this._turn = spring(0);
+    this._pitch = spring(0);
+    this._depth = spring(0);             // the depth it is dragged at, eased (it dives off when hooked)
+    this.mouthW = new THREE.Vector3();   // the mouth as drawn this frame (world)
+    this.fwdW = new THREE.Vector3(0, 0, 1);   // and the way the body points (world, unit)
+    this._wasFight = false;
     this.catch = null;   // the fish out of the water (CatchFish), made on first use
     // Two ways to show a fish under water, depending on how the sea is drawn (waterState.seeThrough):
     //  - the sea looks through the solid scene below it: the fish is simply a solid object down there
@@ -114,26 +129,42 @@ export class SwimmingFish {
 
   dart() { if (this.state === 'circle' || this.state === 'approach' || this.state === 'back') this._set('dart'); }
   lunge() { if (this.state !== 'hidden' && this.state !== 'flee') this._set('lunge'); }
-  fight() { this._set('fight'); this.near = 0; this.root.visible = true; } // dives off and fades, then shows again as it nears
+  fight() { // dives off and fades, then shows again as it nears
+    // the mouth carries on from where it is (on the bait), the body turning about it
+    const m = this._mouth;
+    m.x.set(this.pos.x + Math.sin(this.heading) * this.len * 0.5, this.pos.y, this.pos.z + Math.cos(this.heading) * this.len * 0.5);
+    m.v.set(0, 0, 0);
+    this._depth.x = m.x.y; this._depth.v = 0;
+    this._turn.x = this.heading; this._turn.v = 0;
+    this._pitch.x = this.root.rotation.x; this._pitch.v = 0;
+    this._set('fight'); this.near = 0; this.root.visible = true;
+  }
   flee() { if (this.state !== 'hidden') this._set('flee'); }
-  hide() { this.state = 'hidden'; this.root.visible = false; this.next = null; }
+  hide() { this._wasFight = this.state === 'fight'; this.state = 'hidden'; this.root.visible = false; this.next = null; }
+  /**
+   * Hooked (clamped on the bait at the bite, then on the line in the fight): where the hook is, the fish's mouth as
+   * drawn this frame (world, into out), else null.
+   */
+  fightMouth(out) { return this.state === 'fight' || this.state === 'biting' ? out.copy(this.mouthW) : null; }
   /** During a leap the jumping fish is drawn by the bobber instead. */
   setSubmerged(v) { this.submerged = v; }
 
   _set(s) { this.state = s; this.stateT = 0; }
 
-  update(dt, t, bait, origin) {
+  /** float (optional): where the float is drawn; on the line the fish hangs from the hook beyond it. */
+  update(dt, t, bait, origin, float = null) {
     if (this.next) {
       this.delay -= dt;
       if (this.delay <= 0 && this.state === 'hidden') this._spawn(bait, origin);
     }
     if (this.state === 'hidden') return;
+    this._wasFight = false;
     this.stateT += dt;
     if (this.solid !== (waterState.seeThrough || !!waterState.under)) this._useModel(this.fish, this.sizeCm); // the Water setting changed, or the camera went under
 
     const tg = this._tg;
     const mouthOff = this.len * 0.48;
-    let speed = 0.8, turn = 3, swim = 1, freq = 9, y = DEPTH;
+    let speed = 0.8, turn = 3, swim = 1, freq = 9, y = DEPTH, placed = false, pitch = 0;
 
     switch (this.state) {
       case 'approach':
@@ -169,21 +200,32 @@ export class SwimmingFish {
         this.heading += Math.sin(t * 22) * dt * 3;
         speed = 0; swim = 2.2; freq = 22; y = DEPTH + 0.2;
         break;
-      case 'fight': { // on the line: towed in by the mouth, deep and dim far out, a clearer shape as it nears
+      case 'fight': { // on the line: pulled by the hook in its mouth, deep and dim far out, a clearer shape as it nears
         const dist = Math.hypot(bait.x - origin.x, bait.z - origin.z);
         const n = THREE.MathUtils.smoothstep(NEAR_FAR - dist, 0, NEAR_FAR - NEAR_CLOSE);
         this.near += (n - this.near) * Math.min(1, dt * 3);
-        const away = Math.atan2(bait.x - origin.x, bait.z - origin.z);
-        // far out it pulls away from the angler; close in it is turned round and towed in head first
-        const turnK = THREE.MathUtils.smoothstep(this.near, 0.35, 0.9);
-        const want = away + this.orbitDir * Math.PI * turnK + Math.sin(t * 2.3) * (0.5 - 0.3 * turnK);
-        this.heading += wrap(want - this.heading) * Math.min(1, dt * 6);
-        // the mouth stays on the line's end
-        tg.set(bait.x - Math.sin(this.heading) * mouthOff, DEPTH, bait.z - Math.cos(this.heading) * mouthOff);
-        this.pos.lerp(tg, Math.min(1, dt * 8));
-        speed = 0; swim = 2 - 0.6 * turnK; freq = 18;
-        y = Math.max(DEPTH - 0.05 - (1 - this.near) * 0.85, heightAt(this.pos.x, this.pos.z) + this.len * 0.35);
-        y = Math.min(y, DEPTH + 0.15 * this.near);
+        // the mouth is on the line's end: below and just beyond the float (the line runs from the rod through the
+        // float down to it), or below the rules' spot when there is no float
+        const fx = float ? float.x : bait.x, fz = float ? float.z : bait.z;
+        let ax = fx - origin.x, az = fz - origin.z;
+        const al = Math.hypot(ax, az) || 1; ax /= al; az /= al;
+        const hx = fx + ax * LEAD_OUT, hz = fz + az * LEAD_OUT;
+        // deep far out; the line draws it up toward the surface as it comes in (clear of the bottom)
+        let my = -1.0 + 0.85 * this.near;
+        my = Math.min(-0.12, Math.max(my, heightAt(hx, hz) + this.len * 0.45)) + Math.sin(t * 1.4) * 0.03;
+        my = springTo(this._depth, my, 0.12, dt);   // (two springs in a row: the dive starts gently, no kick on the hook)
+        const M = springVecTo(this._mouth, _sv.set(hx, my, hz), MOUTH_HL, dt);
+        // the line pulls it toward the float and the rod: its body trails back from the mouth, away from the pull,
+        // swaying and twisting as it fights, a little tail down
+        const toward = Math.atan2(origin.x - M.x, origin.z - M.z);
+        const sway = Math.sin(t * 2.3) * (0.55 - 0.25 * this.near) + Math.sin(t * 5.3 + 1) * 0.12;
+        this.heading = springAngleTo(this._turn, toward + sway, TURN_HL, dt);
+        pitch = springTo(this._pitch, -NOSE_UP * (0.4 + 0.6 * this.near), 0.15, dt);
+        // the body from the mouth back along the fish
+        const cp = Math.cos(pitch), hl = this.len * 0.5;
+        this.pos.set(M.x - Math.sin(this.heading) * cp * hl, M.y + Math.sin(pitch) * hl, M.z - Math.cos(this.heading) * cp * hl);
+        placed = true;
+        speed = 0; swim = 1.8 - 0.4 * this.near; freq = 18;
         this.alpha += (Math.pow(this.near, 1.3) - this.alpha) * Math.min(1, dt * 3);
         break;
       }
@@ -206,15 +248,22 @@ export class SwimmingFish {
       else { this.pos.x += Math.sin(this.heading) * speed * dt; this.pos.z += Math.cos(this.heading) * speed * dt; }
     }
     // big fish cruise lower, so their back fin stays under water; they come up for the bait
-    if (y <= DEPTH && this.state !== 'fight') {
-      const low = Math.min(DEPTH, 0.08 - this.len * 0.55);
-      y += Math.max(low, Math.min(DEPTH, heightAt(this.pos.x, this.pos.z) + this.len * 0.3)) - DEPTH;
+    if (!placed) {
+      if (y <= DEPTH) {
+        const low = Math.min(DEPTH, 0.08 - this.len * 0.55);
+        y += Math.max(low, Math.min(DEPTH, heightAt(this.pos.x, this.pos.z) + this.len * 0.3)) - DEPTH;
+      }
+      this.pos.y += (y + Math.sin(t * 1.4) * 0.03 - this.pos.y) * Math.min(1, dt * 4);
     }
-    this.pos.y += (y + Math.sin(t * 1.4) * 0.03 - this.pos.y) * Math.min(1, dt * 4);
 
     this.root.position.copy(this.pos);
-    this.root.position.y += waveAt(this.pos.x, this.pos.z, t); // keep the same depth as the swell passes over
-    this.root.rotation.set(0, this.heading, 0);
+    // keep the same depth as the swell passes over (on the line: the swell at the mouth, so the mouth stays on the line)
+    const wx = placed ? this._mouth.x.x : this.pos.x, wz = placed ? this._mouth.x.z : this.pos.z;
+    this.root.position.y += waveAt(wx, wz, t);
+    this.root.rotation.set(pitch, this.heading, 0);
+    // the mouth and the body's direction as drawn (the line ends at the mouth: see fightMouth)
+    this.fwdW.set(Math.sin(this.heading) * Math.cos(pitch), -Math.sin(pitch), Math.cos(this.heading) * Math.cos(pitch));
+    this.mouthW.copy(this.root.position).addScaledVector(this.fwdW, this.len * 0.5);
     this.root.visible = this.submerged;
     const a = Math.max(0, Math.min(1, this.alpha));
     animateFish(this.model, t, swim, freq);
@@ -247,8 +296,11 @@ export class SwimmingFish {
         || rig.state === 'lift' || rig.state === 'present')) {
       const fish = rig.fish || this.fish;
       const size = rig.sizeCm ?? rig.size ?? (this.fish === fish ? this.sizeCm : null) ?? (fish.size ? (fish.size[0] + fish.size[1]) / 2 : 40);
-      // carry on from the swimming fish's own pose, so it doesn't jump
-      const from = this.state === 'fight' && this.root.visible ? this.heading : null;
+      // carry on from where the hook was drawn last frame (the swimming or leaping fish's mouth: the line's end) at
+      // its own speed, the body hanging back the way the swimming fish lay, so neither the fish nor the line jumps
+      const fight = this.state === 'fight' || this._wasFight, b = ctx.bobber;
+      const from = b?.mouthValid ? { mouth: b.mouthPos, vel: b.mouthVel, fwd: fight ? this.fwdW : null }
+        : fight ? { mouth: this.mouthW, vel: null, fwd: this.fwdW } : null;
       c.begin(fish, size, rig, ctx, from);
       if (this.state !== 'hidden') { this.state = 'hidden'; this.root.visible = false; }
     }
@@ -288,9 +340,10 @@ const SWING_DAMP = 2.1;               // 1/s: about two swings, then it hangs
 const GRAB_T = 0.35, BAG_T = 0.45, FADE_T = 0.3;
 const HOLD_AT = 0.22;                 // in the hand: held this far (model lengths) behind the middle, head up
 const GRAB_FROM = 0.45;               // lift progress at which the fish starts to come into the off hand
+const SURF_T = 0.35;                  // coming out of the water: the mouth eases from the hook's last place onto the lift's path
 const FLANK = 0.8;                    // in hand: how far it is turned in the fist to show its side to the view
 const UP = new THREE.Vector3(0, 1, 0);
-const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3(), _sv = new THREE.Vector3();
 const _x = new THREE.Vector3(), _y = new THREE.Vector3(), _u = new THREE.Vector3(), _w = new THREE.Vector3();
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
 const _z = new THREE.Vector3(0, 0, 1), _xAxis = new THREE.Vector3(1, 0, 0);
@@ -320,6 +373,8 @@ class CatchFish {
     this.k = 0;
     this.len = 0.5;
     this.P = new THREE.Vector3();   // the mouth, on the line's end
+    this._ph = handover();          // ... handed over from the fish in the water (position and speed), see begin()
+    this._phNew = false;
     this.T = new THREE.Vector3();   // the tail
     this.Tp = new THREE.Vector3();  // the tail last frame (verlet)
     this.pos = new THREE.Vector3(); // drawn pose: the hold point, the orientation, the model's offset along it
@@ -337,7 +392,11 @@ class CatchFish {
 
   _rand() { this.seed = (this.seed * 16807) % 2147483647; return this.seed / 2147483647; }
 
-  begin(fish, sizeCm, rig, ctx, heading) {
+  /**
+   * from: { mouth, vel, fwd } the hook as last drawn (the fish in the water), its velocity (m/s, or null) and the way
+   * the body pointed (or null: it hangs straight down), or null to start on the line's end as it is.
+   */
+  begin(fish, sizeCm, rig, ctx, from) {
     let m = this.models.get(fish.id);
     if (!m) { m = createFishModel(fish, { hashed: true }); this.models.set(fish.id, m); this.root.add(m); }
     for (const o of this.models.values()) o.visible = o === m;
@@ -347,9 +406,20 @@ class CatchFish {
     // in the hand it shows its true size (in the water and on the line small fish are drawn a bit bigger)
     this.handScale = Math.min(1, Math.max(0.2, sizeCm / 100) / this.len);
     this.seed = 1 + ((sizeCm * 7919 + fish.id.length * 104729) % 2147483646);
-    this._pivot(rig, ctx, this.P);
+    const h = this._ph;
+    if (from?.mouth) {
+      h.ready = true; h.phase = 'none';
+      h.pos.copy(from.mouth); h.prev.copy(from.mouth);
+      if (from.vel) h.vel.copy(from.vel); else h.vel.set(0, 0, 0);
+      this.P.copy(from.mouth);
+      this._phNew = true;
+    } else {
+      h.ready = false; h.phase = 'none'; h.vel.set(0, 0, 0);
+      this._pivot(rig, ctx, this.P);
+      this._phNew = false;
+    }
     const L = this.len * 0.95;
-    if (heading != null) this.T.set(this.P.x - Math.sin(heading) * L, this.P.y, this.P.z - Math.cos(heading) * L);
+    if (from?.fwd) this.T.copy(this.P).addScaledVector(from.fwd, -L);
     else this.T.set(this.P.x, this.P.y - L, this.P.z);
     this.Tp.copy(this.T);
     this.phase = 'line'; this.k = 0; this.age = 0; this.w = 0; this.flank = 0; this.turn.x = null; this.keep.on = false;
@@ -372,6 +442,11 @@ class CatchFish {
       else if (away) this._end('fade');
     } else if ((this.phase === 'grab' || this.phase === 'hand') && (ended || away)) this._end('bag');
 
+    // the mouth on the line's end this frame (handed over from the fish in the water at the start)
+    if (this.phase === 'line' || this.phase === 'grab' || this.phase === 'fade') {
+      handoverStep(this._ph, this._pivot(rig, ctx, this.P), dt, this._phNew, SURF_T);
+      this._phNew = false;
+    }
     let scale = 1, alpha = 1, tail = 0.4, freq = 15;
     switch (this.phase) {
       case 'line': {
@@ -518,7 +593,7 @@ class CatchFish {
 
   /** Steps the pendulum (tail around the mouth) and leaves the line pose's orientation in _q. Returns true while at the surface. */
   _swing(dt, t, rig, ctx) {
-    const P = this._pivot(rig, ctx, this.P), T = this.T, Tp = this.Tp;
+    const P = this.P, T = this.T, Tp = this.Tp;
     const L = this.len * 0.95;
     const h = Math.min(dt, 1 / 20);
     const damp = Math.exp(-SWING_DAMP * h);

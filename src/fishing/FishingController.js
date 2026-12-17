@@ -382,7 +382,7 @@ export class FishingController {
     this.tip.copy(tip);
     // with the rig the float moves itself (a real cast flight, drag, dunks); `pos` is where the rules put it
     this.bobber.update(t, dt, this.pos, this.dip, this.tip, this.tension, this.rig);
-    this.swimmer.update(dt, t, this.pos, this.origin);
+    this.swimmer.update(dt, t, this.pos, this.origin, this.bobber.group?.position);   // (on the line it hangs from the hook below the float)
     // beforeLine: the caller's last word before the line is drawn (the caught fish out of the water, so the
     // line can end at its mouth: see ShoreMode.updateFishing and Bobber.hookTo)
     beforeLine?.();

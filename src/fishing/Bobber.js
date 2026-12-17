@@ -13,6 +13,8 @@ const FLOAT_UP = 0.45;         // with the fish out of the water (hookTo) the fl
 const HOOK_ON_T = 0.3;         // time (s) the line's end takes to move onto the fish's mouth
 const HOOK_OFF_T = 0.45;       // and back onto the float (the fish flies into the bag: more speed to take out)
 const _v = new THREE.Vector3(), _w = new THREE.Vector3(), _c = new THREE.Vector3(), _sd = new THREE.Vector3();
+const _j = new THREE.Vector3(), _jd = new THREE.Vector3(), _UPY = new THREE.Vector3(0, 1, 0);
+const LEAP_UP = 1.2;           // a leap in the fight: how high the mouth arcs over the line between where it left and where it went back in (m)
 const STATE = { charging: 'charge', casting: 'cast', waiting: 'wait' };
 const has = (rig, e) => !!rig.events && rig.events.includes(e);
 const surf = (x, z, t) => WATER_LEVEL + waveAt(x, z, t);
@@ -25,7 +27,7 @@ const _wind = { x: 0, z: 0 };
  * or speed: on a change it coasts on for one frame with its own velocity (that gives the new target's velocity),
  * then the gap and the difference in velocity ease out together over time T (quintic, no kick at either end).
  */
-function handover() {
+export function handover() {
   return {
     pos: new THREE.Vector3(), vel: new THREE.Vector3(), prev: new THREE.Vector3(),   // as drawn; the target last frame
     o: new THREE.Vector3(), ov: new THREE.Vector3(), age: 0, T: 1, phase: 'none', ready: false,
@@ -33,7 +35,7 @@ function handover() {
 }
 function handoverReset(h) { h.ready = false; h.phase = 'none'; h.vel.set(0, 0, 0); }
 /** handoverStep(h, target, dt, changed, T): writes where the point is drawn this frame into target. */
-function handoverStep(h, target, dt, changed, T) {
+export function handoverStep(h, target, dt, changed, T) {
   if (!h.ready || dt <= 0) {
     if (!h.ready) { h.pos.copy(target); h.prev.copy(target); h.vel.set(0, 0, 0); h.ready = true; }
     return target;
@@ -113,6 +115,13 @@ export class Bobber {
     lg.setAttribute('position', new THREE.BufferAttribute(this.linePositions, 3));
     this.line = new THREE.Line(lg, new THREE.LineBasicMaterial({ color: '#f2f2f2', transparent: true, opacity: 0.8 }));
     this.line.frustumCulled = false;
+    // the last bit of line, from where the main line ends (the float in the fight) to the hook in the fish's mouth
+    this.leaderPositions = new Float32Array(6);
+    const ldg = new THREE.BufferGeometry();
+    ldg.setAttribute('position', new THREE.BufferAttribute(this.leaderPositions, 3));
+    this.leader = new THREE.Line(ldg, this.line.material);
+    this.leader.frustumCulled = false;
+    this.leader.visible = false;
 
     // the hooked fish hangs under the float, head up
     // pivot sits at the hook; the model hangs below it, nose up
@@ -140,7 +149,7 @@ export class Bobber {
     this._alertT = 0;
 
     this.group.visible = this.line.visible = false;
-    scene.add(this.group, this.line);
+    scene.add(this.group, this.line, this.leader);
 
     this._ripple = 0;
 
@@ -174,6 +183,22 @@ export class Bobber {
     this._floatH = handover();          // the float as drawn while the line ends at the hook point, and back
     this._end = new THREE.Vector3();
     this._up = FLOAT_UP; this._upWant = FLOAT_UP;
+    this._lead = new THREE.Vector3();   // leadTo(): the hooked fish's mouth in the water (fight), below the float
+    this._leadOn = false;
+    this._leadFwd = new THREE.Vector3(0, 0, 1);
+    this._leap = { on: false, from: new THREE.Vector3(), fwd: new THREE.Vector3(), v: new THREE.Vector3(), age: 0 };
+    // where the line ended at the hook last frame (the fish's mouth) and how fast it moved: the caught fish takes
+    // over from there (SwimmingFish.present)
+    this.mouthPos = new THREE.Vector3(); this.mouthVel = new THREE.Vector3(); this.mouthValid = false;
+  }
+
+  /**
+   * leadTo(point | null, fwd), each frame before updateLine(): in the fight, the hooked fish's mouth under the water
+   * (fwd: the way its body points, unit). The line then runs on past the float down to it, and a leap (fishJump)
+   * arcs out of the water from there and back in to it. Lasts one frame.
+   */
+  leadTo(p, fwd = null) {
+    if (p) { this._lead.copy(p); this._leadOn = true; if (fwd) this._leadFwd.copy(fwd); } else this._leadOn = false;
   }
 
   /**
@@ -217,6 +242,7 @@ export class Bobber {
 
   showFish(v) { this.fish.visible = v; }
 
+
   setLine(line) {
     this.line.material.color.set(line.color);
     this.line.material.opacity = line.opacity;
@@ -227,14 +253,41 @@ export class Bobber {
   /** k: 0..1 through a leap (arcs up and flips), or null to put the fish back on the hook. */
   fishJump(k) {
     this.jumping = k != null;
+    this._jumpK = k ?? 0;
     if (k == null) { this.fish.position.set(0, -0.12, 0); this.fish.rotation.set(0, 0, 0); return; }
-    this.fish.position.set((k - 0.5) * 1.4, -0.12 + 0.2 + Math.sin(k * Math.PI) * 1.3, 0);
-    this.fish.rotation.set(0, 0, (0.5 - k) * 2.6);
+    if (!this._leadLast && !this._leap.on) {
+      // no hooked fish given (leadTo): the old leap beside the float
+      this.fish.position.set((k - 0.5) * 1.4, -0.12 + 0.2 + Math.sin(k * Math.PI) * 1.3, 0);
+      this.fish.rotation.set(0, 0, (0.5 - k) * 2.6);
+    }
+  }
+
+  /**
+   * In a leap (with leadTo): the mouth arcs up from where the hook was when it left the water and comes down onto the
+   * fish under the water as it is now (lead), so it leaves and rejoins the swimming fish without a jump; the body
+   * follows the arc nose first (level as it leaves and goes back in). The fish's pivot is its mouth (the hook).
+   */
+  _placeLeap(k) {
+    const L = this._leap, s = k * k * (3 - 2 * k), ds = 6 * k * (1 - k);
+    // it leaves at the speed the fish was swimming (that speed dies out over about 0.2 s), easing onto the fish as it is now
+    const drift = 0.2 * (1 - Math.exp(-L.age / 0.2));
+    _j.copy(L.from).addScaledVector(L.v, drift).lerp(this._lead, s);
+    // (sin^1.5: it bursts up out of the water within a few frames rather than in one)
+    const sk = Math.sin(k * Math.PI);
+    _j.y += Math.pow(sk, 1.5) * LEAP_UP;
+    // the way it is going: up (or down) the arc, along the swim when it leaves and goes back in
+    const ramp = Math.min(1, k / 0.15, (1 - k) / 0.15), r = ramp * ramp * (3 - 2 * ramp);
+    _jd.copy(L.from).addScaledVector(L.v, drift).sub(this._lead).multiplyScalar(-ds).addScaledVector(L.v, 0.6 * (1 - s));
+    _jd.y += 1.5 * Math.sqrt(Math.max(0, sk)) * Math.cos(k * Math.PI) * Math.PI * LEAP_UP * r;
+    _jd.addScaledVector(L.fwd, 1.2);
+    if (_jd.lengthSq() < 1e-8) _jd.copy(L.fwd);
+    this.fish.position.subVectors(_j, this.group.position);
+    this.fish.quaternion.setFromUnitVectors(_UPY, _jd.normalize());
   }
 
   show(v) {
     if (v && !this.group.visible) { this.rope.ready = false; this._extra = 0; } // a new cast: the line starts at the tip
-    if (!v) { this._mode = 'off'; this._fly.pending = false; this.lineEntryActive = false; }
+    if (!v) { this._mode = 'off'; this._fly.pending = false; this.lineEntryActive = false; this.leader.visible = false; this.mouthValid = false; }
     this.group.visible = this.line.visible = v;
   }
 
@@ -290,17 +343,19 @@ export class Bobber {
    */
   updateLine(t, dt, tip) {
     this._lineExternal = true;
-    const on = this._hookOn;
-    this._hookOn = false;
+    const on = this._hookOn, lead = this._leadOn;
+    this._hookOn = false; this._leadOn = false; this._leadLast = lead;
     if (!this.line.visible) {
       this._wasOn = false; handoverReset(this._endH); handoverReset(this._floatH);
+      this.leader.visible = false; this.mouthValid = false; this._leap.on = false;
       return;
     }
     const gp = this.group.position;
     const changed = on !== this._wasOn;
     this._wasOn = on;
-    // the line ends at the fish's mouth, or at the float; a change moves it over from where it is drawn, at its
-    // own speed (see handover)
+    // the main line ends at the fish's mouth, or at the float; a change moves it over from where it is drawn, at its
+    // own speed (see handover). Until it is there the rest of the line (the leader) runs on from it to the mouth, so
+    // the line always ends at the hook
     const T = on ? HOOK_ON_T : HOOK_OFF_T;
     const end = handoverStep(this._endH, this._end.copy(on ? this._hook : gp), dt, changed, T);
     // the float sits up the line from the mouth, toward the tip (or where it is driven); handed over the same way
@@ -314,7 +369,42 @@ export class Bobber {
     const moved = on || changed || this._floatH.phase !== 'none';
     gp.copy(handoverStep(this._floatH, _c, dt, changed, T));
     if (moved) this.ring.position.y = surf(gp.x, gp.z, t) - gp.y + 0.01;
+    // the hook: the caught fish's mouth out of the water, or in the fight the fish's mouth under it (or leaping)
+    let hook = null;
+    if (on) hook = this._hook;
+    else if (lead) {
+      const L = this._leap;
+      if (this.jumping && this.fish.visible) {
+        if (!L.on) {
+          // leaves the water where the hook was last frame, heading the way the fish swam
+          L.on = true;
+          L.from.copy(this.mouthValid ? this.mouthPos : this._lead);
+          if (this.mouthValid) L.v.copy(this.mouthVel); else L.v.set(0, 0, 0);
+          L.age = dt;
+          L.fwd.copy(this._leadFwd); L.fwd.y = 0;
+          if (L.fwd.lengthSq() < 1e-6) L.fwd.set(0, 0, 1);
+          L.fwd.normalize();
+        } else L.age += dt;
+        this._placeLeap(this._jumpK);
+        hook = this.fish.getWorldPosition(_w);
+      } else {
+        L.on = false;
+        hook = this._lead;
+      }
+    } else this._leap.on = false;
     this._updateLine(t, dt, tip, end, this._tension, this._ride);
+    const ld = this.leader;
+    if (hook && end.distanceToSquared(hook) > 1e-6) {
+      const P = this.leaderPositions;
+      P[0] = end.x; P[1] = end.y; P[2] = end.z; P[3] = hook.x; P[4] = hook.y; P[5] = hook.z;
+      ld.geometry.attributes.position.needsUpdate = true;
+      ld.visible = true;
+    } else ld.visible = false;
+    if (hook) {
+      if (this.mouthValid && dt > 0) this.mouthVel.subVectors(hook, this.mouthPos).divideScalar(dt);
+      else this.mouthVel.set(0, 0, 0);
+      this.mouthPos.copy(hook); this.mouthValid = true;
+    } else this.mouthValid = false;
   }
 
   // ------------------------------------------------------------------------------ rig-driven float
