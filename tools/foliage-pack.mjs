@@ -3,6 +3,7 @@
  *
  *   node tools/foliage-pack.mjs layers    1) the 8 texture layers (leaf sheets + bark)
  *   node tools/foliage-pack.mjs final     2) after treelab.py: the far pictures and the tree models
+ *   node tools/foliage-pack.mjs far          the far pictures only
  *
  *   node tools/foliage-pack.mjs rocks     after rocklab.py: rock sheet, moss and rock models
  *   node tools/foliage-pack.mjs walls     masonry and roof tiles of the lighthouse
@@ -27,10 +28,11 @@ mkdirSync(out, { recursive: true });
 const S = 1024;
 const LEAVES = ['leaf0', 'leaf1', 'leaf2', 'leaf3'];
 // bark: [source, crop height / width, brightness, saturation]
+// all four land near sRGB 95-110 on average, like real bark (pine grey-brown, cherry reddish grey-brown)
 const BARK = [
   ['japanese_camphor_bark', 1, 0.66, 0.5],
-  ['pine_bark', 1, 0.62, 0.5],
-  ['sakura_bark', 1, 0.55, 0.5],
+  ['pine_bark', 1, 1.0, 0.62],
+  ['sakura_bark', 1, 0.9, 0.72],
   ['palm_tree_bark', 2, 0.72, 0.85],
 ];
 const size = (f) => `${path.basename(f)} ${(statSync(f).size / 1024).toFixed(0)} KB`;
@@ -67,9 +69,14 @@ async function layers() {
 }
 
 async function final() {
+  await far();
+  packModel('trees');
+}
+
+/** Only the far pictures (after a bark or leaf change: treelab.py rerenders them from the layer files). */
+async function far() {
   const c = path.join(work, 'far_col.png'), m = path.join(work, 'far_nrm.png');
   await ship(await sharp(c).removeAlpha().sharpen({ sigma: 1.6, m1: 2.5, m2: 4 }).png().toBuffer(), await sharp(m).removeAlpha().png().toBuffer(), 'far', 80, 0, 76);
-  packModel('trees');
 }
 
 /** Quantize and compress one model file. */
@@ -127,5 +134,5 @@ async function walls() {
   await save(sharp(t('roof_09', 'nor_gl', 'png')).removeAlpha().resize(512, 512).jpeg({ quality: 88, chromaSubsampling: '4:4:4', mozjpeg: true }), 'roof_n.jpg');
 }
 
-const steps = { layers, final, rocks, walls };
+const steps = { layers, final, far, rocks, walls };
 for (const a of process.argv.slice(2)) await steps[a]();
