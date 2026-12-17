@@ -89,11 +89,12 @@ const UNWIND = { within: 0.6 * Math.PI, step: 0.08 };
 /**
  * A rod arm's elbow (reach's face.swivel, see _solveArm): drawn toward where the forearm runs on straight back from the
  * fist only as far as that place is off the shoulder-wrist line (from .. to: its distance off it over the forearm's
- * length, eased in between), and turned round that line from the pole's way (down, out and back) by at most free (rad);
- * past that the turn eases back to the pole's, all the way at the far side (so the elbow never goes up and in across
- * the chest: there the forearm's roll has no steady way to go; held that far round, the wrist bends instead).
+ * length, eased in between), and turned round that line from the pole's way (down, out and back) up to free (rad); past
+ * that more and more slowly up to most, so the elbow never goes up and in across the chest (held that far round, the wrist
+ * bends instead), nor drops back as the way wanted passes the far side (it is followed on from last frame's, wound round
+ * up to wind either way, not across the far side). A number for swivel is the most the elbow's turn changes (rad/s).
  */
-const SWIVEL = { from: 0.15, to: 0.4, free: 1.8 };
+const SWIVEL = { from: 0.15, to: 0.4, free: 1.8, most: 2.4, wind: 1.5 * Math.PI };
 /**
  * The way a swivel arm's elbow hinges (aimArm) follows the arm's own bend once that is bent past from (its sine), by
  * up to ease a step (all of it from to on): the clips' small and changing bends never swing the upper arm's roll round.
@@ -175,6 +176,9 @@ export class RealAngler {
     this._hands = {};
     this._restHand = {};       // the hand bones' rest turn on the forearm (the wrist straight): see _solveArm's twist
     this._unwind = {};         // per side and pose: true while a wound-round forearm unwinds (_solveArm's twist)
+    this._swivelAt = {};       // per side and pose: the swivel elbow's last wanted way round from the pole (rad, _solveArm)
+    this._swivelPhi = {};      // ... and the last turn it was given (rad)
+    this._dt = 1 / 60;         // the last animate()'s step (s)
     this._twistAt = {};        // per side and pose (reach's face.pose): the hand's last wanted roll on the forearm (rad)
     this._hinge = {};          // per side: the way the elbow bends, in the upper arm's own space (aimArm)
     for (const s of ['Left', 'Right']) {
@@ -372,6 +376,7 @@ export class RealAngler {
 
   /** speed: ground speed in m/s (0 = standing). */
   animate(dt, speed = 0) {
+    if (dt > 0) this._dt = Math.min(dt, 0.1);
     let want;
     if (this.seated) want = this.steering ? 'sit_tiller' : 'sit';
     else want = speed > RUN_FROM ? 'run' : speed > 0.2 ? 'walk' : 'idle';
@@ -595,7 +600,7 @@ export class RealAngler {
    * once a frame (the roll is followed from the last frame's pose of the same name). A rod hand's face also carries
    * axis, the held thing's way in the grip bone's space (default its +y; rodFrame's axis for the diagonal rod grip),
    * and fore, the hand-space way the forearm runs from the elbow for that elbow pull (default straight on), and swivel
-   * (true for the rod arm): that pull kept to a steady elbow, down and out (SWIVEL).
+   * (true, or the most its turn changes in rad/s, for the rod arm): that pull kept to a steady elbow, down and out (SWIVEL).
    * Call after animate() each frame; the next animate() restores the clip pose.
    */
   reach(targets = {}) {
@@ -610,7 +615,7 @@ export class RealAngler {
       if (face) _F.copy(face.dir).transformDirection(this.root.matrixWorld);
       this._solveArm(side, _T.copy(t).applyMatrix4(this.root.matrixWorld), _P,
         dir ? _dir.copy(dir).transformDirection(this.root.matrixWorld) : null,   // own vector: _d is scratch below
-        face ? face.local : null, face?.elbow ?? 0, face?.twist ?? 0, side + (face?.pose ?? ''), face?.axis, face?.fore, !!face?.swivel);
+        face ? face.local : null, face?.elbow ?? 0, face?.twist ?? 0, side + (face?.pose ?? ''), face?.axis, face?.fore, face?.swivel ?? false);
     }
   }
 
@@ -637,6 +642,7 @@ export class RealAngler {
         }
       }
     }
+    let phiOut;   // (swivel: the elbow's turn from the pole this frame, kept for the next)
     for (let it = 0; it < (dir ? 2 : 3); it++) {
       up.getWorldPosition(_S); lo.getWorldPosition(_E); hand.getWorldPosition(_W); grip.getWorldPosition(_G);
       const a = _S.distanceTo(_E), b = _E.distanceTo(_W);
@@ -657,8 +663,8 @@ export class RealAngler {
           // (swivel, the rod arm: the elbow is turned round the shoulder-wrist line from the pole's way by the turn the
           // pull above gives, worked out as a turn: that way followed only as far as it is clear of the line (its
           // distance off it over the forearm, SWIVEL.from .. to), and its own turn from the pole's followed up to
-          // SWIVEL.free, past that eased back to none at the far side: the elbow stays down and out, never swings up
-          // and over, nor round in a frame as that way passes the line or the far side)
+          // SWIVEL.free, past that more and more slowly up to SWIVEL.most, and no faster than swivel (rad/s) if a number: the
+          // elbow never swings up and over, nor round in a frame as that way passes the line or the far side)
           const pl = _c.copy(pole).addScaledVector(_d, -pole.dot(_d)).length(), la = _a.length();
           const w = elbow * THREE.MathUtils.smoothstep(la / b, SWIVEL.from, SWIVEL.to);
           if (pl > 1e-6) {
@@ -667,10 +673,22 @@ export class RealAngler {
             if (w > 0) {
               _a.divideScalar(la);
               let g = Math.atan2(_d.dot(_S2.crossVectors(_c, _a)), _c.dot(_a));
+              // (taken on from last frame's way round, not across the far side; followed up to free, past that more and
+              // more slowly up to most: held round there, the wrist takes what is left instead of the elbow dropping back)
+              const last = this._swivelAt[track];
+              if (last !== undefined) g += 2 * Math.PI * Math.round((last - g) / (2 * Math.PI));
+              g = THREE.MathUtils.clamp(g, -SWIVEL.wind, SWIVEL.wind);
+              this._swivelAt[track] = g;
               const ag = Math.abs(g);
-              if (ag > SWIVEL.free) g = Math.sign(g) * SWIVEL.free * (Math.PI - ag) / (Math.PI - SWIVEL.free);
+              if (ag > SWIVEL.free) g = Math.sign(g) * (SWIVEL.free + (SWIVEL.most - SWIVEL.free) * Math.tanh((ag - SWIVEL.free) / (SWIVEL.most - SWIVEL.free)));
               phi = Math.atan2(w * Math.sin(g), (1 - w) * pl + w * Math.cos(g));   // (as the pole and that way mixed by w)
+            } else this._swivelAt[track] = undefined;
+            const was = this._swivelPhi[track];
+            if (was !== undefined) {
+              const step = (swivel === true ? Infinity : swivel) * this._dt, dp = Math.atan2(Math.sin(phi - was), Math.cos(phi - was));
+              if (Math.abs(dp) > step) phi = was + Math.sign(dp) * step;
             }
+            phiOut = phi;
             _b.copy(_c).applyAxisAngle(_d, phi);
           }
         }
@@ -692,6 +710,7 @@ export class RealAngler {
         hand.updateMatrixWorld(true);
       }
     }
+    if (swivel) this._swivelPhi[track] = phiOut;
     // the hand's roll about the forearm is shared with the forearm itself (it turns along its length, as the two
     // forearm bones do), so the wrist never twists further than a wrist can (twist: the forearm's share)
     if (Qh && twist > 0) {

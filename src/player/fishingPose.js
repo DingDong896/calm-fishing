@@ -12,6 +12,8 @@
  *   crank            reel handle turns so far (1 = one turn; LINE_PER_TURN metres of line each)
  *   pitch            torso lean, rad: + leans back
  *   yaw              torso twist, rad: + turns the chest toward the angler's own left
+ *   steerYaw         the part of yaw that is the chest turned with the rod swung out in the fight (Player turns the
+ *                    rod hold round with it)
  *   roll             torso side lean, rad: + leans toward the angler's own left
  *   headPitch        rad, + looks down;   headYaw  rad, + toward the angler's own left
  *   offArm           0..1: the free arm swings out to balance (charge and cast); the hands IK may follow it
@@ -50,6 +52,12 @@ function castBody(t, out) {
   return out;
 }
 
+/**
+ * The fight: the chest turns toward the rod hand's side by this share of the rod's swing out to that side, at most `most`
+ * (rad), on a spring of w (rad/s); first person less (fp: its share and most), so the rod stays in view.
+ */
+const STEER_TURN = { share: 0.6, most: 0.45, fp: [0.35, 0.2], w: 12 };
+
 const FISHING = new Set(['charge', 'cast', 'wait', 'bite', 'fight', 'lift', 'present', 'landed', 'retrieve']);
 
 /**
@@ -77,7 +85,8 @@ export class FishingPose {
     this.active = false;
     this.rodSide = 1;          // +1: the rod hand is on the angler's left (+x), -1 on the right
     this.fp = false;           // first person: the lean is softened (the eye rides on the head)
-    this._s = { castW: S(), castT: S(), reelW: S(), pitch: S(), yaw: S(), roll: S(), hp: S(), hy: S(), off: S(), kick: S() };
+    this.steerYaw = 0;         // the share of yaw that is the chest turned with the rod swung out (the fight)
+    this._s = { castW: S(), castT: S(), reelW: S(), pitch: S(), yaw: S(), roll: S(), hp: S(), hy: S(), off: S(), kick: S(), turn: S() };
     this._state = 'idle';
     this._clock = 0;           // seconds of fishing, for breathing and sway
     this._cast = -1;           // seconds since the release; -1 = no cast under way
@@ -207,11 +216,20 @@ export class FishingPose {
       wP = 22;
     }
 
+    // the fight: the rod swung out to the rod hand's side (rig.swing) turns the chest with it, so the rod arm swings round
+    // with the rod (the hold turns with the chest: Player) instead of the wrist bending back or the fist sliding across
+    let turn = 0;
+    if (fighting) {
+      const [share, most] = this.fp ? STEER_TURN.fp : [STEER_TURN.share, STEER_TURN.most];
+      turn = this.rodSide * Math.min(most, share * Math.max(0, this.rodSide * (rig.swing ?? rig.rodSwing ?? 0)));
+    }
+    this.steerYaw = spring(s.turn, turn, STEER_TURN.w, dt);
+
     const soft = this.fp ? 0.55 : 1;   // first person: the eye rides on the head, so the lean is gentler
     spring(s.kick, 0, 9, dt);
     const cb = castBody(this.castT, this._cb || (this._cb = [0, 0]));   // follows the clip's own (smooth) time
     this.pitch = soft * (spring(s.pitch, pitch, wP, dt) + s.kick.x + this.castW * cb[0]);
-    this.yaw = soft * (spring(s.yaw, yaw, wY, dt) + this.castW * cb[1] * this.rodSide);
+    this.yaw = soft * (spring(s.yaw, yaw, wY, dt) + this.castW * cb[1] * this.rodSide) + this.steerYaw;
     this.roll = soft * spring(s.roll, roll, 7, dt);
     this.headPitch = spring(s.hp, hp, 6, dt);
     this.headYaw = spring(s.hy, hy, 5, dt);
@@ -222,7 +240,7 @@ export class FishingPose {
     else if (this._cast >= 0 && this._cast < T_FOLLOW) off = 1;
     this.offArm = clamp01(spring(s.off, off, off > s.off.x ? 12 : 7, dt));
 
-    const sum = Math.abs(this.castW) + this.reelW + Math.abs(this.pitch) + Math.abs(this.yaw) + Math.abs(this.roll)
+    const sum = Math.abs(this.castW) + this.reelW + Math.abs(this.pitch) + Math.abs(this.yaw) + Math.abs(this.roll) + Math.abs(s.turn.v)
       + Math.abs(this.headPitch) + Math.abs(this.headYaw) + this.offArm + Math.abs(s.pitch.v) + Math.abs(s.kick.v);
     this.active = state !== 'idle' || sum > 2e-4;
     return this;
