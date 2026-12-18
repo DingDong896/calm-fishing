@@ -256,12 +256,12 @@ export class Player {
     const sf = sk * ac;
     // third person: the wind-up brings the rod hand up toward the rod shoulder, so the rod goes back over it (seen
     // from behind it leans out over the shoulder instead of standing straight up), and the whip brings it down again
-    const cu = this._castUp() * (1 - fk);
+    const cu = this._castUp() * (1 - fk), cp = this._castPush() * (1 - fk);
     // steering (A/D in the fight): the rod sweeps low and out to that side (STEER), the fist a little lower
     const sa = this._steerSweep(rig, dt) * ac, sw2 = smooth01(Math.abs(sa)), sDir = Math.sign(sa);
-    _holdT.set(lerp(cx, K.x + SEAT_SHIFT[0] * sf, ac) + CAST_UP[0] * cu + nc * sw.x + STEER.hold[sDir > 0 ? 0 : 1][0] * sw2,
-      lerp(cy, K.y + SEAT_SHIFT[1] * sf, ac) + CAST_UP[1] * cu + nc * sw.y + STEER.hold[sDir > 0 ? 0 : 1][1] * sw2,
-      lerp(cz, K.z + SEAT_SHIFT[2] * sf, ac) + CAST_UP[2] * cu + nc * sw.z + STEER.hold[sDir > 0 ? 0 : 1][2] * sw2);
+    _holdT.set(lerp(cx, K.x + SEAT_SHIFT[0] * sf, ac) + CAST_UP[0] * cu + CAST_PUSH[0] * cp + nc * sw.x + STEER.hold[sDir > 0 ? 0 : 1][0] * sw2,
+      lerp(cy, K.y + SEAT_SHIFT[1] * sf, ac) + CAST_UP[1] * cu + CAST_PUSH[1] * cp + nc * sw.y + STEER.hold[sDir > 0 ? 0 : 1][1] * sw2,
+      lerp(cz, K.z + SEAT_SHIFT[2] * sf, ac) + CAST_UP[2] * cu + CAST_PUSH[2] * cp + nc * sw.z + STEER.hold[sDir > 0 ? 0 : 1][2] * sw2);
     // the hold goes with the chest: its twist (the steering turn included) about the spine, and its lean back raising the
     // hands a little, so the arms keep their shape as the body moves
     const P = this.real ? this.character.pose : null;
@@ -273,14 +273,17 @@ export class Player {
     const ck = nc * (1 - fk) * (1 - sk);
     const seatK = sk * THREE.MathUtils.clamp(K.s / KEY.ready.s, 0, 1);
     pitch += (K.p + SEAT_PITCH * seatK) * ac * (1 - fk) + CARRY_PITCH * ck; swing += (K.s + SEAT_SWING * seatK) * ac * (1 - fk) + CARRY_SWING * ck;
+    // the overhead cast: the rod right back over the rod shoulder in the wind-up, stopped out over the water (CAST_ROD)
+    if (rig) { const cr = this._castRod(rig, pitch, swing, dt); pitch = cr[0]; swing = cr[1]; } else this._castLift = this._castHeld = 0;
     // first person: the eye's own hold, from the eye (FP_HOLD): low and to the rod hand's side, the rod rising from there
     // up and away toward the middle of the view; the shadow and the water's mirror keep the third-person hold
     if (fk > 0.001) {
       this._fpHold(_holdF, ac);
+      _holdF.addScaledVector(_cfp.fromArray(CAST_FP_HOLD), this._castLift || 0);   // (the wind-up lifts the hands too)
       // (looking down at the water the rod comes down with the view, its tip out toward the water, so it never stands
       // up the middle of the view like a pole; the carried rod as well as the fishing hold, unless slung)
       const rl = smooth01(((this._fpPitch ?? 0.2) - FP_PITCH.lookFrom) / FP_PITCH.lookSpan), dn = FP_PITCH.down * rl;
-      pitch += fk * (THREE.MathUtils.clamp(pitch, FP_PITCH.most + dn, FP_PITCH.least + dn) - pitch);
+      pitch += fk * (THREE.MathUtils.clamp(pitch, FP_PITCH.most + dn - CAST_ROD.fpUp * (this._castLift || 0), FP_PITCH.least + dn) - pitch);
       swing += fk * (FP_PITCH.swing + FP_PITCH.across * rl);
       const fh = STEER.fpHold[sDir > 0 ? 0 : 1];
       _holdF.x += fh[0] * sw2; _holdF.y += fh[1] * sw2; _holdF.z += fh[2] * sw2;
@@ -299,7 +302,7 @@ export class Player {
     // the rod in front lies along the rod forearm: its tip turned in toward the other hand's side as far as it takes for
     // the butt to pass out beside the rod hand's hip instead of into the belly (third person, held up, not while
     // casting nor in a sweep, which keep their own way)
-    const bk = this.real ? ac * (1 - fk) * (1 - sw2) * (1 - st) * (rig && (rig.state === 'charge' || rig.state === 'cast') ? 0 : 1) : 0;
+    const bk = this.real ? ac * (1 - fk) * (1 - sw2) * (1 - st) * (1 - (this._castHeld || 0)) : 0;
     if (bk > 0.001) swing += bk * this._buttSwing(pitch, swing, _holdT);
     // (and never through the head: turned round just far enough for the blank to pass the hood, any state)
     if (this.real && st < 0.5) swing += this._hoodSwing(pitch, swing, _holdE);
@@ -442,6 +445,64 @@ export class Player {
     if (!P || !(P.castW > 1e-3)) return 0;
     const t = P.castT || 0;
     return P.castW * (t < CAST_WIND ? smooth01(t / CAST_WIND) : 1 - smooth01((t - CAST_WIND) / (CAST_DOWN - CAST_WIND)));
+  }
+
+  /**
+   * The rod's [pitch, swing] for the overhead cast (CAST_ROD) from the rig's: in the charge, as the hands come up
+   * (_castUp), the rod goes at least CAST_ROD.back over the rod shoulder, its tip out to that side; the release keeps
+   * that much back through the rig's flick, and its forward stroke ends at CAST_ROD.stop instead of near level, from
+   * where it eases down to the wait's pitch and is handed back to the rig's. A charge called off eases back too. Every change is carried on smoothly: nothing jumps between frames.
+   */
+  _castRod(rig, pitch, swing, dt) {
+    const C = CAST_ROD, out = this._castOut || (this._castOut = [0, 0]), s = rig.state, cu = this._castUp();
+    const casting = s === 'charge' || s === 'cast';
+    this._castLift = casting ? cu : 0;
+    // (how far the cast keeps the rod's usual butt turn away: off at once for the cast, back slowly after it)
+    this._castHeld = (this._castHeld || 0) + ((casting ? 1 : 0) - (this._castHeld || 0)) * Math.min(1, dt * (casting ? 12 : C.backIn));
+    const T = this._castTail || (this._castTail = { t: -1, p: 0, s: 0, d: [0, 0], stroke: false, stop: false });
+    if (s === 'charge') {
+      // (the extra back is eased in by the hands' rise, so it never steps)
+      T.d[0] = cu * Math.min(0, C.back - pitch); T.d[1] = cu * Math.min(0, C.swing - swing);
+      T.t = -1; T.stroke = true;
+      out[0] = pitch + T.d[0]; out[1] = swing + T.d[1];
+      return out;
+    }
+    if (s === 'cast' && T.stroke && (rig.t ?? 0) < C.strokeEnd) {
+      // the flick back (stroke 0) and the forward stroke: the extra back given up and the stop raised as it goes
+      const k = THREE.MathUtils.clamp(rig.stroke || 0, 0, 1);
+      out[0] = pitch + T.d[0] * (1 - k) + (C.stop - C.rigFwd) * k; out[1] = swing + T.d[1] * (1 - k);
+      return out;
+    }
+    if (T.stroke) {
+      // the stroke is over (from the stop, down to the rest) or the charge was called off (what is left eases out)
+      T.stop = s === 'cast'; T.p = T.d[0]; T.s = T.d[1];
+      T.t = 0; T.stroke = false; T.d[0] = T.d[1] = 0;
+    }
+    if (T.t >= 0) {
+      T.t += dt;
+      if (T.stop) {
+        // the follow-through: held out at the stop a moment, down to the rest pitch, then handed back to the rig's own
+        // (by then settled there too, waiting)
+        const want = lerp(C.stop, C.rest, smooth01((T.t - C.hold) / C.settle)), w = smooth01((T.t - C.hold - C.settle) / C.blend);
+        out[0] = lerp(want, pitch, w); out[1] = swing;
+        if (w >= 1) T.t = -1;
+      } else {
+        const f = 1 - smooth01(T.t / C.settle);
+        out[0] = pitch + T.p * f; out[1] = swing + T.s * f;
+        if (f <= 0) T.t = -1;
+      }
+      return out;
+    }
+    out[0] = pitch; out[1] = swing;
+    return out;
+  }
+
+  /** 0..1: how far the cast's follow-through has the rod hand pushed out toward the water (from the body's cast layer). */
+  _castPush() {
+    const P = this.character.pose;
+    if (!P || !(P.castW > 1e-3)) return 0;
+    const t = P.castT || 0;
+    return P.castW * smooth01((t - CAST_WIND) / (CAST_PUSH_AT - CAST_WIND)) * (1 - smooth01((t - CAST_DOWN) / CAST_PUSH_OFF));
   }
 
   /** The fish-in-hand anchor is holding (the off hand has the fish up, 'present'). */
@@ -717,6 +778,11 @@ export class Player {
     // never round behind the back; out at the fish, the tiller or the bag, the reach's own pole)
     const n = blendOn(L, NEAR_POLE);
     face.pole = n > 0.001 ? _pole.fromArray(OFF_POLE).lerp(_pole2.fromArray(FAR_POLE), 1 - n).toArray(this._poleA || (this._poleA = [0, 0, 0])) : null;
+    // (the cast: the hand on the butt up in front of the chest, its elbow down and ahead, never across the chest or the chin;
+    // the forearm held across the butt instead of along it, which would run it back into the chest as the rod comes over)
+    const cw = this._castHeld || 0;
+    if (cw > 0.001 && face.pole) _pole.fromArray(face.pole).lerp(_pole2.fromArray(CAST_POLE), cw).toArray(face.pole);
+    face.elbow *= 1 - CAST_ELBOW * cw;
     return face;
   }
 
@@ -737,7 +803,8 @@ export class Player {
       if (off > 0.5 && (s === 'charge' || s === 'cast')) return 'free';
       // both hands on the rod for the cast; once the line is out the other hand rests on the reel knob, waiting or
       // winding, so it never has to reach across the body for the rear grip beside the hip
-      if (s === 'charge' || (s === 'cast' && (rig.t ?? 0) < CAST_FREE)) return 'grip';
+      // (on the rear grip by the butt from the start: the hand that pushes the butt, never sliding along the rod mid-cast)
+      if (s === 'charge' || (s === 'cast' && (rig.t ?? 0) < CAST_FREE)) return 'rear';
       if (s !== 'idle') return 'knob';
       // (carried, standing: the other hand rests on the knob beside the rod fist, the rod across the front; first
       // person keeps the one-hand carry, its rod following the view)
@@ -1063,7 +1130,27 @@ const OUTER_HOLD = true;
  * Third-person cast: how far the rod hand rises toward the rod shoulder when fully wound up (angler space, m), and
  * the cast clip's times (s) at the top of the wind-up and when the whip has brought the hand back down.
  */
-const CAST_UP = [0.1, 0.24, -0.06], CAST_WIND = 0.45, CAST_DOWN = 0.8;
+const CAST_UP = [0.17, 0.62, 0.12], CAST_WIND = 0.45, CAST_DOWN = 0.8;
+/**
+ * The overhead cast's rod (Player._castRod; rad, pitch < 0 raises, -PI/2 upright): back, the least it goes back over the
+ * shoulder at the top of the wind-up (past upright, about 1 o'clock), with its tip turned swing out to the rod hand's
+ * side, clear of the head; stop, where the forward stroke ends (about 10 o'clock, out over the water) instead of the
+ * rig's rigFwd near level (FishingController CAST_FWD_PITCH), the stroke over at strokeEnd s into the cast
+ * (CAST_BACK + CAST_FWD); held there hold s, then down to rest (the wait's pitch) over settle s, and handed back to
+ * the rig's own pitch over blend s. backIn: how fast (per s) the rod's usual butt turn (Player._buttSwing), kept off
+ * through the cast, comes back after it. fpUp: first person, how much further up (rad) than the usual fishing limit
+ * the wind-up may take the rod, so it rises up the view and comes over.
+ */
+/** First person: the eye's hold moves this far (angler space, m) at the top of the wind-up: out to the rod side, so
+ * the reel goes aside as the rod stands up the view instead of filling its middle. */
+const CAST_FP_HOLD = [0.14, 0.02, 0.02], _cfp = new THREE.Vector3();
+const CAST_ROD = { back: -2.05, swing: -0.6, stop: -0.68, rigFwd: -0.1, strokeEnd: 0.3, hold: 0.12, settle: 0.45, rest: -0.45, blend: 0.4, backIn: 2.5, fpUp: 0.8 };
+/**
+ * The cast's forward stroke and follow-through: the rod hand pushed out toward the water (angler space, m), all the way
+ * by CAST_PUSH_AT (clip time: the whip's end), held to CAST_DOWN and gone CAST_PUSH_OFF s of clip time later (as it
+ * settles), so the butt and the hand on it stay forward of the chest as the rod comes over.
+ */
+const CAST_PUSH = [0, 0.04, 0.18], CAST_PUSH_AT = 0.62, CAST_PUSH_OFF = 0.5;
 /** How much of the diagonal rod grip gives way to the square one at the top of the cast's wind-up (the wrist cocks back). */
 const CAST_SQUARE = 0.8;
 /** The rod's rise (rad above level) over which the diagonal grip gives way (by `square`) to the square one. */
@@ -1151,6 +1238,10 @@ const NEAR_POLE = new Set(['knob', 'rear', 'fore', 'free']), OFF_POLE = [0.35, -
  * along it (rodFrame), and it takes most of the fist's roll, so the wrist itself hardly twists.
  */
 const ROD_ELBOW_R = 0.6, ROD_TWIST_R = 0.85;
+/** The other arm's elbow pole through the cast (Player._armL): down and well ahead, a little out. */
+const CAST_POLE = [0.15, -0.5, 1.0];
+/** ... and how much of its elbow's way along the forearm on the rod (ROD_ELBOW) gives way to that pole through the cast. */
+const CAST_ELBOW = 0.85;
 /** The rod arm's elbow pole (RealAngler reach's face.pole: out, up, ahead): down by the side, a little out and back. */
 const ROD_POLE = [0.25, -1, -0.25];
 /**
@@ -1209,9 +1300,9 @@ const RIG_W = 45;
 const LINE_PER_TURN = 0.75, REEL_SPEED = 2.6;
 /**
  * The other hand: how long a new grip must be wanted before it moves (s), longer for leaving the reel knob (a
- * Space tap in the fight); seconds into the cast when it lets go of the rod to swing out for balance.
+ * Space tap in the fight); seconds into the cast when it leaves the butt for the reel knob (the follow-through nearly over).
  */
-const SWITCH_HOLD = 0.08, KNOB_LEAVE = 0.3, CAST_FREE = 0.12;
+const SWITCH_HOLD = 0.08, KNOB_LEAVE = 0.3, CAST_FREE = 0.4;
 /** Grips that are far from the rod (a longer, slower move to or from them). */
 const FAR = new Set(['free', 'fish', 'tiller', 'bag']);
 /** Rig states with no line to pull on the rod, and states that keep the rod up in front (both hands). */

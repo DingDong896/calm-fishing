@@ -16,7 +16,7 @@
  *                    turns round with the whole yaw: Player)
  *   roll             torso side lean, rad: + leans toward the angler's own left
  *   headPitch        rad, + looks down;   headYaw  rad, + toward the angler's own left
- *   offArm           0..1: the free arm swings out to balance (charge and cast); the hands IK may follow it
+ *   offArm           0..1: the free arm swings out to balance (kept 0: the cast is two-handed); the hands IK may follow it
  *   active           false once everything has eased back to the plain clip (no work to do)
  *
  * Signs: rig.fishSide and rig.steer + is the angler's own left (A steers left). rodSide (set by RealAngler):
@@ -33,8 +33,12 @@ export const REEL_CLIP = 0.8;
 // cast clip keys (s): 0 the rest hold, 0.45 wound up behind the shoulder, 0.6 the forward whip, 0.8 the
 // follow-through, 1.3 back at the rest hold (tools/blender/angler_build.py cast())
 const WIND = 0.45, WHIP = 0.62, FOLLOW = 0.8, REST = 1.3;
-/** Charging lifts the rod this far into the wind-up; the release snaps the rest of the way back. */
-const LIFT = 0.36;
+/**
+ * Charging winds up this far into the clip (nearly the top), whatever the power: both hands take the rod up and back
+ * over the rod shoulder at once, as a caster does, the power only setting how far the rod goes back (the rig's pitch);
+ * LIFT_W: its spring (rad/s; up in about 0.6 s). The release snaps the rest of the way back.
+ */
+const LIFT = 0.42, LIFT_W = 6.5;
 /** The cast after the release (s): whip back, forward whip, follow-through, settle. */
 const T_BACK = 0.1, T_FWD = 0.22, T_FOLLOW = 0.35, T_END = 1.15;
 
@@ -42,7 +46,7 @@ const T_BACK = 0.1, T_FWD = 0.22, T_FOLLOW = 0.35, T_END = 1.15;
  * The torso on top of the cast clip, by clip time: [time, lean back (rad), twist toward the rod hand (rad)].
  * Wound up: the rod shoulder draws back and the body leans away; the whip throws the chest forward and round.
  */
-const CAST_BODY = [[0, 0, 0], [WIND, 0.08, 0.2], [WHIP, -0.07, -0.04], [FOLLOW, -0.11, -0.09], [REST, 0, 0]];
+const CAST_BODY = [[0, 0, 0], [WIND, 0.1, 0.24], [WHIP, -0.06, -0.06], [FOLLOW, -0.1, -0.1], [REST, 0, 0]];
 
 function castBody(t, out) {
   let i = 1;
@@ -133,9 +137,8 @@ export class FishingPose {
     // ---------------------------------------------------------------- the cast clip
     let castW = 0;
     if (state === 'charge') {
-      // a slow lift that speeds up, scaled by the charge (it may swing back down: the spring keeps it soft)
-      const c = clamp01(rig.charge || 0);
-      spring(s.castT, LIFT * Math.pow(c, 1.5), 16, dt);
+      // the wind-up: up and back over the shoulder in about 0.6 s, held there while the power swings
+      spring(s.castT, LIFT, LIFT_W, dt);
       castW = 1;
     } else if (this._cast >= 0) {
       const t = (this._cast += dt);
@@ -235,9 +238,8 @@ export class FishingPose {
     this.headYaw = spring(s.hy, hy, 5, dt);
 
     // ---------------------------------------------------------------- the free arm swings out to balance
-    let off = 0;
-    if (state === 'charge') off = smooth(clamp01(((rig.charge || 0) - 0.25) / 0.45));
-    else if (this._cast >= 0 && this._cast < T_FOLLOW) off = 1;
+    // (not in the charge or the cast: an overhead cast with a spinning rod is two-handed, the other hand on the butt)
+    const off = 0;
     this.offArm = clamp01(spring(s.off, off, off > s.off.x ? 12 : 7, dt));
 
     const sum = Math.abs(this.castW) + this.reelW + Math.abs(this.pitch) + Math.abs(this.yaw) + Math.abs(this.roll) + Math.abs(s.turn.v)
