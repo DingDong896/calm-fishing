@@ -271,7 +271,8 @@ export class Player {
     }
     // the rod's tilt: the key pose's on top of the rig's while fishing; the carry's while carrying (third person, standing)
     const ck = nc * (1 - fk) * (1 - sk);
-    pitch += K.p * ac * (1 - fk) + CARRY_PITCH * ck; swing += (K.s + SEAT_SWING * sk * THREE.MathUtils.clamp(K.s / KEY.ready.s, 0, 1)) * ac * (1 - fk) + CARRY_SWING * ck;
+    const seatK = sk * THREE.MathUtils.clamp(K.s / KEY.ready.s, 0, 1);
+    pitch += (K.p + SEAT_PITCH * seatK) * ac * (1 - fk) + CARRY_PITCH * ck; swing += (K.s + SEAT_SWING * seatK) * ac * (1 - fk) + CARRY_SWING * ck;
     // first person: the eye's own hold, from the eye (FP_HOLD): low and to the rod hand's side, the rod rising from there
     // up and away toward the middle of the view; the shadow and the water's mirror keep the third-person hold
     if (fk > 0.001) {
@@ -738,12 +739,13 @@ export class Player {
       // winding, so it never has to reach across the body for the rear grip beside the hip
       if (s === 'charge' || (s === 'cast' && (rig.t ?? 0) < CAST_FREE)) return 'grip';
       if (s !== 'idle') return 'knob';
-      // (carried, standing: the other hand rests on the knob beside the rod fist, the rod across the front)
-      return this.fishingActive ? 'grip' : this.tiller ? free : 'knob';
+      // (carried, standing: the other hand rests on the knob beside the rod fist, the rod across the front; first
+      // person keeps the one-hand carry, its rod following the view)
+      return this.fishingActive ? 'grip' : this.tiller || this._fp ? free : 'knob';
     }
     if ((this.rod.reelSpin || 0) > 0.05 && this.rod.handle) return 'knob';
     if (this._active > 0.5) return 'grip';
-    return this.tiller || !this.rod.handle ? free : 'knob';
+    return this.tiller || this._fp || !this.rod.handle ? free : 'knob';
   }
 
   /** The rear grip, or the fore grip above the reel when the rear is out of reach (rod swung back to cast). */
@@ -799,7 +801,13 @@ export class Player {
       }
       out.copy(this._tillerL); dir.copy(this._tillerLd);
     } else if (m === 'fish') this._fishHold(this._fp, out, dir);
-    else if (m === 'bag') { out.fromArray(BAG_AT); dir.set(0.2, -1, 0.3).normalize(); }
+    else if (m === 'bag') {
+      // (the thumb side forward, set rather than turned from the clip's own hand, which flips when that hangs the
+      // other way to this one)
+      out.fromArray(BAG_AT); dir.set(0.2, -1, 0.3).normalize();
+      face.set(0, 0, 1).addScaledVector(dir, -dir.z).normalize();
+      return;
+    }
     else {
       out.copy(this._clipL); dir.copy(this._clipLd);
       // first person on foot: the empty hand hangs by the side; its forward swing (walking) is mostly held back, so
@@ -1073,7 +1081,7 @@ const OBLIQUE = { rate: 0.55, turn: 0.45, accel: 2.5, gain: 4 };
  * the tip out from the body (the rod hand is on the +x side): here across the front, about 40 degrees up toward the
  * other shoulder and out past it, the butt out beside the rod hand's hip, so the rod never stands up by the head.
  */
-const CARRY = [0.13, 0.98, 0.26], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -0.1, CARRY_SWING = -1.0;
+const CARRY = [0.13, 0.98, 0.26], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -0.06, CARRY_SWING = -1.2;
 /**
  * The key poses while fishing (third person, standing, and the shadow's; Player._keyPose): at, the rod fist's hold
  * (angler space, m) out in front of the belly, near the middle, at the waist, clear of the jacket; p and s, the rod's
@@ -1087,8 +1095,8 @@ const CARRY = [0.13, 0.98, 0.26], CARRY_SEAT = [0.28, 1.0, 0.2], CARRY_PITCH = -
  * fist low in front, the rig's strokes as they are.
  */
 const KEY = {
-  ready: { at: [0.06, 1.08, 0.32], p: 0.42, s: -0.42 },
-  retrieve: { at: [0.06, 1.09, 0.32], p: 0.42, s: -0.4 },
+  ready: { at: [0.06, 1.125, 0.34], p: 0.44, s: -0.44 },
+  retrieve: { at: [0.06, 1.125, 0.34], p: 0.42, s: -0.42 },
   fight: { at: [0.07, 1.1, 0.33], p: 0.4, s: -0.36 },
   lift: { at: [0.14, 1.13, 0.3], p: 0, s: -0.04 },
   cast: { at: [0.12, 1.0, 0.3], p: 0, s: 0 },
@@ -1097,12 +1105,13 @@ const KEY = {
  * Steering (A/D in the fight; Player._steerSweep): the rod sweeps low and out to that side, the butt back by the hip.
  * elev: the rod's rise (rad above level) at full sweep, and pump: how much of the rig's pump and wind stays on it (per rad
  * of the rig's pitch off mean); azim: how far round it points (rad from straight ahead) to the left [0] and the right [1];
- * hold: the fist's move (angler space, m, before the chest's turn) to the left and the right. First person (fp...): the
+ * hold: the fist's move (angler space, m, before the chest's turn) to the left and the right: out that way and up, so
+ * the forearm runs along the butt instead of the wrist bending round it. First person (fp...): the
  * same for the eye's own hold, so the rod lies off to the side of the view, lower. w: the sweep's spring (rad/s);
  * letGo: how fast (per s) the rod rises again once the sweep eases off.
  */
 const STEER = {
-  elev: 0.5, pump: 0.4, mean: -0.75, azim: [0.95, 1.05], hold: [[0.02, -0.06, 0.0], [-0.06, -0.08, 0.02]],
+  elev: 0.38, pump: 0.4, mean: -0.75, azim: [0.95, 1.05], hold: [[0.3, 0.0, 0.12], [-0.12, 0.06, 0.04]],
   fpElev: 0.35, fpAzim: [0.85, 0.8], fpHold: [[0.05, -0.06, -0.01], [-0.03, -0.04, 0.0]], w: 7, letGo: 2.5,
 };
 /** The key pose's spring (rad/s): changing state (ease, settles in about 0.6 s), and into the charge, cast and fight (quicker). */
@@ -1110,11 +1119,11 @@ const KEY_W = { ease: 7, cast: 14 };
 /** Seated (the boat): the fishing hold moved this far, higher and out over the rod hand's thigh, clear of the lap (m). */
 const SEAT_SHIFT = [0.08, 0.05, -0.04];
 /**
- * Seated, fishing: the rod's tip turned this much further in across the front (rad), so seen from behind (the boat's
- * camera) it shows out past the head instead of straight over the bow behind the body (as much of it as the key pose
+ * Seated, fishing: the rod's tip turned this much further in across the front and raised (rad), so seen from behind
+ * (the boat's camera) it shows out past the head instead of straight over the bow behind the body (as much of it as the key pose
  * turns its own way: none for the cast's straight strokes).
  */
-const SEAT_SWING = -0.25;
+const SEAT_SWING = -0.35, SEAT_PITCH = -0.16;
 /** The hold rises (m per rad) and comes back (m per rad) as the chest leans back (FishingPose.pitch). */
 const CHEST_LEAN = [0.25, 0.08];
 /**
